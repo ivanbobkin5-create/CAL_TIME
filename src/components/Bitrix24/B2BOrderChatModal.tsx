@@ -4,7 +4,6 @@ import {
   MessageSquare,
   Building2,
   Factory,
-  Bell,
   Search
 } from "lucide-react";
 import { getBitrix24Context } from "../../services/bitrix24";
@@ -55,14 +54,24 @@ export const B2BOrderChatModal: React.FC<B2BOrderChatModalProps> = ({
 
   const linkedDeal = currentDealId || partnerDealId || b24Context?.dealId || null;
   const resolvedSenderName = resolveChatUserName(currentUserName, b24Context?.userName);
+  const isBitrix24 = Boolean(
+    b24Context?.isBitrix24 ||
+      (typeof window !== "undefined" && ((window as any).BX24 || document.body?.classList.contains("b24-mode")))
+  );
 
   return (
     <div
       ref={modalRef}
       style={{ paddingTop: paddingTop > 0 ? `${paddingTop}px` : undefined }}
-      className="fixed inset-0 z-[120] flex items-start sm:items-center justify-center p-3 sm:p-4 bg-slate-950/60 backdrop-blur-xs overflow-y-auto"
+      className={`fixed inset-0 z-[120] flex justify-center p-3 sm:p-4 bg-slate-950/60 backdrop-blur-xs overflow-y-auto ${
+        isBitrix24 ? "items-start pt-3" : "items-start sm:items-center"
+      }`}
     >
-      <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl h-[84vh] max-h-[740px] flex flex-col overflow-hidden">
+      <div
+        className={`bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-2xl flex flex-col overflow-hidden ${
+          isBitrix24 ? "h-[580px] max-h-[580px]" : "h-[84vh] max-h-[740px]"
+        }`}
+      >
         {/* Header */}
         <div className="bg-slate-900 px-4 sm:px-5 py-3.5 text-white flex items-center justify-between shrink-0 border-b border-slate-800 gap-2">
           <div className="flex items-center gap-3 min-w-0">
@@ -141,10 +150,6 @@ export const B2BOrderChatModal: React.FC<B2BOrderChatModalProps> = ({
                 Отправитель: <strong className="text-slate-600">{resolvedSenderName}</strong>
                 {" · "}
                 <span>{currentCompanyName}</span>
-              </span>
-              <span className="hidden sm:flex items-center gap-1 text-slate-500">
-                <Bell className="w-3 h-3 text-blue-600" />
-                Уведомление со ссылкой уйдет в Битрикс24
               </span>
             </div>
           }

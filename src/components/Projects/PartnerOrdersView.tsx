@@ -114,7 +114,7 @@ import {
 } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { DealAnalysisModal, getManufacturerCoeffForRow } from "./DealAnalysisModal";
-import { createBitrix24DealForPartnerOrder, updateBitrixLeftMenuCounter } from "../../services/bitrix24";
+import { createBitrix24DealForPartnerOrder, syncDealProductRows, updateBitrixLeftMenuCounter } from "../../services/bitrix24";
 import { B2BOrderChatModal } from "../Bitrix24";
 
 interface PartnerOrdersViewProps {
@@ -441,9 +441,17 @@ export const PartnerOrdersView = ({
   };
 
   const handleCreateDealInB24 = async (setRecord: any, subProjs: any[], totalPrice: number) => {
+    const existingDealId = setRecord.productionDealId || setRecord.bitrix24DealId || setRecord.b24DealId;
+    if (existingDealId) {
+      if (typeof window !== "undefined" && (window as any).BX24?.openPath) {
+        (window as any).BX24.openPath(`/crm/deal/details/${String(existingDealId).replace(/^b24_deal_/, "")}/`);
+        return;
+      }
+    }
+
     const title = `Заказ от ${setRecord.originalSalonName || 'Салона'}: ${setRecord.name || ('Договор №' + (setRecord.contractNumber || setRecord.id.slice(0, 6)))}`;
     const details = `Состав проекта (${subProjs.length} изд.):\n` + subProjs.map((p: any) => `- ${p.name}`).join('\n');
-    
+
     const res = await createBitrix24DealForPartnerOrder({
       title,
       opportunity: totalPrice || 0,
@@ -452,8 +460,134 @@ export const PartnerOrdersView = ({
       details
     });
 
-    if (res.success) {
-      showAlert("Сделка создана в Битрикс24", `Создана сделка №${res.dealId} на сумму ${(totalPrice || 0).toLocaleString()} руб.`);
+    if (res.success && res.dealId) {
+      const newDealIdStr = String(res.dealId).trim();
+      const newDealIdNum = Number(newDealIdStr) || undefined;
+      const timestamp = new Date().toISOString();
+
+      try {
+        const batch = writeBatch(db);
+
+        // 1. Link partner_set to the created Bitrix24 Deal
+        batch.update(doc(db, "companies", companyId, "partner_sets", setRecord.id), {
+          bitrix24DealId: newDealIdStr,
+          b24DealId: newDealIdNum,
+          productionDealId: newDealIdStr,
+          dealCreatedAt: timestamp,
+        });
+
+        // 2. Save the salon's sold project(s) into production's `projects` collection linked to this Deal
+        //    so opening the «Мебель План» tab inside Deal #newDealId immediately shows the project!
+        const effectiveSubProjs = subProjs.length > 0
+          ? subProjs
+          : [
+              {
+                id: setRecord.id,
+                name: setRecord.name || title,
+                totalPrice: totalPrice || 0,
+                data: setRecord.data || {},
+              },
+            ];
+
+        effectiveSubProjs.forEach((sp: any, idx: number) => {
+          const dealProjectDocId =
+            effectiveSubProjs.length === 1
+              ? `b24_deal_${newDealIdStr}`
+              : idx === 0
+              ? `b24_deal_${newDealIdStr}`
+              : `b24_deal_${newDealIdStr}_${idx + 1}`;
+
+          const projTotalPrice = Number(
+            sp.totalPrice ||
+              sp.data?.totalPrice ||
+              (effectiveSubProjs.length === 1 ? totalPrice : 0)
+          );
+
+          const linkedProjectDoc = {
+            ...sp,
+            id: dealProjectDocId,
+            name: sp.name || setRecord.name || title,
+            totalPrice: projTotalPrice,
+            bitrix24DealId: newDealIdStr,
+            b24DealId: newDealIdNum,
+            dealId: newDealIdStr,
+            productionDealId: newDealIdStr,
+            setId: setRecord.id,
+            sourceSetId: setRecord.id,
+            sourceProjectId: sp.id,
+            isPartnerOrder: true,
+            originalSalonId: setRecord.originalSalonId || sp.originalSalonId || "",
+            originalSalonName: setRecord.originalSalonName || sp.originalSalonName || "Салон-партнер",
+            contractNumber: setRecord.contractNumber || sp.contractNumber || "",
+            contractDate: setRecord.contractDate || sp.contractDate || timestamp,
+            readyDate: setRecord.readyDate || sp.readyDate || null,
+            leadTimeDays: setRecord.leadTimeDays || sp.leadTimeDays || null,
+            updatedAt: timestamp,
+            createdAt: sp.createdAt || timestamp,
+            data: {
+              ...(sp.data || {}),
+              totalPrice: projTotalPrice,
+              bitrix24DealId: newDealIdStr,
+              b24DealId: newDealIdNum,
+              dealId: newDealIdStr,
+              isPartnerOrder: true,
+              originalSalonId: setRecord.originalSalonId || sp.originalSalonId || "",
+              originalSalonName: setRecord.originalSalonName || sp.originalSalonName || "Салон-партнер",
+              sourceProjectId: sp.id,
+              sourceSetId: setRecord.id,
+            },
+          };
+
+          batch.set(doc(db, "companies", companyId, "projects", dealProjectDocId), linkedProjectDoc);
+
+          // Update partner_projects copy if it exists
+          if (subProjs.length > 0 && sp.id) {
+            batch.update(doc(db, "companies", companyId, "partner_projects", sp.id), {
+              bitrix24DealId: newDealIdStr,
+              b24DealId: newDealIdNum,
+              productionDealId: newDealIdStr,
+            });
+          }
+
+          // Mirror productionDealId back to the salon's project so cross-portal B2B chat links both deals
+          if (setRecord.originalSalonId && sp.id) {
+            batch.update(doc(db, "companies", setRecord.originalSalonId, "projects", sp.id), {
+              productionDealId: newDealIdStr,
+            });
+          }
+        });
+
+        await batch.commit();
+
+        // Update local state immediately so the card shows the linked Deal number
+        setSets((prev) =>
+          prev.map((s) =>
+            s.id === setRecord.id
+              ? { ...s, bitrix24DealId: newDealIdStr, b24DealId: newDealIdNum, productionDealId: newDealIdStr }
+              : s
+          )
+        );
+
+        // Also populate Bitrix24 Deal «Товары» tab
+        syncDealProductRows({
+          companyId,
+          dealId: newDealIdStr,
+          projectName: setRecord.name || title,
+          totalPrice: totalPrice || 0,
+          items: effectiveSubProjs.map((sp: any) => ({
+            name: sp.name || setRecord.name || "Мебельное изделие",
+            price: Number(sp.totalPrice || sp.data?.totalPrice || (effectiveSubProjs.length === 1 ? totalPrice : 0)),
+            quantity: 1,
+          })),
+        }).catch(() => {});
+      } catch (linkErr) {
+        console.warn("Could not persist project copy for created B24 deal:", linkErr);
+      }
+
+      showAlert(
+        "Сделка создана в Битрикс24",
+        `Создана сделка №${newDealIdStr} на сумму ${(totalPrice || 0).toLocaleString()} руб.\n\nПроект салона автоматически привязан к сделке — откройте вкладку «Мебель План» внутри сделки, чтобы увидеть состав и расчет.`
+      );
     } else {
       showAlert("Битрикс24", res.message || "Не удалось создать сделку в Битрикс24");
     }
@@ -655,14 +789,37 @@ export const PartnerOrdersView = ({
                       )}
 
                       {typeof window !== "undefined" && (window.BX24 || (window.location.search && window.location.search.includes('DOMAIN'))) && (
-                        <button
-                          onClick={() => handleCreateDealInB24(setRecord, subProjs, totalProductionPrice)}
-                          className="px-4 py-3.5 bg-blue-50 hover:bg-blue-100 text-blue-700 font-extrabold text-xs rounded-xl border border-blue-200 transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
-                          title="Передать этот заказ салона в сделку Битрикс24"
-                        >
-                          <Link className="w-4 h-4 text-blue-600" />
-                          Передать в сделку Б24
-                        </button>
+                        (() => {
+                          const linkedB24Deal = setRecord.productionDealId || setRecord.bitrix24DealId || setRecord.b24DealId;
+                          return (
+                            <button
+                              onClick={() => handleCreateDealInB24(setRecord, subProjs, totalProductionPrice)}
+                              className={cn(
+                                "px-4 py-3.5 font-extrabold text-xs rounded-xl border transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs",
+                                linkedB24Deal
+                                  ? "bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border-emerald-200"
+                                  : "bg-blue-50 hover:bg-blue-100 text-blue-700 border-blue-200"
+                              )}
+                              title={
+                                linkedB24Deal
+                                  ? `Открыть созданную сделку №${linkedB24Deal} в Битрикс24`
+                                  : "Передать этот заказ салона в сделку Битрикс24 с привязкой проекта"
+                              }
+                            >
+                              {linkedB24Deal ? (
+                                <>
+                                  <ExternalLink className="w-4 h-4 text-emerald-600" />
+                                  <span>Сделка №{String(linkedB24Deal).replace(/^b24_deal_/, "")}</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Link className="w-4 h-4 text-blue-600" />
+                                  <span>Передать в сделку Б24</span>
+                                </>
+                              )}
+                            </button>
+                          );
+                        })()
                       )}
 
                       <button

@@ -53,29 +53,64 @@ export const resizeBitrix24WindowToContent = (extraPadding = 35): number => {
     const body = document.body;
     const firstChild = root?.firstElementChild as HTMLElement | null;
 
+    // If a fixed-viewport view (e.g. B2B Messenger in Bitrix24) is mounted,
+    // size the iframe strictly to its bottom edge so vh-based containers never cause bottomless growth.
+    const fixedViewportEl = document.querySelector<HTMLElement>("[data-b24-fixed-viewport='true']");
+    if (fixedViewportEl) {
+      const rect = fixedViewportEl.getBoundingClientRect();
+      const targetHeight = Math.max(520, Math.min(920, Math.ceil(rect.top + fixedViewportEl.offsetHeight + 24)));
+      if (Math.abs(targetHeight - lastResizedHeight) < 16) {
+        return targetHeight;
+      }
+      lastResizedHeight = targetHeight;
+      const targetWidth = window.innerWidth || body?.clientWidth || 1200;
+      if ((window as any).BX24?.resizeWindow) {
+        try {
+          (window as any).BX24.resizeWindow(targetWidth, targetHeight);
+        } catch (_) {}
+      }
+      try {
+        window.parent?.postMessage({ type: "B24_RESIZE", height: targetHeight, width: targetWidth }, "*");
+      } catch (_) {}
+      return targetHeight;
+    }
+
     let trueContentHeight = 0;
+    const currentWinH = window.innerHeight || 0;
 
-    if (firstChild) {
-      const fcScroll = firstChild.scrollHeight;
-      const fcOffset = firstChild.offsetHeight;
-      const fcBounding = firstChild.getBoundingClientRect().height;
-      trueContentHeight = Math.max(fcScroll, fcOffset, fcBounding);
-    }
-
-    if (root) {
-      trueContentHeight = Math.max(trueContentHeight, root.scrollHeight);
-    }
-    if (main) {
-      trueContentHeight = Math.max(trueContentHeight, main.scrollHeight);
-    }
-
-    // Check maximum bottom coordinate of top-level rendered elements in root
-    if (root && root.children.length > 0) {
-      const children = Array.from(root.children);
+    // Measure actual child content bottom instead of blindly trusting a min-h-screen (100vh) wrapper
+    // which would otherwise grow by +extraPadding on every ResizeObserver tick.
+    const measureNonVhChildren = (container: HTMLElement | null): number => {
+      if (!container) return 0;
+      let maxBottom = 0;
+      const children = Array.from(container.children);
       for (const child of children) {
         if (child instanceof HTMLElement) {
-          trueContentHeight = Math.max(trueContentHeight, child.offsetTop + child.offsetHeight);
+          const style = window.getComputedStyle(child);
+          if (style.position === "fixed" || style.display === "none") continue;
+          const bottom = child.offsetTop + child.offsetHeight;
+          if (bottom > maxBottom) maxBottom = bottom;
         }
+      }
+      return maxBottom;
+    };
+
+    if (firstChild) {
+      const fcOffset = firstChild.offsetHeight;
+      const fcScroll = firstChild.scrollHeight;
+      const childrenHeight = measureNonVhChildren(firstChild);
+      // If firstChild is merely stretched to 100vh (min-h-screen) while its children are shorter, use childrenHeight
+      if (currentWinH > 0 && Math.abs(fcOffset - currentWinH) <= 2 && childrenHeight > 120 && childrenHeight < fcOffset) {
+        trueContentHeight = Math.max(trueContentHeight, childrenHeight);
+      } else {
+        trueContentHeight = Math.max(fcScroll, fcOffset, firstChild.getBoundingClientRect().height);
+      }
+    }
+
+    if (main) {
+      const mainChildrenHeight = measureNonVhChildren(main as HTMLElement);
+      if (mainChildrenHeight > 0) {
+        trueContentHeight = Math.max(trueContentHeight, (main as HTMLElement).offsetTop + mainChildrenHeight);
       }
     }
 
@@ -86,6 +121,16 @@ export const resizeBitrix24WindowToContent = (extraPadding = 35): number => {
       const targetHeight = Math.ceil(fullHeight) + extraPadding;
       if (Math.abs(targetHeight - lastResizedHeight) < 25) {
         return targetHeight;
+      }
+      // Guard against runaway vh feedback loop when targetHeight only inches up by ~extraPadding from window.innerHeight
+      if (
+        lastResizedHeight > 0 &&
+        currentWinH > 0 &&
+        Math.abs(fullHeight - currentWinH) <= 6 &&
+        targetHeight > lastResizedHeight &&
+        targetHeight - lastResizedHeight <= extraPadding + 10
+      ) {
+        return lastResizedHeight;
       }
       lastResizedHeight = targetHeight;
       const targetWidth = window.innerWidth || body?.clientWidth || 1200;

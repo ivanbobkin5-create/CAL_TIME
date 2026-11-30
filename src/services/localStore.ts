@@ -10,6 +10,7 @@ export interface LocalDoc {
   createdAt: string;
   updatedAt: string;
   needsSync?: boolean;
+  isSeedFallback?: boolean;
 }
 
 export interface LocalUser {
@@ -231,13 +232,24 @@ class LocalStore {
             for (const [docPath, seedDoc] of Object.entries(seedData.documents)) {
               const existing = this.data.documents[docPath];
               if (!existing) {
-                this.data.documents[docPath] = seedDoc as LocalDoc;
+                this.data.documents[docPath] = {
+                  ...(seedDoc as LocalDoc),
+                  needsSync: false,
+                  isSeedFallback: true,
+                };
               } else if (docPath === "companies/e5om9lzxh" || docPath.includes("/settings/")) {
                 try {
                   const seedObj =
                     typeof (seedDoc as any).data === "string"
                       ? JSON.parse((seedDoc as any).data)
-                      : (seedDoc as any).data;
+                      : { ...((seedDoc as any).data || {}) };
+                  // NEVER resurrect or overwrite markup coefficients from permanentSeed.json
+                  if (seedObj && typeof seedObj === "object") {
+                    delete seedObj.coefficients;
+                    delete seedObj.standardCoefficients;
+                    delete seedObj.salonCoefficients;
+                    delete seedObj.brandCoefficients;
+                  }
                   const exObj =
                     typeof existing.data === "string"
                       ? JSON.parse(existing.data)
@@ -342,6 +354,7 @@ class LocalStore {
       createdAt: existing?.createdAt || now,
       updatedAt: now,
       needsSync,
+      isSeedFallback: false,
     };
 
     this.data.documents[docPath] = doc;
@@ -413,6 +426,10 @@ class LocalStore {
       }
     }
     return null;
+  }
+
+  public getUserByEmail(email: string): LocalUser | null {
+    return this.getUser(email);
   }
 
   public getAllUsers(): LocalUser[] {
@@ -550,7 +567,7 @@ class LocalStore {
   }
 
   public getPendingSyncDocs(): LocalDoc[] {
-    return Object.values(this.data.documents).filter((d) => d.needsSync);
+    return Object.values(this.data.documents).filter((d) => d.needsSync && !d.isSeedFallback);
   }
 
   public markSynced(docPath: string) {

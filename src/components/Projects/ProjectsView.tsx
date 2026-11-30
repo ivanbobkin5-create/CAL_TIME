@@ -1186,6 +1186,22 @@ export const ProjectsView = ({
         });
       } catch (_) {}
 
+      // 4. Dispatch standard Bitrix24 system notification to the manufacturer portal
+      fetch("/api/bitrix24/notify-partner-order", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          manufacturerId: targetManufacturerId,
+          salonId: companyId,
+          salonName: salonDisplayName,
+          orderId: partnerSetId,
+          orderName: partnerSetData.name,
+          contractNumber: partnerSetData.contractNumber,
+          totalPrice: computedTotalPrice || 0,
+          itemsCount: effectiveSubProjs.length,
+        }),
+      }).catch(() => {});
+
       // Optimistic local state updates
       if (isActualSet) {
         setLocalSets(prev => prev.map(s => s.id === set.id ? { ...s, status: "production_transferred", targetManufacturerId } : s));

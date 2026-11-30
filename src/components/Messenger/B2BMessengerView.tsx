@@ -18,6 +18,7 @@ import { cn } from "../../lib/utils";
 import { B2BChatPartner, B2BChatThread } from "../../hooks/useB2BChatRealtime";
 import { B2BChatThreadPane } from "./B2BChatThreadPane";
 import { buildGeneralChatOrderId, extractCompanyLogo, resolveChatUserName } from "../../lib/chatUser";
+import { getBitrix24Context } from "../../services/bitrix24";
 
 interface B2BMessengerViewProps {
   companyId: string;
@@ -161,16 +162,19 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
   }, [companyType]);
 
   // Fetch connected partners with logos & live partnership order statistics
-  const loadPartners = useCallback(async () => {
+  const loadPartners = useCallback(async (silent = false) => {
     const cid = String(companyId || "").trim();
     if (!cid) return;
-    setIsLoadingPartners(true);
+    if (!silent) setIsLoadingPartners(true);
     try {
       const res = await fetch(`/api/bitrix24/b2b-chat/partners?companyId=${encodeURIComponent(cid)}`);
       if (res.ok) {
         const data = await res.json();
         if (data.success && Array.isArray(data.partners)) {
           setPartners(data.partners);
+          try {
+            sessionStorage.setItem(`b2b_chat_partners_v1:${cid}`, JSON.stringify(data.partners));
+          } catch (_) {}
         }
       }
     } catch (err) {
@@ -181,8 +185,22 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
   }, [companyId]);
 
   useEffect(() => {
-    loadPartners();
-  }, [loadPartners]);
+    const cid = String(companyId || "").trim();
+    let hasCached = false;
+    if (cid) {
+      try {
+        const raw = sessionStorage.getItem(`b2b_chat_partners_v1:${cid}`);
+        if (raw) {
+          const cached = JSON.parse(raw);
+          if (Array.isArray(cached) && cached.length > 0) {
+            setPartners(cached);
+            hasCached = true;
+          }
+        }
+      } catch (_) {}
+    }
+    loadPartners(hasCached);
+  }, [companyId, loadPartners]);
 
   useEffect(() => {
     if (initialThreadId) {
@@ -573,8 +591,21 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
     );
   }, [selectedPartner, filteredThreads]);
 
+  const isBitrix24 = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    return Boolean(getBitrix24Context()?.isBitrix24 || (window as any).BX24 || document.body?.classList.contains("b24-mode"));
+  }, []);
+
   return (
-    <div className="h-[calc(100vh-1rem)] max-h-[calc(100vh-1rem)] p-3 sm:p-5 bg-slate-50 flex flex-col">
+    <div
+      data-b24-fixed-viewport={isBitrix24 ? "true" : undefined}
+      className={cn(
+        "p-3 sm:p-5 bg-slate-50 flex flex-col overflow-hidden",
+        isBitrix24
+          ? "h-[640px] max-h-[640px]"
+          : "h-[calc(100vh-1rem)] max-h-[calc(100vh-1rem)]"
+      )}
+    >
       <div className="flex-1 min-h-0 bg-white border border-slate-200 rounded-2xl shadow-xs overflow-hidden flex flex-col">
         {/* Top Connected Companies Slider Strip */}
         <div className="px-3 sm:px-4 py-2.5 border-b border-slate-200 bg-white flex items-center gap-2 shrink-0 relative">

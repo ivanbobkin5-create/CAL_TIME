@@ -117,6 +117,9 @@ function renderMessageTextWithLinks(text: string, isMe: boolean): React.ReactNod
 
 const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 
+// Module-level cache for instant dialog switching without spinner flicker
+const threadMessagesCache = new Map<string, { messages: B2BChatMessage[]; lastReadAtByCompany: Record<string, string>; updatedAt: number }>();
+
 export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
   orderId,
   orderName,
@@ -138,9 +141,13 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
   showAlert = (t, m) => console.warn(`${t}: ${m}`),
   footerHint
 }) => {
-  const [messages, setMessages] = useState<B2BChatMessage[]>([]);
-  const [lastReadAtByCompany, setLastReadAtByCompany] = useState<Record<string, string>>({});
-  const [isLoading, setIsLoading] = useState(true);
+  const initialCacheKey = `${String(orderId).trim()}|${String(currentDealId || partnerDealId || "").trim()}`;
+  const initialCached = threadMessagesCache.get(initialCacheKey);
+  const [messages, setMessages] = useState<B2BChatMessage[]>(() => initialCached?.messages || []);
+  const [lastReadAtByCompany, setLastReadAtByCompany] = useState<Record<string, string>>(
+    () => initialCached?.lastReadAtByCompany || {}
+  );
+  const [isLoading, setIsLoading] = useState(() => !initialCached);
   const [inputText, setInputText] = useState("");
   const [isSending, setIsSending] = useState(false);
   const [attachments, setAttachments] = useState<B2BChatAttachment[]>([]);
@@ -240,6 +247,8 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
     } catch (_) {}
   }, [currentCompanyId, orderId, linkedDeal]);
 
+  const cacheKey = `${String(orderId).trim()}|${String(linkedDeal || "").trim()}`;
+
   const loadMessages = useCallback(async (showSpinner = true) => {
     if (showSpinner) setIsLoading(true);
     try {
@@ -249,26 +258,41 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
       const res = await fetch(url);
       if (res.ok) {
         const data = await res.json();
-        setMessages(data.messages || []);
+        const nextMessages: B2BChatMessage[] = data.messages || [];
+        const nextReadMap: Record<string, string> = data.lastReadAtByCompany || {};
+        setMessages(nextMessages);
         if (data.lastReadAtByCompany) {
-          setLastReadAtByCompany(data.lastReadAtByCompany);
+          setLastReadAtByCompany(nextReadMap);
         }
+        threadMessagesCache.set(cacheKey, {
+          messages: nextMessages,
+          lastReadAtByCompany: nextReadMap,
+          updatedAt: Date.now()
+        });
       }
     } catch (e) {
       console.error("Error loading chat messages:", e);
     } finally {
-      if (showSpinner) setIsLoading(false);
+      setIsLoading(false);
     }
-  }, [orderId, linkedDeal]);
+  }, [orderId, linkedDeal, cacheKey]);
 
   useEffect(() => {
     setReplyTo(null);
     setEditingMessage(null);
     setSearchTerm("");
     lastMarkedReadAtRef.current = 0;
-    loadMessages(true);
+    const cached = threadMessagesCache.get(cacheKey);
+    if (cached) {
+      setMessages(cached.messages);
+      setLastReadAtByCompany(cached.lastReadAtByCompany);
+      setIsLoading(false);
+      loadMessages(false);
+    } else {
+      loadMessages(true);
+    }
     markAsRead(true);
-  }, [orderId, linkedDeal, loadMessages, markAsRead]);
+  }, [orderId, linkedDeal, cacheKey, loadMessages, markAsRead]);
 
   // Real-time SSE stream for message create, edit, delete, and read receipts
   useEffect(() => {
@@ -727,7 +751,7 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
             <p className="text-xs text-slate-500 max-w-sm leading-relaxed">
               {searchTerm
                 ? "Попробуйте другой запрос."
-                : "Напишите сообщение, вставьте скриншот через Ctrl+V или перетащите файл — партнеру придет уведомление в Битрикс24 и в Мессенджер."}
+                : "Напишите сообщение, вставьте скриншот через Ctrl+V или перетащите файл."}
             </p>
           </div>
         ) : (

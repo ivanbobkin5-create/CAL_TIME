@@ -18,7 +18,7 @@ import { BazisHardwareImportModal } from "./components/BazisHardwareImportModal"
 import { ProductKitBuilder } from "./components/ProductKitBuilder";
 import { FastenersPriceTable } from "./components/FastenersPriceTable";
 import type { KitItem } from "./components/ProductKitPickerModal";
-import { initBitrix24, sendToBitrix24Deal, registerBitrix24Placement, fetchBitrix24DealTitle, fetchBitrix24DealDetails, openBitrix24Contact, updateBitrix24DealTitle, syncDealProductRows, resizeBitrix24WindowToContent, fetchBitrix24DealStageInfo, type Bitrix24Context, type B24DealStageInfo } from "./services/bitrix24";
+import { initBitrix24, sendToBitrix24Deal, registerBitrix24Placement, fetchBitrix24DealTitle, fetchBitrix24DealDetails, openBitrix24Contact, updateBitrix24DealTitle, syncDealProductRows, resizeBitrix24WindowToContent, fetchBitrix24DealStageInfo, updateBitrixLeftMenuCounter, type Bitrix24Context, type B24DealStageInfo } from "./services/bitrix24";
 
 import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "motion/react";
@@ -406,18 +406,22 @@ const compressImage = (base64: string, maxWidth = 400, maxHeight = 400, quality 
   });
 };
 
+let activeManufacturerIdForImages = "";
+
 const ProductImg = ({
   product,
   imageIndex = 0,
   fallback,
   className,
   companyId,
+  fallbackCompanyId,
 }: {
   product: any;
   imageIndex?: number;
   fallback?: React.ReactNode;
   className?: string;
   companyId?: string;
+  fallbackCompanyId?: string;
 }) => {
   const [src, setSrc] = useState<string | null>(null);
 
@@ -435,15 +439,28 @@ const ProductImg = ({
     }
 
     let active = true;
-    const compId = product.companyId || companyId;
-    if (!compId) {
+    const isFromProd = Boolean(
+      product.isManufacturer ||
+      product.fromProduction ||
+      product.source === "manufacturer" ||
+      product.isManufacturerProduct
+    );
+    const primaryCompId = isFromProd
+      ? (product.companyId || product.manufacturerId || fallbackCompanyId || activeManufacturerIdForImages || companyId)
+      : (product.companyId || companyId || fallbackCompanyId || activeManufacturerIdForImages);
+    const secondaryCompId =
+      (fallbackCompanyId && fallbackCompanyId !== primaryCompId ? fallbackCompanyId : undefined) ||
+      (activeManufacturerIdForImages && activeManufacturerIdForImages !== primaryCompId ? activeManufacturerIdForImages : undefined) ||
+      (companyId && companyId !== primaryCompId ? companyId : undefined);
+
+    if (!primaryCompId) {
       setSrc(null);
       return;
     }
 
     const loadImg = async () => {
       try {
-        const loaded = await loadProductFullImages(product, compId);
+        const loaded = await loadProductFullImages(product, primaryCompId, secondaryCompId);
         if (!active) return;
         const picked = loaded[imageIndex] || (imageIndex === 0 ? loaded[0] : null);
         setSrc(picked || null);
@@ -471,7 +488,7 @@ const ProductImg = ({
         window.removeEventListener("meb_image_cached", onImageCached);
       }
     };
-  }, [product?.id, product?.imageUrl, product?.image, product?.images, imageIndex, companyId]);
+  }, [product?.id, product?.companyId, product?.manufacturerId, product?.imageUrl, product?.image, product?.images, imageIndex, companyId, fallbackCompanyId]);
 
   if (!src) {
     return fallback ? <>{fallback}</> : null;
@@ -518,15 +535,8 @@ const extractProductImages = (product: any): string[] => {
 
 const inFlightProductDocFetches = new Map<string, Promise<string[]>>();
 
-const loadProductFullImages = async (product: any, companyId?: string): Promise<string[]> => {
-  const direct = extractProductImages(product);
-  if (direct.length > 0) return direct;
-  if (!product?.id) return [];
-
-  const compId = product.companyId || companyId;
-  if (!compId) return [];
-
-  const docKey = `meb_cache:/api/db/doc/companies/${compId}/products/${product.id}`;
+const fetchProductImagesFromCompany = async (productId: string, compId: string): Promise<string[]> => {
+  const docKey = `meb_cache:/api/db/doc/companies/${compId}/products/${productId}`;
   try {
     const cachedStr = await idbCache.get(docKey);
     if (cachedStr) {
@@ -545,9 +555,7 @@ const loadProductFullImages = async (product: any, companyId?: string): Promise<
     }
   } catch (_) {}
 
-  if (product.hasImage === false) return [];
-
-  const docUrl = `/api/db/doc/companies/${compId}/products/${product.id}`;
+  const docUrl = `/api/db/doc/companies/${compId}/products/${productId}`;
   if (inFlightProductDocFetches.has(docUrl)) {
     return inFlightProductDocFetches.get(docUrl)!;
   }
@@ -573,6 +581,46 @@ const loadProductFullImages = async (product: any, companyId?: string): Promise<
 
   inFlightProductDocFetches.set(docUrl, fetchPromise);
   return fetchPromise;
+};
+
+const loadProductFullImages = async (product: any, companyId?: string, fallbackCompanyId?: string): Promise<string[]> => {
+  const direct = extractProductImages(product);
+  if (direct.length > 0) return direct;
+  if (!product?.id) return [];
+  if (product.hasImage === false) return [];
+
+  const isFromProd = Boolean(
+    product.isManufacturer ||
+    product.fromProduction ||
+    product.source === "manufacturer" ||
+    product.isManufacturerProduct
+  );
+
+  const candidates: string[] = [];
+  const pushUnique = (id?: string) => {
+    if (id && typeof id === "string" && id.trim() && !candidates.includes(id.trim())) {
+      candidates.push(id.trim());
+    }
+  };
+
+  if (isFromProd) {
+    pushUnique(product.companyId);
+    pushUnique(product.manufacturerId);
+    pushUnique(fallbackCompanyId);
+    pushUnique(activeManufacturerIdForImages);
+    pushUnique(companyId);
+  } else {
+    pushUnique(product.companyId);
+    pushUnique(companyId);
+    pushUnique(fallbackCompanyId);
+    pushUnique(activeManufacturerIdForImages);
+  }
+
+  for (const cid of candidates) {
+    const imgs = await fetchProductImagesFromCompany(String(product.id), cid);
+    if (imgs.length > 0) return imgs;
+  }
+  return [];
 };
 
 const hydrateCollectionWithImages = async (url: string, parsedList: any[]): Promise<any[]> => {
@@ -11079,6 +11127,7 @@ const Bitrix24DashboardView = ({
     });
 
     return matched.filter((p: any) => {
+      if (p.isPartnerOrder || p.data?.isPartnerOrder) return true;
       const price = Number(p.totalPrice || p.data?.totalPrice || 0);
       const hasRes = Boolean(p.data?.results && Object.keys(p.data.results).length > 0);
       const hasScene = Boolean(p.constructorScene || p.data?.constructorScene);
@@ -16042,7 +16091,16 @@ const CoefficientsTableSection = ({
     setIsSaving(true);
     try {
       const overrides = syncDraftsToParent();
-      await onSaveSettings(false, overrides ? { coefficients: overrides.newCoeffs, ownProductionConfig: overrides.newOwnConfig } : undefined);
+      await onSaveSettings(
+        false,
+        overrides
+          ? {
+              coefficients: overrides.newCoeffs,
+              ownProductionConfig: overrides.newOwnConfig,
+              explicitCoefficientsSave: true,
+            }
+          : { explicitCoefficientsSave: true }
+      );
       setHasUnsavedChanges(false);
       showAlert("Сохранено", "Коэффициенты успешно сохранены.");
     } catch (e) {
@@ -17657,8 +17715,13 @@ const SettingsView = ({
     }
   }, [assemblyIncludes]);
 
-  // Auto-save settings on change
+  // Auto-save settings on change (skip initial mount so opening Settings never fires a blind overwrite)
+  const hasMountedSettingsAutoSaveRef = useRef(false);
   useEffect(() => {
+    if (!hasMountedSettingsAutoSaveRef.current) {
+      hasMountedSettingsAutoSaveRef.current = true;
+      return;
+    }
     const timer = setTimeout(() => {
       onSaveSettings(true);
     }, 2000);
@@ -17820,27 +17883,39 @@ const SettingsView = ({
       id: Math.random().toString(36).substr(2, 9),
       ...brandCoeffForm,
     };
-    setOwnProductionConfig((prev) => ({
-      ...prev,
-      brandCoefficients: [...(prev.brandCoefficients || []), newCoeff],
-    }));
+    setOwnProductionConfig((prev) => {
+      const updated = {
+        ...prev,
+        brandCoefficients: [...(prev.brandCoefficients || []), newCoeff],
+      };
+      onSaveSettings(true, { ownProductionConfig: updated, explicitCoefficientsSave: true });
+      return updated;
+    });
     setShowBrandCoeffModal(false);
   };
 
   const handleRemoveBrandCoefficient = (id: string) => {
-    setOwnProductionConfig((prev) => ({
-      ...prev,
-      brandCoefficients: prev.brandCoefficients?.filter((c) => c.id !== id),
-    }));
+    setOwnProductionConfig((prev) => {
+      const updated = {
+        ...prev,
+        brandCoefficients: prev.brandCoefficients?.filter((c) => c.id !== id),
+      };
+      onSaveSettings(true, { ownProductionConfig: updated, explicitCoefficientsSave: true });
+      return updated;
+    });
   };
 
   const updateBrandCoeff = (id: string, field: string, value: number) => {
-    setOwnProductionConfig((prev) => ({
-      ...prev,
-      brandCoefficients: prev.brandCoefficients?.map((c) =>
-        c.id === id ? { ...c, [field]: value } : c,
-      ),
-    }));
+    setOwnProductionConfig((prev) => {
+      const updated = {
+        ...prev,
+        brandCoefficients: prev.brandCoefficients?.map((c) =>
+          c.id === id ? { ...c, [field]: value } : c,
+        ),
+      };
+      onSaveSettings(true, { ownProductionConfig: updated, explicitCoefficientsSave: true });
+      return updated;
+    });
   };
 
   const updateBrandSalonCoeff = (
@@ -17848,17 +17923,21 @@ const SettingsView = ({
     salonId: string,
     value: number,
   ) => {
-    setOwnProductionConfig((prev) => ({
-      ...prev,
-      brandCoefficients: prev.brandCoefficients?.map((c) =>
-        c.id === id
-          ? {
-              ...c,
-              salonCoeffs: { ...(c.salonCoeffs || {}), [salonId]: value },
-            }
-          : c,
-      ),
-    }));
+    setOwnProductionConfig((prev) => {
+      const updated = {
+        ...prev,
+        brandCoefficients: prev.brandCoefficients?.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                salonCoeffs: { ...(c.salonCoeffs || {}), [salonId]: value },
+              }
+            : c,
+        ),
+      };
+      onSaveSettings(true, { ownProductionConfig: updated, explicitCoefficientsSave: true });
+      return updated;
+    });
   };
 
   const isContract = productionFormat === "contract";
@@ -24141,7 +24220,12 @@ const ReadyMadeProductsView = ({
                 >
                   <ProductImg
                     product={product}
-                    companyId={companyData?.id || companyData?.manufacturerId}
+                    companyId={
+                      (product.source === "manufacturer" || product.isManufacturer || product.fromProduction)
+                        ? (product.companyId || companyData?.manufacturerId || companyData?.id)
+                        : (product.companyId || companyData?.id || companyData?.manufacturerId)
+                    }
+                    fallbackCompanyId={companyData?.manufacturerId || companyData?.id}
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                     fallback={
                       <div className="text-gray-300 flex flex-col items-center justify-center space-y-2">
@@ -35277,7 +35361,12 @@ const ProductsView = ({
                   <ProductImg
                     product={product}
                     imageIndex={activeIdx}
-                    companyId={companyData?.id || companyData?.manufacturerId}
+                    companyId={
+                      (product.source === "manufacturer" || product.isManufacturer || product.fromProduction)
+                        ? (product.companyId || companyData?.manufacturerId || companyData?.id)
+                        : (product.companyId || companyData?.id || companyData?.manufacturerId)
+                    }
+                    fallbackCompanyId={companyData?.manufacturerId || companyData?.id}
                     className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
                     fallback={
                       <div className="flex flex-col items-center justify-center text-gray-400 w-full h-full">
@@ -36941,12 +37030,22 @@ export default function App() {
         } else {
           // Bitrix24 Left Menu mode (no deal context)
           const searchParams = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : new URLSearchParams();
-          const reqTab = (searchParams.get("tab") || searchParams.get("mode") || ctx.placementOptions?.tab || ctx.placementOptions?.mode || "").toLowerCase();
+          const reqTab = (
+            searchParams.get("tab") ||
+            searchParams.get("params[tab]") ||
+            searchParams.get("mode") ||
+            ctx.placementOptions?.tab ||
+            ctx.placementOptions?.params?.tab ||
+            ctx.placementOptions?.mode ||
+            ""
+          ).toLowerCase();
 
           if (reqTab === "price" || reqTab === "price_base") {
             setActiveTab("price");
           } else if (reqTab === "partner" || reqTab === "partner_orders" || reqTab === "orders") {
             setActiveTab("partner_orders");
+          } else if (reqTab === "messenger" || reqTab === "chat" || reqTab === "messages") {
+            setActiveTab("messenger");
           } else if (reqTab === "calculator") {
             setActiveTab("calculator");
           } else if (reqTab === "projects") {
@@ -37041,17 +37140,21 @@ export default function App() {
       return;
     }
     setIsLinkingB24Account(true);
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
     try {
       const res = await fetch('/api/bitrix24/link-web-company', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           b24Domain: b24Context?.domain || companyData?.bitrix24?.domain || "",
           webEmail: cleanEmail,
           webPassword
         })
       });
-      const data = await res.json();
+      clearTimeout(timeoutId);
+      const data = await res.json().catch(() => ({ success: false, error: "Некорректный ответ сервера" }));
       if (!res.ok || !data.success) {
         showAlert("Ошибка привязки", data.error || "Не удалось привязать аккаунт");
         return;
@@ -37061,6 +37164,7 @@ export default function App() {
       const linkedCompData = data.companyData;
       const linkedUser = data.userData;
 
+      isSyncedRef.current = false;
       setCompanyData(linkedCompData);
       if (linkedUser) {
         setUserData((prev: any) => {
@@ -37089,16 +37193,24 @@ export default function App() {
           localStorage.setItem(`b24_banner_dismissed_${companyData.id}`, "1");
         }
       }
-      if (linkedCompId && linkedUser?.uid) {
-        await preloadAllData(linkedCompId, linkedUser.uid, linkedCompData).catch(() => {});
-      }
+
+      // Release button immediately and sync linked company's data in the background so UI never hangs
+      setIsLinkingB24Account(false);
       showAlert(
         "Аккаунт привязан!",
-        `Портал Битрикс24 успешно привязан к компании «${linkedCompData?.name || linkedCompId}» (${cleanEmail}).`
+        `Портал Битрикс24 успешно привязан к компании «${linkedCompData?.name || linkedCompId}» (${cleanEmail}). Данные компании обновляются.`
       );
+      if (linkedCompId && linkedUser?.uid) {
+        preloadAllData(linkedCompId, linkedUser.uid, linkedCompData).catch(() => {});
+      }
     } catch (e: any) {
-      showAlert("Ошибка", e.message || "Ошибка привязки аккаунта");
+      clearTimeout(timeoutId);
+      const msg = e?.name === "AbortError"
+        ? "Сервер не ответил вовремя. Попробуйте нажать «Привязать» ещё раз."
+        : (e?.message || "Ошибка привязки аккаунта");
+      showAlert("Ошибка", msg);
     } finally {
+      clearTimeout(timeoutId);
       setIsLinkingB24Account(false);
     }
   };
@@ -37493,7 +37605,7 @@ export default function App() {
               const loadedCats = mergeCategories(data.categories, undefined, companyData?.readyMadeConfig?.categories);
               setProductCategories(loadedCats);
               if (data.coefficients && Object.keys(data.coefficients).length > 0) {
-                setCoefficients((prev: any) => ({ ...prev, products: { ...(prev?.products || {}), ...data.coefficients } }));
+                setCoefficientsRaw((prev: any) => ({ ...prev, products: { ...(prev?.products || {}), ...data.coefficients } }));
               }
             }
             if (key.includes('products') && Array.isArray(data)) {
@@ -37534,7 +37646,7 @@ export default function App() {
               if (data.defaultCuttingType) setDefaultCuttingType(data.defaultCuttingType);
               if (data.companyInfo) setCompanyInfo(data.companyInfo);
               if (data.coefficients) {
-                setCoefficients((prev: any) => ({
+                setCoefficientsRaw((prev: any) => ({
                   ...prev,
                   ...data.coefficients,
                   retail: { ...(prev?.retail || {}), ...(data.coefficients?.retail || {}) },
@@ -37668,18 +37780,34 @@ export default function App() {
         const loadedCats = mergeCategories(catData.categories, undefined, readyCats);
         setProductCategories(loadedCats);
         if (catData.coefficients && Object.keys(catData.coefficients).length > 0) {
-          setCoefficients((prev: any) => ({ ...prev, products: { ...(prev?.products || {}), ...catData.coefficients } }));
+          setCoefficientsRaw((prev: any) => ({ ...prev, products: { ...(prev?.products || {}), ...catData.coefficients } }));
         }
       }
 
-      // Load manufacturer products if applicable
-      const mfgId = fetchedUserData?.manufacturerId || companyData?.manufacturerId;
+      // Load manufacturer products if applicable (with companyId & image hydration)
+      const mfgId =
+        fetchedUserData?.manufacturerId ||
+        companyData?.manufacturerId ||
+        (prodData?.productionId && prodData.productionId !== companyId ? prodData.productionId : undefined) ||
+        (contractConfig?.productionId && contractConfig.productionId !== companyId ? contractConfig.productionId : undefined);
       if (mfgId) {
+        activeManufacturerIdForImages = mfgId;
         fetchWithTimeout(`/api/db/col/companies/${mfgId}/products`).then(async (mfgRes) => {
           if (mfgRes.ok) {
             const mfgData = await mfgRes.json();
             await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${mfgId}/products`, JSON.stringify(mfgData));
-            setManufacturerProducts(mfgData.map((d: any) => ({ id: d.id, ...d.data })));
+            const hydratedMfg = await hydrateCollectionWithImages(`/api/db/col/companies/${mfgId}/products`, mfgData);
+            setManufacturerProducts(
+              hydratedMfg.map((d: any) => ({
+                id: d.id,
+                ...(d.data || d),
+                companyId: mfgId,
+                manufacturerId: mfgId,
+                source: "manufacturer",
+                isManufacturer: true,
+                fromProduction: true,
+              }))
+            );
           }
         }).catch(e => console.warn("MFG products fetch failed", e));
       }
@@ -37718,7 +37846,7 @@ export default function App() {
         if (genData.defaultCuttingType) setDefaultCuttingType(genData.defaultCuttingType);
         if (genData.companyInfo) setCompanyInfo(genData.companyInfo);
         if (genData.coefficients) {
-          setCoefficients((prev: any) => ({
+          setCoefficientsRaw((prev: any) => ({
             ...prev,
             ...genData.coefficients,
             retail: { ...(prev?.retail || {}), ...(genData.coefficients?.retail || {}) },
@@ -37727,6 +37855,7 @@ export default function App() {
             products: { ...(prev?.products || {}), ...(genData.coefficients?.products || {}) },
           }));
         }
+        isGeneralSettingsLoadedRef.current = true;
         if (genData.calcMode) setCalcMode(genData.calcMode);
         if (genData.specificationConfig) setSpecificationConfigReal(genData.specificationConfig);
         if (genData.deliveryTariffs) setDeliveryTariffs(genData.deliveryTariffs);
@@ -37756,6 +37885,8 @@ export default function App() {
             erpSettings: genData.erpConfig || genData.erpSettings,
           }));
         }
+      } else if (genRes.status === "fulfilled" && genRes.value.status === 404) {
+        isGeneralSettingsLoadedRef.current = true;
       }
 
       if (priceData) {
@@ -39062,8 +39193,12 @@ export default function App() {
     },
   });
 
+  const isGeneralSettingsLoadedRef = useRef<boolean>(false);
+  const coefficientsDirtyRef = useRef<boolean>(false);
+
   const setCoefficients = useCallback((val: any) => {
     touchSettingsLocal();
+    coefficientsDirtyRef.current = true;
     setCoefficientsRaw((prev: any) => {
       if (typeof val === "function") {
         return val(prev);
@@ -39431,8 +39566,8 @@ export default function App() {
           },
         },
       };
-      // Auto-save
-      saveGeneralSettings(true, { ownProductionConfig: updated });
+      // Auto-save explicitly as user-edited salon coefficient
+      saveGeneralSettings(true, { ownProductionConfig: updated, explicitCoefficientsSave: true });
       return updated;
     });
   };
@@ -39448,8 +39583,8 @@ export default function App() {
           [category]: numValue,
         },
       };
-      // Auto-save
-      saveGeneralSettings(true, { ownProductionConfig: updated });
+      // Auto-save explicitly as user-edited standard coefficient
+      saveGeneralSettings(true, { ownProductionConfig: updated, explicitCoefficientsSave: true });
       return updated;
     });
   };
@@ -39656,17 +39791,40 @@ export default function App() {
   const [ownProducts, setOwnProducts] = useState<any[]>([]);
   const [manufacturerProducts, setManufacturerProducts] = useState<any[]>([]);
 
+  const activeManufacturerId = useMemo(() => {
+    const mId =
+      companyData?.manufacturerId ||
+      (contractConfig?.productionId && contractConfig.productionId !== companyData?.id
+        ? contractConfig.productionId
+        : "");
+    activeManufacturerIdForImages = mId || "";
+    return mId || "";
+  }, [companyData?.manufacturerId, contractConfig?.productionId, companyData?.id]);
+
+  // Keep Bitrix24 native left-menu red counter badge synced with unread B2B chats
+  useEffect(() => {
+    if (!b24Context?.isBitrix24) return;
+    if (unreadChatCount > 0) {
+      updateBitrixLeftMenuCounter(unreadChatCount);
+    }
+  }, [b24Context?.isBitrix24, unreadChatCount]);
+
   const catalogProducts = useMemo(() => {
     return [
-      ...ownProducts,
+      ...ownProducts.map((p) => ({
+        ...p,
+        companyId: p.companyId || companyData?.id,
+      })),
       ...manufacturerProducts.map((p) => ({
         ...p,
+        companyId: p.companyId || activeManufacturerId || companyData?.manufacturerId,
+        manufacturerId: p.manufacturerId || activeManufacturerId || companyData?.manufacturerId,
         source: "manufacturer",
         isManufacturer: true,
         fromProduction: true,
       })),
     ];
-  }, [ownProducts, manufacturerProducts]);
+  }, [ownProducts, manufacturerProducts, companyData?.id, companyData?.manufacturerId, activeManufacturerId]);
 
   const facadeProductsList = useMemo(() => {
     const result: { id: string; name: string; article?: string }[] = [];
@@ -39733,7 +39891,7 @@ export default function App() {
     
     const runSync = async () => {
       const companyId = companyData.id;
-      const mfgId = companyData.manufacturerId;
+      const mfgId = activeManufacturerId || companyData.manufacturerId;
       
       const allProds = [
         ...ownProducts.map(p => ({ ...p, companyId })),
@@ -39759,7 +39917,7 @@ export default function App() {
           }
         } catch (_) {}
         
-        if (!alreadyCached && !activeSyncFetches.current.has(product.id)) {
+        if (!alreadyCached && !activeSyncFetches.current.has(`${product.companyId}:${product.id}`)) {
           missing.push(product);
         }
       }
@@ -39771,8 +39929,9 @@ export default function App() {
       // Process one-by-one sequentially with a 250ms delay
       for (const product of missing) {
         if (isCancelled) break;
-        if (activeSyncFetches.current.has(product.id)) continue;
-        activeSyncFetches.current.add(product.id);
+        const fetchKey = `${product.companyId}:${product.id}`;
+        if (activeSyncFetches.current.has(fetchKey)) continue;
+        activeSyncFetches.current.add(fetchKey);
         
         try {
           const docUrl = `/api/db/doc/companies/${product.companyId}/products/${product.id}`;
@@ -39801,27 +39960,22 @@ export default function App() {
       isCancelled = true;
       clearTimeout(timer);
     };
-  }, [isAuthenticated, companyData?.id, companyData?.manufacturerId, ownProducts.length, manufacturerProducts.length]);
+  }, [isAuthenticated, companyData?.id, activeManufacturerId, companyData?.manufacturerId, ownProducts.length, manufacturerProducts.length]);
 
-  // Data Synchronization
+  // Own Products Synchronization (re-attaches cleanly if companyData.id changes, e.g. after Bitrix24 account linking)
   useEffect(() => {
-    if (!isAuthenticated || !companyData?.id || !isPreloaded || isSyncedRef.current) return;
-    
+    if (!isAuthenticated || !companyData?.id || !isPreloaded) return;
     isSyncedRef.current = true;
     const companyId = companyData.id;
 
-    // ... (rest of the code)
-
-    // Sync Products
     const productsUnsubscribe = onSnapshot(
       collection(db, "companies", companyId, "products"),
       (snapshot) => {
         const products = snapshot.docs.map((doc) => ({
           id: doc.id,
-          companyId: companyId,
           ...doc.data(),
+          companyId: companyId,
         }));
-        console.log("Loaded own products:", products);
         const isFromCache = snapshot.metadata?.fromCache;
         if (products.length > 0 || !isPreloaded || isFromCache) {
           setOwnProducts(products);
@@ -39835,38 +39989,53 @@ export default function App() {
         ),
     );
 
-    // Sync Manufacturer Products (if salon)
-    let manufacturerProductsUnsubscribe = () => {};
-    if (companyData?.manufacturerId) {
-      manufacturerProductsUnsubscribe = onSnapshot(
-        collection(db, "companies", companyData.manufacturerId, "products"),
-        (snapshot) => {
-          const products = snapshot.docs.map((doc) => ({
-            id: doc.id,
-            companyId: companyData.manufacturerId,
-            ...doc.data(),
-          }));
-          console.log("Loaded manufacturer products:", products);
-          const isFromCache = snapshot.metadata?.fromCache;
-          if (products.length > 0 || !isPreloaded || isFromCache) {
-            setManufacturerProducts(products);
-          }
-        },
-        (error) =>
-          handleDbError(
-            error,
-            OperationType.LIST,
-            `companies/${companyData.manufacturerId}/products`,
-          ),
-      );
+    return () => {
+      if (typeof productsUnsubscribe === "function") {
+        productsUnsubscribe();
+      }
+    };
+  }, [isAuthenticated, companyData?.id, isPreloaded]);
+
+  // Manufacturer Products Synchronization (independent of isSyncedRef so selecting a production loads products + images immediately)
+  useEffect(() => {
+    if (!isAuthenticated || !isPreloaded) return;
+    if (!activeManufacturerId || activeManufacturerId === companyData?.id) {
+      setManufacturerProducts([]);
+      return;
     }
+
+    const mfgId = activeManufacturerId;
+    const manufacturerProductsUnsubscribe = onSnapshot(
+      collection(db, "companies", mfgId, "products"),
+      (snapshot) => {
+        const products = snapshot.docs.map((doc) => ({
+          id: doc.id,
+          ...doc.data(),
+          companyId: mfgId,
+          manufacturerId: mfgId,
+          source: "manufacturer",
+          isManufacturer: true,
+          fromProduction: true,
+        }));
+        const isFromCache = snapshot.metadata?.fromCache;
+        if (products.length > 0 || !isPreloaded || isFromCache) {
+          setManufacturerProducts(products);
+        }
+      },
+      (error) =>
+        handleDbError(
+          error,
+          OperationType.LIST,
+          `companies/${mfgId}/products`,
+        ),
+    );
 
     return () => {
       if (typeof manufacturerProductsUnsubscribe === "function") {
         manufacturerProductsUnsubscribe();
       }
     };
-  }, [companyData?.manufacturerId, isPreloaded]);
+  }, [isAuthenticated, activeManufacturerId, companyData?.id, isPreloaded]);
 
   const isFastener = (str: string) => {
     const s = String(str || "").toLowerCase();
@@ -42741,12 +42910,12 @@ export default function App() {
     currentProjectName,
   ]);
 
-  // Ensure that when opening a Bitrix24 Deal tab, if a linked project exists for this deal, it becomes active
+  // Ensure that when opening a Bitrix24 Deal tab, if a linked project exists for this deal (including transferred partner orders), it loads into the active view
+  const autoLoadedB24DealRef = useRef<string | null>(null);
   useEffect(() => {
     if (!b24Context?.dealId || !Array.isArray(projects) || projects.length === 0) return;
     const targetDealStr = String(b24Context.dealId).trim();
     const defaultPlaceholderId = `b24_deal_${targetDealStr}`;
-    if (currentProjectId && currentProjectId !== defaultPlaceholderId) return;
 
     const linkedForDeal = projects.filter((p: any) => {
       if (!p || p.isDeleted || p.status === "deleted") return false;
@@ -42761,6 +42930,7 @@ export default function App() {
            p.data?.dealId ??
            (String(p.id || "").match(/^b24_deal_(\d+)/)?.[1]));
       if (pDeal == null || String(pDeal).trim() !== targetDealStr) return false;
+      if (p.isPartnerOrder || p.data?.isPartnerOrder) return true;
       const price = Number(p.totalPrice || p.data?.totalPrice || 0);
       const hasRes = Boolean(p.data?.results && Object.keys(p.data.results).length > 0);
       const hasScene = Boolean(p.constructorScene || p.data?.constructorScene);
@@ -42768,12 +42938,16 @@ export default function App() {
     });
 
     if (linkedForDeal.length > 0) {
-      const currentPlaceholder = projects.find((p: any) => p.id === defaultPlaceholderId);
-      const placeholderPrice = Number(currentPlaceholder?.totalPrice || currentPlaceholder?.data?.totalPrice || 0);
-      if (!currentPlaceholder || placeholderPrice === 0) {
-        const bestProj = linkedForDeal[0];
+      const bestProj = linkedForDeal[0];
+      const alreadyAutoLoaded = autoLoadedB24DealRef.current === `${targetDealStr}:${bestProj.id}`;
+      if (!alreadyAutoLoaded && (!currentProjectId || currentProjectId === defaultPlaceholderId)) {
+        autoLoadedB24DealRef.current = `${targetDealStr}:${bestProj.id}`;
         setCurrentProjectId(bestProj.id);
         if (bestProj.name) setCurrentProjectName(bestProj.name);
+        // Hydrate full project state (materials, calculations, products, 3D scene) when opening a transferred partner deal
+        if (bestProj.isPartnerOrder || bestProj.data?.isPartnerOrder || bestProj.id === defaultPlaceholderId) {
+          loadProject(bestProj);
+        }
       }
     }
   }, [b24Context?.dealId, projects, currentProjectId]);
@@ -43659,44 +43833,103 @@ export default function App() {
         }
       }
 
+      // CRITICAL SAFETY GUARD: Only persist markup coefficients when explicitly edited/saved by user.
+      // Background auto-saves or unrelated settings saves MUST NEVER touch saved markup coefficients.
+      const shouldExplicitlySaveCoefficients = Boolean(
+        overrides?.explicitCoefficientsSave ||
+        overrides?.coefficients ||
+        (isGeneralSettingsLoadedRef.current && coefficientsDirtyRef.current)
+      );
+      const shouldExplicitlySaveProdCoefficients = Boolean(
+        overrides?.explicitCoefficientsSave
+      );
+
+      const generalPayload: Record<string, any> = {
+        calcMode,
+        trimming,
+        sawKerf,
+        cutterDiameter,
+        hardwareKitPrice,
+        assemblyPercentage,
+        assemblyPercentages,
+        minAssemblyPrice,
+        turnkeyAssemblyEnabled,
+        extraAssemblyServices,
+        assemblyIncludes,
+        deliveryTariffs,
+        mapLink,
+        productCategories,
+        defaultCuttingType,
+        companyInfo: mergedCompanyInfo,
+        catalogMaterials,
+        catalogServices,
+        customEdgeMapping,
+        specificationConfig,
+        landingPage: companyData.landingPage || null,
+        readyMadeConfig: companyData?.readyMadeConfig || null,
+        erpConfig: currentErpConfig,
+        erpSettings: currentErpConfig,
+      };
+      if (shouldExplicitlySaveCoefficients) {
+        generalPayload.coefficients = overrides?.coefficients || coefficients;
+        generalPayload._coefficientsExplicitSave = true;
+      }
+
+      const productionPayload: Record<string, any> = {
+        ...contractConfig,
+        ...(overrides?.ownProductionConfig || ownProductionConfig),
+      };
+      if (shouldExplicitlySaveProdCoefficients) {
+        productionPayload._coefficientsExplicitSave = true;
+      } else {
+        delete productionPayload.standardCoefficients;
+        delete productionPayload.salonCoefficients;
+        delete productionPayload.brandCoefficients;
+      }
+
+      const companyRootPayload: Record<string, any> = {
+        name: mergedCompanyInfo?.name || companyData.name || "",
+        phone: mergedCompanyInfo?.phone || companyData.phone || "",
+        city: mergedCompanyInfo?.city || companyData.city || "",
+        inn: mergedCompanyInfo?.inn || companyData.inn || "",
+        director: mergedCompanyInfo?.director || companyData.director || "",
+        bankName: mergedCompanyInfo?.bankName || companyData.bankName || "",
+        bitrix24: currentBitrix24,
+        landingPage: companyData.landingPage || null,
+        erpConfig: currentErpConfig,
+        erpSettings: currentErpConfig,
+        mapLink: mapLink || "",
+        deliveryTariffs: deliveryTariffs || null,
+        assemblyPercentage: assemblyPercentage ?? 10,
+        assemblyPercentages: assemblyPercentages || {},
+        assemblyIncludes: assemblyIncludes || [],
+        minAssemblyPrice: minAssemblyPrice ?? 0,
+        turnkeyAssemblyEnabled: !!turnkeyAssemblyEnabled,
+        extraAssemblyServices: extraAssemblyServices || [],
+        hardwareKitPrice: hardwareKitPrice || null,
+        specificationConfig: specificationConfig || null,
+        companyInfo: mergedCompanyInfo,
+        defaultCuttingType: defaultCuttingType || "saw",
+        calcMode: calcMode || "sheet",
+        trimming: trimming ?? 10,
+        sawKerf: sawKerf ?? 4,
+        cutterDiameter: cutterDiameter ?? 8,
+        productCategories: productCategories || [],
+      };
+      if (shouldExplicitlySaveCoefficients) {
+        companyRootPayload.coefficients = overrides?.coefficients || coefficients;
+        companyRootPayload._coefficientsExplicitSave = true;
+      }
+
       const savePromises = [
         setDoc(
           doc(db, "companies", companyData.id, "settings", "general"),
-          {
-            coefficients: overrides?.coefficients || coefficients,
-            calcMode,
-            trimming,
-            sawKerf,
-            cutterDiameter,
-            hardwareKitPrice,
-            assemblyPercentage,
-            assemblyPercentages,
-            minAssemblyPrice,
-            turnkeyAssemblyEnabled,
-            extraAssemblyServices,
-            assemblyIncludes,
-            deliveryTariffs,
-            mapLink,
-            productCategories,
-            defaultCuttingType,
-            companyInfo: mergedCompanyInfo,
-            catalogMaterials,
-            catalogServices,
-            customEdgeMapping,
-            specificationConfig,
-            landingPage: companyData.landingPage || null,
-            readyMadeConfig: companyData?.readyMadeConfig || null,
-            erpConfig: currentErpConfig,
-            erpSettings: currentErpConfig,
-          },
+          generalPayload,
           { merge: true },
         ),
         setDoc(
           doc(db, "companies", companyData.id, "settings", "production"),
-          {
-            ...contractConfig,
-            ...(overrides?.ownProductionConfig || ownProductionConfig),
-          },
+          productionPayload,
           { merge: true },
         ),
         setDoc(
@@ -43706,41 +43939,15 @@ export default function App() {
         ),
         setDoc(
           doc(db, "companies", companyData.id),
-          {
-            name: mergedCompanyInfo?.name || companyData.name || "",
-            phone: mergedCompanyInfo?.phone || companyData.phone || "",
-            city: mergedCompanyInfo?.city || companyData.city || "",
-            inn: mergedCompanyInfo?.inn || companyData.inn || "",
-            director: mergedCompanyInfo?.director || companyData.director || "",
-            bankName: mergedCompanyInfo?.bankName || companyData.bankName || "",
-            bitrix24: currentBitrix24,
-            landingPage: companyData.landingPage || null,
-            erpConfig: currentErpConfig,
-            erpSettings: currentErpConfig,
-            mapLink: mapLink || "",
-            deliveryTariffs: deliveryTariffs || null,
-            assemblyPercentage: assemblyPercentage ?? 10,
-            assemblyPercentages: assemblyPercentages || {},
-            assemblyIncludes: assemblyIncludes || [],
-            minAssemblyPrice: minAssemblyPrice ?? 0,
-            turnkeyAssemblyEnabled: !!turnkeyAssemblyEnabled,
-            extraAssemblyServices: extraAssemblyServices || [],
-            hardwareKitPrice: hardwareKitPrice || null,
-            specificationConfig: specificationConfig || null,
-            coefficients: overrides?.coefficients || coefficients,
-            companyInfo: mergedCompanyInfo,
-            defaultCuttingType: defaultCuttingType || "saw",
-            calcMode: calcMode || "sheet",
-            trimming: trimming ?? 10,
-            sawKerf: sawKerf ?? 4,
-            cutterDiameter: cutterDiameter ?? 8,
-            productCategories: productCategories || [],
-          },
+          companyRootPayload,
           { merge: true },
         ),
       ];
 
       await Promise.all(savePromises);
+      if (shouldExplicitlySaveCoefficients) {
+        coefficientsDirtyRef.current = false;
+      }
       touchSettingsLocal();
       lastTypedSpecificationConfigRef.current = Date.now();
 
@@ -43756,7 +43963,9 @@ export default function App() {
         extraAssemblyServices: extraAssemblyServices || prev?.extraAssemblyServices,
         hardwareKitPrice: hardwareKitPrice || prev?.hardwareKitPrice,
         specificationConfig: specificationConfig || prev?.specificationConfig,
-        coefficients: overrides?.coefficients || coefficients,
+        ...(shouldExplicitlySaveCoefficients
+          ? { coefficients: overrides?.coefficients || coefficients }
+          : {}),
         companyInfo: companyInfo || prev?.companyInfo,
       }));
 

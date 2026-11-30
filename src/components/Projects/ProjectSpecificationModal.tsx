@@ -251,6 +251,22 @@ export const ProjectSpecificationModal = ({
         });
       } catch (_) {}
 
+      // 4. Dispatch standard Bitrix24 system notification to the manufacturer portal
+      fetch("/api/bitrix24/notify-partner-order", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          manufacturerId,
+          salonId: companyId,
+          salonName: partnerSetData.originalSalonName,
+          orderId: setId,
+          orderName: project.name,
+          contractNumber: partnerSetData.contractNumber,
+          totalPrice: partnerSetData.totalPrice || 0,
+          itemsCount: 1,
+        }),
+      }).catch(() => {});
+
       onClose();
     } catch (err) {
       handleDbError(err, OperationType.CREATE, `companies/${manufacturerId}/projects`);

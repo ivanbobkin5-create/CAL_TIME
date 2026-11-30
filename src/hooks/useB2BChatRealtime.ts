@@ -150,6 +150,15 @@ export function useB2BChatRealtime({
 
   const hasLoadedRef = useRef(false);
 
+  const getThreadsCacheKey = (cid: string) => `b2b_chat_threads_v1:${cid}`;
+
+  const persistThreadsCache = useCallback((cid: string, list: B2BChatThread[]) => {
+    if (!cid || typeof window === "undefined") return;
+    try {
+      sessionStorage.setItem(getThreadsCacheKey(cid), JSON.stringify(list.slice(0, 120)));
+    } catch (_) {}
+  }, []);
+
   const fetchThreads = useCallback(async (silent = false) => {
     const cid = String(companyId || "").trim();
     if (!cid) return;
@@ -164,6 +173,7 @@ export function useB2BChatRealtime({
         const data = await res.json();
         if (data.success && Array.isArray(data.threads)) {
           setThreads(data.threads);
+          persistThreadsCache(cid, data.threads);
         }
       }
     } catch (err) {
@@ -173,7 +183,7 @@ export function useB2BChatRealtime({
       hasLoadedRef.current = true;
       setHasLoadedThreads(true);
     }
-  }, [companyId, dealId]);
+  }, [companyId, dealId, persistThreadsCache]);
 
   const markThreadRead = useCallback(
     async (opts: { threadId?: string; orderId?: string; dealId?: string | number | null }) => {
@@ -222,10 +232,26 @@ export function useB2BChatRealtime({
     if (!cid) {
       setThreads([]);
       setHasLoadedThreads(false);
+      hasLoadedRef.current = false;
       return;
     }
 
-    fetchThreads();
+    // Instant paint from sessionStorage cache while fetching fresh threads in background
+    let hydratedFromCache = false;
+    try {
+      const raw = sessionStorage.getItem(getThreadsCacheKey(cid));
+      if (raw) {
+        const cached = JSON.parse(raw);
+        if (Array.isArray(cached) && cached.length > 0) {
+          setThreads(cached);
+          hasLoadedRef.current = true;
+          setHasLoadedThreads(true);
+          hydratedFromCache = true;
+        }
+      }
+    } catch (_) {}
+
+    fetchThreads(hydratedFromCache);
 
     let es: EventSource | null = null;
     try {

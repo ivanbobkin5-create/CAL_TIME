@@ -79,6 +79,152 @@ async function checkPostgresStatus(): Promise<boolean> {
   return isPostgresAvailable;
 }
 
+// ============================================================================
+// PERMANENT MARKUP COEFFICIENT PROTECTION (Multi-Company Safe)
+// Guarantees coefficients NEVER reset on deploys, seeds, or implicit auto-saves
+// ============================================================================
+function hasMeaningfulCoefficients(val: any): boolean {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const keys = Object.keys(val);
+  if (keys.length === 0) return false;
+  if (
+    (val.retail && typeof val.retail === "object" && Object.keys(val.retail).length > 0) ||
+    (val.wholesale && typeof val.wholesale === "object" && Object.keys(val.wholesale).length > 0) ||
+    (val.designer && typeof val.designer === "object" && Object.keys(val.designer).length > 0)
+  ) {
+    return true;
+  }
+  return keys.some((k) => typeof val[k] === "number" || (val[k] && typeof val[k] === "object" && Object.keys(val[k]).length > 0));
+}
+
+function sanitizeIncomingForCoefficientProtection(
+  docPath: string,
+  existingData: any,
+  incomingData: any
+): {
+  sanitizedIncoming: any;
+  explicitSave: boolean;
+  companyId: string | null;
+  backupPatch: Record<string, any> | null;
+} {
+  if (!incomingData || typeof incomingData !== "object" || Array.isArray(incomingData)) {
+    return { sanitizedIncoming: incomingData, explicitSave: false, companyId: null, backupPatch: null };
+  }
+
+  const sanitizedIncoming: any = { ...incomingData };
+  const explicitSave = sanitizedIncoming._coefficientsExplicitSave === true;
+  delete sanitizedIncoming._coefficientsExplicitSave;
+
+  const parts = docPath.split("/");
+  const isCompanyPath = parts[0] === "companies" && Boolean(parts[1]);
+  const companyId = isCompanyPath ? parts[1] : null;
+  const isCompanyRoot = isCompanyPath && parts.length === 2;
+  const isGeneralSettings = isCompanyPath && docPath.endsWith("/settings/general");
+  const isProductionSettings = isCompanyPath && docPath.endsWith("/settings/production");
+  const isCategoriesSettings = isCompanyPath && docPath.endsWith("/settings/categories");
+
+  let backupPatch: Record<string, any> | null = null;
+
+  if (isGeneralSettings || isCompanyRoot) {
+    const existingHasCoeffs = hasMeaningfulCoefficients(existingData?.coefficients);
+    if (existingHasCoeffs && !explicitSave) {
+      if ("coefficients" in sanitizedIncoming) {
+        console.log(`[COEFF-GUARD] Preserved saved coefficients on implicit write to ${docPath}`);
+        delete sanitizedIncoming.coefficients;
+      }
+    } else if (explicitSave && hasMeaningfulCoefficients(sanitizedIncoming.coefficients)) {
+      const nowIso = new Date().toISOString();
+      sanitizedIncoming.coefficientsUpdatedAt = nowIso;
+      backupPatch = { coefficients: sanitizedIncoming.coefficients, coefficientsUpdatedAt: nowIso };
+    }
+  }
+
+  if (isProductionSettings) {
+    const hasExistingStd =
+      existingData?.standardCoefficients &&
+      typeof existingData.standardCoefficients === "object" &&
+      Object.keys(existingData.standardCoefficients).length > 0;
+    const hasExistingSalons =
+      existingData?.salonCoefficients &&
+      typeof existingData.salonCoefficients === "object" &&
+      Object.keys(existingData.salonCoefficients).length > 0;
+    const hasExistingBrands =
+      Array.isArray(existingData?.brandCoefficients) && existingData.brandCoefficients.length > 0;
+
+    if (!explicitSave) {
+      if (hasExistingStd && "standardCoefficients" in sanitizedIncoming) {
+        delete sanitizedIncoming.standardCoefficients;
+      }
+      if (hasExistingSalons && "salonCoefficients" in sanitizedIncoming) {
+        delete sanitizedIncoming.salonCoefficients;
+      }
+      if (hasExistingBrands && "brandCoefficients" in sanitizedIncoming) {
+        delete sanitizedIncoming.brandCoefficients;
+      }
+    } else {
+      const nowIso = new Date().toISOString();
+      sanitizedIncoming.coefficientsUpdatedAt = nowIso;
+      backupPatch = {
+        ...(sanitizedIncoming.standardCoefficients ? { standardCoefficients: sanitizedIncoming.standardCoefficients } : {}),
+        ...(sanitizedIncoming.salonCoefficients ? { salonCoefficients: sanitizedIncoming.salonCoefficients } : {}),
+        ...(Array.isArray(sanitizedIncoming.brandCoefficients) ? { brandCoefficients: sanitizedIncoming.brandCoefficients } : {}),
+        productionCoefficientsUpdatedAt: nowIso,
+      };
+    }
+  }
+
+  if (isCategoriesSettings) {
+    const existingCatCoeffs = existingData?.coefficients;
+    if (
+      existingCatCoeffs &&
+      typeof existingCatCoeffs === "object" &&
+      Object.keys(existingCatCoeffs).length > 0 &&
+      !explicitSave &&
+      sanitizedIncoming.coefficients &&
+      typeof sanitizedIncoming.coefficients === "object"
+    ) {
+      // Only keep genuinely new category keys; NEVER overwrite existing saved category coefficients
+      const preserved: Record<string, any> = { ...existingCatCoeffs };
+      for (const [k, v] of Object.entries(sanitizedIncoming.coefficients)) {
+        if (!(k in preserved)) {
+          preserved[k] = v;
+        }
+      }
+      sanitizedIncoming.coefficients = preserved;
+    }
+  }
+
+  return { sanitizedIncoming, explicitSave, companyId, backupPatch };
+}
+
+function persistCoefficientsBackup(companyId: string, backupPatch: Record<string, any>) {
+  if (!companyId || !backupPatch || Object.keys(backupPatch).length === 0) return;
+  const backupPath = `companies/${companyId}/settings/coefficients_backup`;
+  const backupCollection = `companies/${companyId}/settings`;
+  const payload = { ...backupPatch, updatedAt: new Date().toISOString() };
+  try {
+    localStore.setDoc(backupPath, backupCollection, "coefficients_backup", payload, true, !isPostgresAvailable);
+  } catch (_) {}
+
+  if (isPostgresAvailable) {
+    (async () => {
+      try {
+        const existing = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: backupPath } }));
+        const prevObj = existing ? JSON.parse(existing.data) : {};
+        const merged = safeDeepMerge(prevObj, payload);
+        await dbQueryWithRetry(() =>
+          prisma.dbDocument.upsert({
+            where: { path: backupPath },
+            create: { path: backupPath, collection: backupCollection, docId: "coefficients_backup", data: JSON.stringify(merged) },
+            update: { data: JSON.stringify(merged) },
+          })
+        );
+        localStore.markSynced(backupPath);
+      } catch (_) {}
+    })();
+  }
+}
+
 // Background sync for any documents updated while PostgreSQL was unreachable
 async function syncPendingDocsToPostgres() {
   const pending = localStore.getPendingSyncDocs();
@@ -86,16 +232,33 @@ async function syncPendingDocsToPostgres() {
   console.log(`--- [DATABASE] Syncing ${pending.length} documents to PostgreSQL ---`);
   for (const doc of pending) {
     try {
+      const isProtectedSettings =
+        doc.path.includes("/settings/") ||
+        (doc.path.startsWith("companies/") && doc.path.split("/").length === 2);
+
+      let dataToSave = doc.data;
+      if (isProtectedSettings) {
+        const existingPg = await prisma.dbDocument.findUnique({ where: { path: doc.path } });
+        if (existingPg) {
+          try {
+            const existingObj = JSON.parse(existingPg.data);
+            const pendingObj = typeof doc.data === "string" ? JSON.parse(doc.data) : doc.data;
+            const { sanitizedIncoming } = sanitizeIncomingForCoefficientProtection(doc.path, existingObj, pendingObj);
+            dataToSave = JSON.stringify(safeDeepMerge(existingObj, sanitizedIncoming));
+          } catch (_) {}
+        }
+      }
+
       await prisma.dbDocument.upsert({
         where: { path: doc.path },
         create: {
           path: doc.path,
           collection: doc.collection,
           docId: doc.docId,
-          data: doc.data,
+          data: dataToSave,
         },
         update: {
-          data: doc.data,
+          data: dataToSave,
         },
       });
       localStore.markSynced(doc.path);
@@ -146,9 +309,31 @@ class ConcurrencyLimiter {
 const dbLimiter = new ConcurrencyLimiter(25);
 let isReconnecting = false;
 
-// Simple in-memory cache is disabled to prevent stale/divergent data in multi-instance Cloud Run containers
+// B2B Messenger high-speed short-TTL caches (invalidated on writes)
+const b2bCompanyMetaCache = new Map<string, { value: any; expiresAt: number }>();
+const b2bPartnersResponseCache = new Map<string, { partners: any[]; expiresAt: number }>();
+let b2bAllCompaniesCache: { map: Map<string, any>; expiresAt: number } | null = null;
+let b2bThreadsMemoryCache: { map: Map<string, any>; hydratedFromPg: boolean; expiresAt: number } = {
+  map: new Map(),
+  hydratedFromPg: false,
+  expiresAt: 0,
+};
+
 function invalidateCache(docPath: string) {
-  // In-memory caching fully disabled
+  if (!docPath) return;
+  if (docPath.startsWith("companies/")) {
+    const cid = docPath.split("/")[1];
+    if (cid) {
+      b2bCompanyMetaCache.delete(cid);
+      b2bPartnersResponseCache.delete(cid);
+    }
+    if (docPath.split("/").length === 2 || docPath.includes("/settings/")) {
+      b2bAllCompaniesCache = null;
+    }
+    if (docPath.includes("/partner_sets/") || docPath.includes("/partner_projects/") || docPath.includes("/sets/") || docPath.includes("/projects/")) {
+      b2bPartnersResponseCache.clear();
+    }
+  }
 }
 
 // Robust database query wrapper with exponential backoff retry to handle transient connection drops/timeouts/shutdowns
@@ -266,6 +451,16 @@ async function startServer() {
           placementOptions = JSON.parse(rawOpts);
         } catch (_) {}
       }
+    }
+    const requestedTab =
+      query.tab ||
+      body.tab ||
+      (query.params && typeof query.params === "object" ? (query.params as any).tab : undefined) ||
+      placementOptions?.tab ||
+      placementOptions?.params?.tab ||
+      undefined;
+    if (requestedTab && !placementOptions.tab) {
+      placementOptions.tab = String(requestedTab);
     }
     let dealId: number | null = null;
     if (placementOptions?.ID && (!placement || String(placement).includes("DEAL") || placement === "DEFAULT")) {
@@ -551,8 +746,15 @@ function transliterate(str: string): string {
         }))
       ]);
       
-      let ownProducts = productDocs.map(d => ({ id: d.docId, ...JSON.parse(d.data) }));
-      let manufacturerProducts = mProductDocsRes.map(d => ({ id: d.docId, ...JSON.parse(d.data) }));
+      let ownProducts = productDocs.map(d => ({ id: d.docId, ...JSON.parse(d.data), companyId }));
+      let manufacturerProducts = mProductDocsRes.map(d => ({
+        id: d.docId,
+        ...JSON.parse(d.data),
+        companyId: companyData.manufacturerId,
+        isManufacturer: true,
+        fromProduction: true,
+        source: "manufacturer",
+      }));
       let allProducts = [...ownProducts, ...manufacturerProducts];
       
       const generalSettings = generalSettingsDoc ? JSON.parse(generalSettingsDoc.data) : null;
@@ -2472,7 +2674,11 @@ function transliterate(str: string): string {
         !localParsed.imageUrl &&
         (!Array.isArray(localParsed.images) || localParsed.images.length === 0);
 
+      const isCompanyRootDoc = docPath.startsWith("companies/") && docPath.split("/").length === 2;
       const isLiveSyncedDoc =
+        docPath.includes("/settings/") ||
+        isCompanyRootDoc ||
+        Boolean(localDoc?.isSeedFallback) ||
         docPath.includes("/projects/") ||
         docPath.includes("/sets/") ||
         docPath.includes("/projectSets/") ||
@@ -2484,8 +2690,25 @@ function transliterate(str: string): string {
         try {
           const doc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
           if (doc) {
-            localStore.setDoc(doc.path, doc.collection, doc.docId, doc.data, false, false);
             const parsed = JSON.parse(doc.data);
+            // Auto-recover coefficients from backup if settings/general somehow lost them
+            if (docPath.endsWith("/settings/general") && !hasMeaningfulCoefficients(parsed?.coefficients)) {
+              const cid = docPath.split("/")[1];
+              if (cid) {
+                try {
+                  const backupDoc = await dbQueryWithRetry(() =>
+                    prisma.dbDocument.findUnique({ where: { path: `companies/${cid}/settings/coefficients_backup` } })
+                  );
+                  if (backupDoc?.data) {
+                    const backupParsed = JSON.parse(backupDoc.data);
+                    if (hasMeaningfulCoefficients(backupParsed?.coefficients)) {
+                      parsed.coefficients = backupParsed.coefficients;
+                    }
+                  }
+                } catch (_) {}
+              }
+            }
+            localStore.setDoc(doc.path, doc.collection, doc.docId, JSON.stringify(parsed), false, false);
             return res.json(parsed);
           }
         } catch {
@@ -2735,8 +2958,10 @@ function transliterate(str: string): string {
         });
       }
 
-      // If fetching a products collection, strip heavy Base64 images for high-speed delivery while preserving external HTTP URLs and hasImage
+      // If fetching a products collection, strip heavy Base64 images for high-speed delivery while preserving external HTTP URLs, hasImage, and owner companyId
       if (colPath.endsWith("/products")) {
+        const ownerCompMatch = colPath.match(/^companies\/([^/]+)\/products$/);
+        const ownerCompanyId = ownerCompMatch ? ownerCompMatch[1] : undefined;
         mapped = mapped.map(item => {
           const hasImage = Boolean(
             item.data.hasImage ||
@@ -2747,6 +2972,9 @@ function transliterate(str: string): string {
             (Array.isArray(item.data.photos) && item.data.photos.length > 0)
           );
           const lightData = { ...item.data };
+          if (ownerCompanyId) {
+            lightData.companyId = ownerCompanyId;
+          }
           if (typeof lightData.image === "string" && (lightData.image.startsWith("data:") || lightData.image.length > 1000)) {
             delete lightData.image;
           }
@@ -2836,45 +3064,66 @@ function transliterate(str: string): string {
       const isCompanyRoot = docPath.startsWith("companies/") && docPath.split("/").length === 2;
       const shouldMerge = merge || docPath.includes("/settings/") || isCompanyRoot;
 
-      let mergedData = data;
+      let localExistingObj: any = {};
       const existingLocal = localStore.getDoc(docPath);
-      if (shouldMerge && existingLocal) {
+      if (existingLocal && !existingLocal.isSeedFallback) {
         try {
-          const exObj = typeof existingLocal.data === "string" ? JSON.parse(existingLocal.data) : existingLocal.data;
-          mergedData = safeDeepMerge(exObj, data);
+          localExistingObj = typeof existingLocal.data === "string" ? JSON.parse(existingLocal.data) : existingLocal.data;
+        } catch {}
+      }
+
+      const localGuard = sanitizeIncomingForCoefficientProtection(docPath, localExistingObj, data);
+      let mergedData = localGuard.sanitizedIncoming;
+      if (shouldMerge && existingLocal && !existingLocal.isSeedFallback) {
+        try {
+          mergedData = safeDeepMerge(localExistingObj, localGuard.sanitizedIncoming);
         } catch {}
       }
 
       // Always save to resilient local storage immediately
       localStore.setDoc(docPath, collection, docId, mergedData, shouldMerge, !isPostgresAvailable);
 
+      let backupTriggered = false;
+      if (localGuard.explicitSave && localGuard.companyId && localGuard.backupPatch) {
+        persistCoefficientsBackup(localGuard.companyId, localGuard.backupPatch);
+        backupTriggered = true;
+      }
+
       if (isPostgresAvailable) {
         try {
           if (shouldMerge) {
             const existing = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
             const existingData = existing ? JSON.parse(existing.data) : {};
-            let pgMergedData = safeDeepMerge(existingData, data);
+            const pgGuard = sanitizeIncomingForCoefficientProtection(docPath, existingData, data);
+            let pgMergedData = safeDeepMerge(existingData, pgGuard.sanitizedIncoming);
 
             if (
               docPath.endsWith("/settings/production") &&
               Array.isArray(existingData.extraFacadeTypes) &&
               existingData.extraFacadeTypes.length > 0 &&
-              (!Array.isArray(data.extraFacadeTypes) || data.extraFacadeTypes.length === 0) &&
-              !data._allowEmptyExtraFacades
+              (!Array.isArray(pgGuard.sanitizedIncoming?.extraFacadeTypes) || pgGuard.sanitizedIncoming.extraFacadeTypes.length === 0) &&
+              !pgGuard.sanitizedIncoming?._allowEmptyExtraFacades
             ) {
               pgMergedData.extraFacadeTypes = existingData.extraFacadeTypes;
             }
 
+            const pgJson = JSON.stringify(pgMergedData);
             await dbQueryWithRetry(() => prisma.dbDocument.upsert({
               where: { path: docPath },
-              create: { path: docPath, collection, docId, data: JSON.stringify(pgMergedData) },
-              update: { data: JSON.stringify(pgMergedData) }
+              create: { path: docPath, collection, docId, data: pgJson },
+              update: { data: pgJson }
             }));
+            // Keep localStore strictly synchronized with authoritative Postgres result
+            localStore.setDoc(docPath, collection, docId, pgJson, false, false);
+            if (!backupTriggered && pgGuard.explicitSave && pgGuard.companyId && pgGuard.backupPatch) {
+              persistCoefficientsBackup(pgGuard.companyId, pgGuard.backupPatch);
+            }
           } else {
+            const cleanJson = JSON.stringify(localGuard.sanitizedIncoming);
             await dbQueryWithRetry(() => prisma.dbDocument.upsert({
               where: { path: docPath },
-              create: { path: docPath, collection, docId, data: JSON.stringify(data) },
-              update: { data: JSON.stringify(data) }
+              create: { path: docPath, collection, docId, data: cleanJson },
+              update: { data: cleanJson }
             }));
           }
           localStore.markSynced(docPath);
@@ -2921,22 +3170,40 @@ function transliterate(str: string): string {
         }
       }
 
+      let existingLocalObj: any = {};
+      const existingLocal = localStore.getDoc(docPath);
+      if (existingLocal && !existingLocal.isSeedFallback) {
+        try {
+          existingLocalObj = typeof existingLocal.data === "string" ? JSON.parse(existingLocal.data) : existingLocal.data;
+        } catch {}
+      }
+      const localGuard = sanitizeIncomingForCoefficientProtection(docPath, existingLocalObj, data);
+
       // Always update local store
-      localStore.setDoc(docPath, docPath.split('/').slice(0, -1).join('/'), docPath.split('/').pop()!, data, true, !isPostgresAvailable);
+      localStore.setDoc(docPath, docPath.split('/').slice(0, -1).join('/'), docPath.split('/').pop()!, localGuard.sanitizedIncoming, true, !isPostgresAvailable);
+      if (localGuard.explicitSave && localGuard.companyId && localGuard.backupPatch) {
+        persistCoefficientsBackup(localGuard.companyId, localGuard.backupPatch);
+      }
 
       if (isPostgresAvailable) {
         try {
           const existing = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
           if (existing) {
             const existingData = JSON.parse(existing.data);
-            const newData = safeDeepMerge(existingData, data);
-            await dbQueryWithRetry(() => prisma.dbDocument.update({ where: { path: docPath }, data: { data: JSON.stringify(newData) } }));
+            const pgGuard = sanitizeIncomingForCoefficientProtection(docPath, existingData, data);
+            const newData = safeDeepMerge(existingData, pgGuard.sanitizedIncoming);
+            const newJson = JSON.stringify(newData);
+            await dbQueryWithRetry(() => prisma.dbDocument.update({ where: { path: docPath }, data: { data: newJson } }));
+            localStore.setDoc(docPath, docPath.split('/').slice(0, -1).join('/'), docPath.split('/').pop()!, newJson, false, false);
+            if (pgGuard.explicitSave && pgGuard.companyId && pgGuard.backupPatch) {
+              persistCoefficientsBackup(pgGuard.companyId, pgGuard.backupPatch);
+            }
           } else {
             const parts = docPath.split('/');
             const docId = parts.pop()!;
             const collection = parts.join('/');
             await dbQueryWithRetry(() => prisma.dbDocument.create({
-              data: { path: docPath, collection, docId, data: JSON.stringify(data) }
+              data: { path: docPath, collection, docId, data: JSON.stringify(localGuard.sanitizedIncoming) }
             }));
           }
           localStore.markSynced(docPath);
@@ -5411,6 +5678,412 @@ function transliterate(str: string): string {
     return null;
   }
 
+  // Validate Bitrix24 hostname to prevent SSRF against internal/private hosts
+  function isSafeBitrixHostname(host: string): boolean {
+    const clean = String(host || "").toLowerCase().trim().replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+    if (!clean || clean.length > 255) return false;
+    if (
+      clean === "localhost" ||
+      clean.startsWith("127.") ||
+      clean.startsWith("10.") ||
+      clean.startsWith("192.168.") ||
+      clean.startsWith("169.254.") ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(clean) ||
+      clean.includes(":") ||
+      !/^[a-z0-9.-]+\.[a-z]{2,}$/i.test(clean)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  async function resolveBitrixPortalTransport(targetCompanyId: string, rawCompData?: any) {
+    let compData = rawCompData || null;
+    if (!compData && targetCompanyId) {
+      const localDoc = localStore.getDoc(`companies/${targetCompanyId}`);
+      if (localDoc?.data) {
+        try { compData = JSON.parse(localDoc.data); } catch (_) {}
+      }
+      if (!compData && isPostgresAvailable) {
+        try {
+          const pgDoc = await dbQueryWithRetry(() =>
+            prisma.dbDocument.findUnique({ where: { path: `companies/${targetCompanyId}` } })
+          );
+          if (pgDoc?.data) compData = JSON.parse(pgDoc.data);
+        } catch (_) {}
+      }
+    }
+
+    let b24Info: any = { ...(compData?.bitrix24 || {}) };
+    const rawWebhook =
+      b24Info.webhookUrl ||
+      compData?.erpConfig?.bitrix24WebhookUrl ||
+      compData?.settings?.erp?.bitrix24WebhookUrl ||
+      "";
+    let cleanWebhook = normalizeBitrixWebhookUrl(rawWebhook);
+
+    let b24Domain = String(b24Info.domain || compData?.bitrix24Domain || "")
+      .replace(/^https?:\/\//i, "")
+      .replace(/\/.*$/, "")
+      .trim()
+      .toLowerCase();
+    if (!b24Domain && cleanWebhook) {
+      try {
+        b24Domain = new URL(cleanWebhook).hostname.toLowerCase();
+      } catch (_) {}
+    }
+
+    // Fallback: if OAuth tokens or appId live on a sibling b24_<domain> company doc, borrow them
+    if ((!b24Info.accessToken || !b24Info.appId) && (b24Domain || targetCompanyId)) {
+      const candidateDocs: any[] = [];
+      if (b24Domain) {
+        const b24Id = `b24_${b24Domain.replace(/[^a-z0-9_-]/gi, "_")}`;
+        const d = localStore.getDoc(`companies/${b24Id}`);
+        if (d?.data) candidateDocs.push(d);
+      }
+      if (candidateDocs.length === 0) {
+        const allLocal = localStore.getCollection("companies");
+        for (const d of allLocal) {
+          try {
+            const parsed = JSON.parse(d.data);
+            const dDom = String(parsed?.bitrix24?.domain || "").toLowerCase().trim();
+            if (
+              (b24Domain && dDom === b24Domain) ||
+              (parsed?.linkedToCompanyId && String(parsed.linkedToCompanyId) === String(targetCompanyId))
+            ) {
+              candidateDocs.push(d);
+            }
+          } catch (_) {}
+        }
+      }
+      for (const cd of candidateDocs) {
+        try {
+          const parsed = JSON.parse(cd.data);
+          if (parsed?.bitrix24) {
+            if (!b24Info.accessToken && parsed.bitrix24.accessToken) {
+              b24Info.accessToken = parsed.bitrix24.accessToken;
+              b24Info.refreshToken = parsed.bitrix24.refreshToken || b24Info.refreshToken;
+              b24Info.expires = parsed.bitrix24.expires || b24Info.expires;
+            }
+            if (!b24Info.appId && parsed.bitrix24.appId) b24Info.appId = parsed.bitrix24.appId;
+            if (!b24Info.memberId && parsed.bitrix24.memberId) b24Info.memberId = parsed.bitrix24.memberId;
+            if (!cleanWebhook && parsed.bitrix24.webhookUrl) {
+              cleanWebhook = normalizeBitrixWebhookUrl(parsed.bitrix24.webhookUrl);
+            }
+            if (!b24Domain && parsed.bitrix24.domain) {
+              b24Domain = String(parsed.bitrix24.domain).replace(/^https?:\/\//i, "").replace(/\/.*$/, "").trim().toLowerCase();
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    if (b24Domain && !isSafeBitrixHostname(b24Domain)) {
+      b24Domain = "";
+    }
+    if (cleanWebhook) {
+      try {
+        const parsedUrl = new URL(cleanWebhook);
+        if (parsedUrl.protocol !== "https:" || !isSafeBitrixHostname(parsedUrl.hostname)) {
+          cleanWebhook = "";
+        }
+      } catch (_) {
+        cleanWebhook = "";
+      }
+    }
+
+    let accessToken = String(b24Info.accessToken || "").trim();
+    const refreshToken = String(b24Info.refreshToken || "").trim();
+    const expires = Number(b24Info.expires || 0);
+
+    // Auto-refresh OAuth accessToken if expired or nearing expiry
+    if (
+      b24Domain &&
+      refreshToken &&
+      (!accessToken || (expires > 0 && Date.now() > expires - 60_000)) &&
+      process.env.B24_CLIENT_ID &&
+      process.env.B24_CLIENT_SECRET
+    ) {
+      try {
+        const refParams = new URLSearchParams({
+          grant_type: "refresh_token",
+          client_id: process.env.B24_CLIENT_ID,
+          client_secret: process.env.B24_CLIENT_SECRET,
+          refresh_token: refreshToken,
+        });
+        const refRes = await fetch(`https://oauth.bitrix.info/oauth/token/?${refParams.toString()}`, {
+          signal: AbortSignal.timeout(5000),
+        });
+        const refJson: any = await refRes.json().catch(() => ({}));
+        if (refJson.access_token) {
+          accessToken = refJson.access_token;
+          b24Info.accessToken = refJson.access_token;
+          b24Info.refreshToken = refJson.refresh_token || refreshToken;
+          b24Info.expires = Date.now() + Number(refJson.expires_in || 3600) * 1000;
+          if (compData && targetCompanyId) {
+            const updatedComp = {
+              ...compData,
+              bitrix24: {
+                ...(compData.bitrix24 || {}),
+                domain: b24Domain,
+                accessToken: b24Info.accessToken,
+                refreshToken: b24Info.refreshToken,
+                expires: b24Info.expires,
+              },
+            };
+            localStore.setDoc(`companies/${targetCompanyId}`, "companies", targetCompanyId, JSON.stringify(updatedComp), false, !isPostgresAvailable);
+            if (isPostgresAvailable) {
+              dbQueryWithRetry(() => prisma.dbDocument.upsert({
+                where: { path: `companies/${targetCompanyId}` },
+                create: { path: `companies/${targetCompanyId}`, collection: "companies", docId: targetCompanyId, data: JSON.stringify(updatedComp) },
+                update: { data: JSON.stringify(updatedComp) },
+              })).catch(() => {});
+            }
+          }
+        }
+      } catch (refErr) {
+        console.warn("[B24 NOTIFY] OAuth refresh failed:", refErr);
+      }
+    }
+
+    const callMethod = async (method: string, bodyObj: any = {}): Promise<{ ok: boolean; result?: any; error?: any }> => {
+      if (b24Domain && accessToken) {
+        try {
+          const r = await fetch(`https://${b24Domain}/rest/${method}.json`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ auth: accessToken, ...bodyObj }),
+            signal: AbortSignal.timeout(5000),
+          });
+          const j: any = await r.json().catch(() => ({}));
+          if (r.ok && j.result !== undefined && !j.error) {
+            return { ok: true, result: j.result };
+          }
+        } catch (_) {}
+      }
+      if (cleanWebhook) {
+        try {
+          const r = await fetch(`${cleanWebhook}/${method}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(bodyObj),
+            signal: AbortSignal.timeout(5000),
+          });
+          const j: any = await r.json().catch(() => ({}));
+          if (r.ok && j.result !== undefined && !j.error) {
+            return { ok: true, result: j.result };
+          }
+          return { ok: false, error: j.error_description || j.error || `HTTP ${r.status}` };
+        } catch (err: any) {
+          return { ok: false, error: err?.message || String(err) };
+        }
+      }
+      return { ok: false, error: "No Bitrix24 credentials" };
+    };
+
+    // Resolve and cache Marketplace appId via app.info if missing
+    let appId = String(b24Info.appId || "").trim();
+    if (!appId && b24Domain && (accessToken || cleanWebhook)) {
+      const infoRes = await callMethod("app.info", {});
+      if (infoRes.ok && infoRes.result?.ID) {
+        appId = String(infoRes.result.ID);
+        if (compData && targetCompanyId) {
+          const updatedComp = {
+            ...compData,
+            bitrix24: {
+              ...(compData.bitrix24 || {}),
+              domain: b24Domain,
+              appId,
+              ...(infoRes.result.CODE ? { appCode: String(infoRes.result.CODE) } : {}),
+            },
+          };
+          localStore.setDoc(`companies/${targetCompanyId}`, "companies", targetCompanyId, JSON.stringify(updatedComp), false, !isPostgresAvailable);
+          if (isPostgresAvailable) {
+            dbQueryWithRetry(() => prisma.dbDocument.upsert({
+              where: { path: `companies/${targetCompanyId}` },
+              create: { path: `companies/${targetCompanyId}`, collection: "companies", docId: targetCompanyId, data: JSON.stringify(updatedComp) },
+              update: { data: JSON.stringify(updatedComp) },
+            })).catch(() => {});
+          }
+        }
+      }
+    }
+
+    const portalOrigin = b24Domain ? `https://${b24Domain}` : "";
+    return {
+      hasTransport: Boolean((b24Domain && accessToken) || cleanWebhook),
+      portalOrigin,
+      b24Domain,
+      appId,
+      callMethod,
+    };
+  }
+
+  async function sendBitrix24PortalNotification(
+    targetCompanyId: string,
+    targetCompData: any,
+    opts: {
+      buildMessage: (ctx: { portalOrigin: string; appId: string; appUrl: string }) => { message: string; messageOut?: string };
+      tag: string;
+      dealId?: string | number | null;
+      notifyAllManagers?: boolean;
+      targetTab?: "partner_orders" | "messenger" | "";
+    }
+  ): Promise<{ sent: boolean; notifiedUsers: string[] }> {
+    const transport = await resolveBitrixPortalTransport(targetCompanyId, targetCompData);
+    if (!transport.hasTransport) {
+      return { sent: false, notifiedUsers: [] };
+    }
+
+    const recipientIds = new Set<string>();
+    const numericDealId = opts.dealId && /^\d+$/.test(String(opts.dealId).trim()) ? String(opts.dealId).trim() : "";
+
+    if (numericDealId) {
+      const dealRes = await transport.callMethod("crm.deal.get", { id: numericDealId });
+      if (dealRes.ok && dealRes.result?.ASSIGNED_BY_ID) {
+        recipientIds.add(String(dealRes.result.ASSIGNED_BY_ID));
+      }
+    }
+
+    if (opts.notifyAllManagers || recipientIds.size === 0) {
+      const adminsRes = await transport.callMethod("user.get", {
+        FILTER: { ACTIVE: true },
+        ADMIN: "Y",
+      });
+      if (adminsRes.ok && Array.isArray(adminsRes.result)) {
+        for (const u of adminsRes.result.slice(0, 10)) {
+          if (u?.ID) recipientIds.add(String(u.ID));
+        }
+      }
+    }
+
+    if (recipientIds.size === 0) {
+      const curRes = await transport.callMethod("user.current", {});
+      if (curRes.ok && curRes.result?.ID) {
+        recipientIds.add(String(curRes.result.ID));
+      }
+    }
+
+    if (recipientIds.size === 0) {
+      const activeRes = await transport.callMethod("user.get", { FILTER: { ACTIVE: true } });
+      if (activeRes.ok && Array.isArray(activeRes.result)) {
+        for (const u of activeRes.result.slice(0, 5)) {
+          if (u?.ID) recipientIds.add(String(u.ID));
+        }
+      }
+    }
+
+    if (recipientIds.size === 0) {
+      return { sent: false, notifiedUsers: [] };
+    }
+
+    const tabQuery = opts.targetTab ? `?tab=${encodeURIComponent(opts.targetTab)}` : "";
+    const appUrl = transport.portalOrigin
+      ? transport.appId
+        ? `${transport.portalOrigin}/marketplace/app/${transport.appId}/${tabQuery}`
+        : `${transport.portalOrigin}/marketplace/installed/`
+      : "";
+
+    const { message, messageOut } = opts.buildMessage({
+      portalOrigin: transport.portalOrigin,
+      appId: transport.appId,
+      appUrl,
+    });
+
+    const notifiedUsers: string[] = [];
+    for (const userId of recipientIds) {
+      const sysRes = await transport.callMethod("im.notify.system.add", {
+        USER_ID: userId,
+        MESSAGE: message,
+        ...(messageOut ? { MESSAGE_OUT: messageOut } : {}),
+        TAG: `${opts.tag}_U${userId}`,
+      });
+      if (sysRes.ok) {
+        notifiedUsers.push(userId);
+        continue;
+      }
+      // Fallback to personal notify if system notify is restricted on this portal
+      const persRes = await transport.callMethod("im.notify.personal.add", {
+        USER_ID: userId,
+        MESSAGE: message,
+        ...(messageOut ? { MESSAGE_OUT: messageOut } : {}),
+        TAG: `${opts.tag}_U${userId}`,
+      });
+      if (persRes.ok) {
+        notifiedUsers.push(userId);
+      }
+    }
+
+    return { sent: notifiedUsers.length > 0, notifiedUsers };
+  }
+
+  // Standard Bitrix24 notification when a salon submits a new partner order to a production
+  app.post("/api/bitrix24/notify-partner-order", async (req, res) => {
+    try {
+      const {
+        manufacturerId,
+        salonId,
+        salonName,
+        orderId,
+        orderName,
+        contractNumber,
+        totalPrice,
+        itemsCount,
+      } = req.body || {};
+
+      const cleanMfgId = String(manufacturerId || "").trim();
+      if (!cleanMfgId) {
+        return res.status(400).json({ success: false, error: "manufacturerId is required" });
+      }
+
+      const safeSalonName = String(salonName || "Салон-партнер").slice(0, 140);
+      const safeOrderName = String(orderName || `Заказ №${String(contractNumber || orderId || "").slice(0, 20)}`).slice(0, 180);
+      const safePrice = Number(totalPrice || 0);
+      const safeItems = Number(itemsCount || 1);
+      const safeOrderId = String(orderId || Date.now()).replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 64);
+
+      const notifResult = await sendBitrix24PortalNotification(cleanMfgId, null, {
+        tag: `MEBEL_PLAN_PARTNER_ORDER_${safeOrderId}`,
+        notifyAllManagers: true,
+        targetTab: "partner_orders",
+        buildMessage: ({ appUrl }) => {
+          const priceStr = safePrice > 0 ? `${Math.round(safePrice).toLocaleString("ru-RU")} ₽` : "по расчету";
+          const linkLine = appUrl
+            ? `\n[URL=${appUrl}]Открыть «Мебель План» → Заявки от партнеров[/URL]`
+            : "\nОткройте приложение «Мебель План» → вкладка «Заявки от партнеров».";
+          const text =
+            `[b]Мебель План — поступил новый заказ от партнера![/b]\n` +
+            `Салон: [b]${safeSalonName}[/b]\n` +
+            `Заказ: [b]${safeOrderName}[/b] (${safeItems} изд., сумма: ${priceStr})` +
+            linkLine;
+          const plain = `Мебель План: новый заказ от ${safeSalonName} — ${safeOrderName} (${priceStr})`;
+          return { message: text, messageOut: plain };
+        },
+      });
+
+      // Notify connected browser tabs via SSE as well
+      try {
+        broadcastB2BChatEvent([cleanMfgId], "partner:order", {
+          orderId: safeOrderId,
+          orderName: safeOrderName,
+          salonId: String(salonId || ""),
+          salonName: safeSalonName,
+          totalPrice: safePrice,
+          createdAt: new Date().toISOString(),
+        });
+      } catch (_) {}
+
+      return res.json({
+        success: true,
+        notificationSent: notifResult.sent,
+        notifiedUsers: notifResult.notifiedUsers,
+      });
+    } catch (e: any) {
+      console.error("Error in /api/bitrix24/notify-partner-order:", e);
+      return res.status(500).json({ success: false, error: e?.message || String(e) });
+    }
+  });
+
   app.post("/api/bitrix24/test", async (req, res) => {
     try {
       const rawUrl = req.body.webhookUrl;
@@ -5688,6 +6361,20 @@ function transliterate(str: string): string {
           expires: Date.now() + expiresIn * 1000,
         };
 
+        // Fetch and store Bitrix24 Marketplace app ID so notification deep links open directly into the app
+        try {
+          const appInfoRes = await fetch(`https://${domain}/rest/app.info.json?auth=${accessToken}`, {
+            signal: AbortSignal.timeout(4000),
+          });
+          const appInfoData: any = await appInfoRes.json().catch(() => ({}));
+          if (appInfoData?.result?.ID) {
+            companyData.bitrix24.appId = String(appInfoData.result.ID);
+            if (appInfoData.result.CODE) {
+              companyData.bitrix24.appCode = String(appInfoData.result.CODE);
+            }
+          }
+        } catch (_) {}
+
         // Query real administrator email, name, phone and photo from Bitrix24
         let realAdminEmail = "";
         let realAdminName = "";
@@ -5933,15 +6620,31 @@ function transliterate(str: string): string {
       let matchedCompany: any = null;
       let matchedDocId: string | null = null;
 
+      // Prefer explicitly linked web companies over auto-generated b24_* placeholder docs
       for (const doc of allCompanyDocs) {
         try {
           const cData = JSON.parse(doc.data);
-          if (cData.bitrix24?.domain?.toLowerCase() === cleanDomain || (memberId && cData.bitrix24?.memberId === memberId)) {
+          const isDomainMatch =
+            cData.bitrix24?.domain?.toLowerCase() === cleanDomain ||
+            (memberId && cData.bitrix24?.memberId === memberId);
+          if (!isDomainMatch) continue;
+          const isLinkedWeb = Boolean(cData.b24AccountLinked || !String(doc.docId || "").startsWith("b24_"));
+          if (!matchedCompany || isLinkedWeb) {
             matchedCompany = cData;
             matchedDocId = doc.docId;
-            break;
+            if (isLinkedWeb) break;
           }
         } catch (_) {}
+      }
+      // Follow redirect pointer if a b24_* placeholder doc was linked to a web company
+      if (matchedCompany?.linkedToCompanyId) {
+        const linkedTarget = allCompanyDocs.find((d: any) => d.docId === matchedCompany.linkedToCompanyId);
+        if (linkedTarget?.data) {
+          try {
+            matchedCompany = JSON.parse(linkedTarget.data);
+            matchedDocId = linkedTarget.docId;
+          } catch (_) {}
+        }
       }
 
       // If not matched by domain, search by ownerEmail, contactEmail or matching user profile
@@ -6485,6 +7188,29 @@ function transliterate(str: string): string {
         return res.status(404).json({ success: false, error: `Компания для аккаунта ${cleanEmail} не найдена в системе` });
       }
 
+      // Preserve any OAuth tokens / webhook / appId from an existing b24_<domain> install doc
+      let inheritedB24: Record<string, any> = {};
+      let tempB24DocId: string | null = null;
+      let tempB24DocData: any = null;
+      if (cleanDomain) {
+        const expectedB24Id = `b24_${cleanDomain.replace(/[^a-z0-9_-]/gi, "_")}`;
+        for (const doc of allCompanyDocs) {
+          if (doc.docId === targetDocId) continue;
+          try {
+            const cData = JSON.parse(doc.data);
+            const cDom = String(cData.bitrix24?.domain || "").toLowerCase().trim();
+            if (doc.docId === expectedB24Id || (doc.docId.startsWith("b24_") && cDom === cleanDomain)) {
+              tempB24DocId = doc.docId;
+              tempB24DocData = cData;
+              if (cData.bitrix24 && typeof cData.bitrix24 === "object") {
+                inheritedB24 = { ...cData.bitrix24 };
+              }
+              break;
+            }
+          } catch (_) {}
+        }
+      }
+
       const updatedCompany = {
         ...targetCompany,
         id: targetDocId,
@@ -6493,34 +7219,67 @@ function transliterate(str: string): string {
         b24AccountLinked: true,
         b24BannerDismissed: true,
         bitrix24: {
+          ...inheritedB24,
           ...(targetCompany.bitrix24 || {}),
+          ...(inheritedB24.accessToken && !targetCompany.bitrix24?.accessToken ? {
+            accessToken: inheritedB24.accessToken,
+            refreshToken: inheritedB24.refreshToken,
+            expires: inheritedB24.expires,
+          } : {}),
+          ...(inheritedB24.appId && !targetCompany.bitrix24?.appId ? { appId: inheritedB24.appId } : {}),
+          ...(inheritedB24.memberId && !targetCompany.bitrix24?.memberId ? { memberId: inheritedB24.memberId } : {}),
+          ...(inheritedB24.webhookUrl && !targetCompany.bitrix24?.webhookUrl ? { webhookUrl: inheritedB24.webhookUrl } : {}),
           ...(cleanDomain ? { domain: cleanDomain } : {})
         }
       };
 
-      if (isPostgresAvailable) {
-        await dbQueryWithRetry(() => prisma.dbDocument.upsert({
-          where: { path: `companies/${targetDocId}` },
-          create: {
-            path: `companies/${targetDocId}`,
-            collection: "companies",
-            docId: targetDocId,
-            data: JSON.stringify(updatedCompany)
-          },
-          update: {
-            data: JSON.stringify(updatedCompany)
-          }
-        })).catch(() => {});
-      }
       localStore.setDoc(`companies/${targetDocId}`, "companies", targetDocId, JSON.stringify(updatedCompany), false, !isPostgresAvailable);
+      if (isPostgresAvailable) {
+        await Promise.race([
+          dbQueryWithRetry(() => prisma.dbDocument.upsert({
+            where: { path: `companies/${targetDocId}` },
+            create: {
+              path: `companies/${targetDocId}`,
+              collection: "companies",
+              docId: targetDocId,
+              data: JSON.stringify(updatedCompany)
+            },
+            update: {
+              data: JSON.stringify(updatedCompany)
+            }
+          })),
+          new Promise((resolve) => setTimeout(resolve, 4000))
+        ]).catch(() => {});
+      }
 
-      const portalInfo = await fetchB24PortalUser(
-        targetDocId,
-        updatedCompany,
-        cleanEmail,
-        userProfileData?.b24UserId,
-        true
-      ).catch(() => null);
+      // Mark temporary b24_<domain> placeholder doc as redirected to the linked web company
+      if (tempB24DocId && tempB24DocData) {
+        const redirectedTemp = {
+          ...tempB24DocData,
+          linkedToCompanyId: targetDocId,
+          b24AccountLinked: true,
+        };
+        localStore.setDoc(`companies/${tempB24DocId}`, "companies", tempB24DocId, JSON.stringify(redirectedTemp), false, !isPostgresAvailable);
+        if (isPostgresAvailable) {
+          dbQueryWithRetry(() => prisma.dbDocument.upsert({
+            where: { path: `companies/${tempB24DocId}` },
+            create: { path: `companies/${tempB24DocId}`, collection: "companies", docId: tempB24DocId, data: JSON.stringify(redirectedTemp) },
+            update: { data: JSON.stringify(redirectedTemp) },
+          })).catch(() => {});
+        }
+      }
+
+      // Cap Bitrix24 profile fetch to 2.5s so slow/unreachable portal APIs never stall account linking
+      const portalInfo = await Promise.race([
+        fetchB24PortalUser(
+          targetDocId,
+          updatedCompany,
+          cleanEmail,
+          userProfileData?.b24UserId,
+          true
+        ).catch(() => null),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500))
+      ]);
 
       const mergedUser = applyUserProfilePriority(
         {
@@ -12349,7 +13108,12 @@ function transliterate(str: string): string {
     return null;
   };
 
-  const loadAllB2BChatThreads = async (): Promise<Map<string, any>> => {
+  const loadAllB2BChatThreads = async (forceRefresh = false): Promise<Map<string, any>> => {
+    const now = Date.now();
+    if (!forceRefresh && b2bThreadsMemoryCache.hydratedFromPg && now < b2bThreadsMemoryCache.expiresAt) {
+      return b2bThreadsMemoryCache.map;
+    }
+
     const threadMap = new Map<string, any>();
     const localList = localStore.getCollection("b2b_chat_threads");
     for (const d of localList) {
@@ -12358,6 +13122,7 @@ function transliterate(str: string): string {
         if (t && t.id) threadMap.set(String(t.id), t);
       } catch (_) {}
     }
+
     if (isPostgresAvailable) {
       try {
         const dbThreads = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
@@ -12367,15 +13132,29 @@ function transliterate(str: string): string {
           try {
             const t = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
             if (t && t.id) {
-              const existing = threadMap.get(String(t.id));
-              if (!existing || new Date(t.lastMessageAt || 0).getTime() > new Date(existing.lastMessageAt || 0).getTime()) {
-                threadMap.set(String(t.id), t);
+              const tid = String(t.id);
+              const existing = threadMap.get(tid);
+              if (!existing || new Date(t.lastMessageAt || 0).getTime() >= new Date(existing.lastMessageAt || 0).getTime()) {
+                threadMap.set(tid, t);
+                localStore.setDoc(`b2b_chat_threads/${tid}`, "b2b_chat_threads", tid, JSON.stringify(t), false, false);
               }
             }
           } catch (_) {}
         }
+        b2bThreadsMemoryCache = {
+          map: threadMap,
+          hydratedFromPg: true,
+          expiresAt: Date.now() + 20000
+        };
+        return threadMap;
       } catch (_) {}
     }
+
+    b2bThreadsMemoryCache = {
+      map: threadMap,
+      hydratedFromPg: false,
+      expiresAt: Date.now() + 8000
+    };
     return threadMap;
   };
 
@@ -12385,6 +13164,13 @@ function transliterate(str: string): string {
     const itemPath = `${coll}/${threadId}`;
     const jsonStr = JSON.stringify(threadDoc);
     localStore.setDoc(itemPath, coll, threadId, jsonStr, true, false);
+    b2bThreadsMemoryCache.map.set(threadId, threadDoc);
+    if (Array.isArray(threadDoc.participants)) {
+      threadDoc.participants.forEach((p: string) => p && b2bPartnersResponseCache.delete(String(p)));
+    }
+    if (threadDoc.salonCompanyId) b2bPartnersResponseCache.delete(String(threadDoc.salonCompanyId));
+    if (threadDoc.productionCompanyId) b2bPartnersResponseCache.delete(String(threadDoc.productionCompanyId));
+
     if (isPostgresAvailable) {
       dbQueryWithRetry(() => prisma.dbDocument.upsert({
         where: { path: itemPath },
@@ -12452,87 +13238,169 @@ function transliterate(str: string): string {
     return raw;
   };
 
+  const pickB2BCompanyLogo = (obj: any): string => {
+    if (!obj || typeof obj !== "object") return "";
+    const cands = [
+      obj.logoUrl,
+      obj.companyLogo,
+      obj.logo,
+      obj.specificationConfig?.companyLogo,
+      obj.companyInfo?.logo,
+      obj.companyInfo?.logoUrl,
+      obj.landingPage?.logoUrl,
+      obj.landingPage?.logo,
+      obj.settings?.logoUrl,
+      obj.settings?.companyLogo
+    ];
+    for (const c of cands) {
+      if (typeof c === "string" && c.trim()) return c.trim();
+    }
+    return "";
+  };
+
+  // High-speed batched resolver: 0 DB queries on cache hit, MAX 1 batched findMany on cache miss
+  const batchResolveB2BCompanyVisualMeta = async (targetIds: string[]): Promise<Map<string, any>> => {
+    const result = new Map<string, any>();
+    const now = Date.now();
+    const uncachedIds: string[] = [];
+
+    for (const rawId of targetIds) {
+      const cid = String(rawId || "").trim();
+      if (!cid || result.has(cid)) continue;
+      const cached = b2bCompanyMetaCache.get(cid);
+      if (cached && now < cached.expiresAt) {
+        result.set(cid, cached.value);
+      } else {
+        uncachedIds.push(cid);
+      }
+    }
+
+    if (uncachedIds.length === 0) return result;
+
+    // Collect docs already in localStore, and list any missing paths for a single batched Postgres fetch
+    const docByPath = new Map<string, any>();
+    const missingPaths: string[] = [];
+
+    for (const cid of uncachedIds) {
+      const paths = [
+        `companies/${cid}`,
+        `companies/${cid}/settings/general`,
+        `companies/${cid}/settings/specification`,
+        `companies/${cid}/settings/production`,
+      ];
+      for (const p of paths) {
+        const local = localStore.getDoc(p);
+        if (local?.data) {
+          docByPath.set(p, parseDocSafe(local.data));
+        } else {
+          missingPaths.push(p);
+        }
+      }
+    }
+
+    if (missingPaths.length > 0 && isPostgresAvailable) {
+      try {
+        const dbDocs = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findMany({ where: { path: { in: missingPaths } } })
+        );
+        for (const d of dbDocs) {
+          const parsed = parseDocSafe(d.data);
+          if (parsed) {
+            docByPath.set(d.path, parsed);
+            localStore.setDoc(d.path, d.collection, d.docId, d.data, false, false);
+          }
+        }
+      } catch (_) {}
+    }
+
+    const expiresAt = Date.now() + 60000;
+    for (const cid of uncachedIds) {
+      const compDoc = docByPath.get(`companies/${cid}`) || null;
+      const generalDoc = docByPath.get(`companies/${cid}/settings/general`) || null;
+      const specDoc = docByPath.get(`companies/${cid}/settings/specification`) || null;
+      const prodDoc = docByPath.get(`companies/${cid}/settings/production`) || null;
+
+      const logoUrl =
+        pickB2BCompanyLogo(compDoc) ||
+        pickB2BCompanyLogo(generalDoc) ||
+        pickB2BCompanyLogo(specDoc) ||
+        "";
+
+      const city = String(
+        compDoc?.city ||
+          compDoc?.companyInfo?.city ||
+          compDoc?.settings?.production?.city ||
+          generalDoc?.companyInfo?.city ||
+          generalDoc?.city ||
+          prodDoc?.city ||
+          ""
+      ).trim();
+
+      const rawType = String(compDoc?.type || compDoc?.companyType || "").toLowerCase();
+      const isProduction =
+        rawType.includes("производ") ||
+        rawType.includes("фабрик") ||
+        rawType === "production" ||
+        rawType === "manufacturer" ||
+        compDoc?.isProduction === true;
+
+      const meta = {
+        id: cid,
+        name: String(
+          compDoc?.name ||
+            compDoc?.companyName ||
+            compDoc?.companyInfo?.name ||
+            generalDoc?.companyInfo?.name ||
+            ""
+        ).trim(),
+        city,
+        role: isProduction ? ("Производство" as const) : ("Салон" as const),
+        isProduction,
+        logoUrl
+      };
+      b2bCompanyMetaCache.set(cid, { value: meta, expiresAt });
+      result.set(cid, meta);
+    }
+
+    return result;
+  };
+
   const resolveB2BCompanyVisualMeta = async (targetId: string) => {
     const cid = String(targetId || "").trim();
     if (!cid) return null;
+    const map = await batchResolveB2BCompanyVisualMeta([cid]);
+    return map.get(cid) || null;
+  };
 
-    const compDoc = await resolveB2BCompanyDoc(cid);
-    const loadSubDoc = async (subPath: string) => {
-      const local = localStore.getDoc(subPath);
-      if (local?.data) return parseDocSafe(local.data);
-      if (isPostgresAvailable) {
-        try {
-          const dbDoc = await dbQueryWithRetry(() =>
-            prisma.dbDocument.findUnique({ where: { path: subPath } })
-          );
-          if (dbDoc?.data) return parseDocSafe(dbDoc.data);
-        } catch (_) {}
-      }
-      return null;
-    };
-
-    const pickLogo = (obj: any): string => {
-      if (!obj || typeof obj !== "object") return "";
-      const cands = [
-        obj.logoUrl,
-        obj.companyLogo,
-        obj.logo,
-        obj.specificationConfig?.companyLogo,
-        obj.companyInfo?.logo,
-        obj.companyInfo?.logoUrl,
-        obj.landingPage?.logoUrl,
-        obj.landingPage?.logo,
-        obj.settings?.logoUrl,
-        obj.settings?.companyLogo
-      ];
-      for (const c of cands) {
-        if (typeof c === "string" && c.trim()) return c.trim();
-      }
-      return "";
-    };
-
-    let logoUrl = pickLogo(compDoc);
-    let city = String(
-      compDoc?.city ||
-        compDoc?.companyInfo?.city ||
-        compDoc?.settings?.production?.city ||
-        ""
-    ).trim();
-
-    if (!logoUrl || !city) {
-      const generalDoc = await loadSubDoc(`companies/${cid}/settings/general`);
-      if (!logoUrl) logoUrl = pickLogo(generalDoc);
-      if (!city) {
-        city = String(generalDoc?.companyInfo?.city || generalDoc?.city || "").trim();
+  const getCachedAllCompaniesMap = async (): Promise<Map<string, any>> => {
+    const now = Date.now();
+    if (b2bAllCompaniesCache && now < b2bAllCompaniesCache.expiresAt) {
+      return b2bAllCompaniesCache.map;
+    }
+    const companiesById = new Map<string, any>();
+    for (const [docPath, doc] of localStore.entries()) {
+      if (docPath.startsWith("companies/") && docPath.split("/").length === 2) {
+        const id = docPath.split("/")[1];
+        const parsed = parseDocSafe(doc.data);
+        if (parsed) companiesById.set(id, { id, ...parsed });
       }
     }
-
-    if (!logoUrl) {
-      const specDoc = await loadSubDoc(`companies/${cid}/settings/specification`);
-      logoUrl = pickLogo(specDoc);
+    if (isPostgresAvailable) {
+      try {
+        const dbComps = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findMany({ where: { collection: "companies" } })
+        );
+        for (const d of dbComps) {
+          const parsed = parseDocSafe(d.data);
+          if (parsed) {
+            companiesById.set(d.docId, { id: d.docId, ...parsed });
+            localStore.setDoc(d.path, d.collection, d.docId, d.data, false, false);
+          }
+        }
+      } catch (_) {}
     }
-
-    if (!city) {
-      const prodDoc = await loadSubDoc(`companies/${cid}/settings/production`);
-      city = String(prodDoc?.city || "").trim();
-    }
-
-    const rawType = String(compDoc?.type || compDoc?.companyType || "").toLowerCase();
-    const isProduction =
-      rawType.includes("производ") ||
-      rawType.includes("фабрик") ||
-      rawType === "production" ||
-      rawType === "manufacturer" ||
-      compDoc?.isProduction === true;
-
-    return {
-      id: cid,
-      name: String(compDoc?.name || compDoc?.companyName || compDoc?.companyInfo?.name || "").trim(),
-      city,
-      role: isProduction ? ("Производство" as const) : ("Салон" as const),
-      isProduction,
-      logoUrl: logoUrl || ""
-    };
+    b2bAllCompaniesCache = { map: companiesById, expiresAt: Date.now() + 60000 };
+    return companiesById;
   };
 
   app.get("/api/bitrix24/b2b-chat/partners", async (req, res) => {
@@ -12542,28 +13410,12 @@ function transliterate(str: string): string {
         return res.status(400).json({ success: false, error: "companyId is required" });
       }
 
-      // Load all companies from localStore + Postgres
-      const companiesById = new Map<string, any>();
-      for (const [docPath, doc] of localStore.entries()) {
-        if (docPath.startsWith("companies/") && docPath.split("/").length === 2) {
-          const id = docPath.split("/")[1];
-          const parsed = parseDocSafe(doc.data);
-          if (parsed) companiesById.set(id, { id, ...parsed });
-        }
+      const cachedResp = b2bPartnersResponseCache.get(companyId);
+      if (cachedResp && Date.now() < cachedResp.expiresAt) {
+        return res.json({ success: true, partners: cachedResp.partners });
       }
-      if (isPostgresAvailable) {
-        try {
-          const dbComps = await dbQueryWithRetry(() =>
-            prisma.dbDocument.findMany({ where: { collection: "companies" } })
-          );
-          for (const d of dbComps) {
-            if (!companiesById.has(d.docId)) {
-              const parsed = parseDocSafe(d.data);
-              if (parsed) companiesById.set(d.docId, { id: d.docId, ...parsed });
-            }
-          }
-        } catch (_) {}
-      }
+
+      const companiesById = await getCachedAllCompaniesMap();
 
       const selfComp = companiesById.get(companyId) || (await resolveB2BCompanyDoc(companyId)) || {};
       const selfRawType = String(selfComp?.type || selfComp?.companyType || "").toLowerCase();
@@ -12734,35 +13586,35 @@ function transliterate(str: string): string {
         }
       }
 
-      // Build final partner list with logos & stats
-      const partners = await Promise.all(
-        Array.from(partnerIds).map(async (pid) => {
-          const meta = await resolveB2BCompanyVisualMeta(pid);
-          const tStats = partnerThreadStats.get(pid) || { threadCount: 0, unreadCount: 0, lastMessageAt: "" };
-          const oStats = orderStatsByPartner.get(pid);
-          const pair = [companyId, pid].sort();
-          const generalThreadId = `general__${pair[0]}__${pair[1]}`;
+      // Build final partner list with logos & stats in a SINGLE batched lookup
+      const partnerIdList = Array.from(partnerIds);
+      const partnerMetaMap = await batchResolveB2BCompanyVisualMeta(partnerIdList);
+      const partners = partnerIdList.map((pid) => {
+        const meta = partnerMetaMap.get(pid);
+        const tStats = partnerThreadStats.get(pid) || { threadCount: 0, unreadCount: 0, lastMessageAt: "" };
+        const oStats = orderStatsByPartner.get(pid);
+        const pair = [companyId, pid].sort();
+        const generalThreadId = `general__${pair[0]}__${pair[1]}`;
 
-          return {
-            id: pid,
-            name: meta?.name || fallbackPartnerNames.get(pid) || `Компания ${pid.slice(0, 6)}`,
-            city: meta?.city || "",
-            role: meta?.role || (selfIsProduction ? "Салон" : "Производство"),
-            logoUrl: meta?.logoUrl || "",
-            threadCount: tStats.threadCount,
-            unreadCount: tStats.unreadCount,
-            lastMessageAt: tStats.lastMessageAt,
-            generalThreadId,
-            stats: {
-              totalOrders: oStats?.totalOrders || 0,
-              inWorkOrders: oStats?.inWorkOrders || 0,
-              completedOrders: oStats?.completedOrders || 0,
-              totalRevenue: Math.round(oStats?.totalRevenue || 0),
-              lastOrderAt: oStats?.lastOrderAt || ""
-            }
-          };
-        })
-      );
+        return {
+          id: pid,
+          name: meta?.name || fallbackPartnerNames.get(pid) || `Компания ${pid.slice(0, 6)}`,
+          city: meta?.city || "",
+          role: meta?.role || (selfIsProduction ? "Салон" : "Производство"),
+          logoUrl: meta?.logoUrl || "",
+          threadCount: tStats.threadCount,
+          unreadCount: tStats.unreadCount,
+          lastMessageAt: tStats.lastMessageAt,
+          generalThreadId,
+          stats: {
+            totalOrders: oStats?.totalOrders || 0,
+            inWorkOrders: oStats?.inWorkOrders || 0,
+            completedOrders: oStats?.completedOrders || 0,
+            totalRevenue: Math.round(oStats?.totalRevenue || 0),
+            lastOrderAt: oStats?.lastOrderAt || ""
+          }
+        };
+      });
 
       partners.sort((a, b) => {
         if (b.unreadCount !== a.unreadCount) return b.unreadCount - a.unreadCount;
@@ -12771,6 +13623,7 @@ function transliterate(str: string): string {
         return a.name.localeCompare(b.name, "ru");
       });
 
+      b2bPartnersResponseCache.set(companyId, { partners, expiresAt: Date.now() + 15000 });
       res.json({ success: true, partners });
     } catch (e: any) {
       console.error("Error fetching b2b chat partners:", e);
@@ -12787,19 +13640,10 @@ function transliterate(str: string): string {
       }
 
       const threadMap = await loadAllB2BChatThreads();
-      const companyThreads: any[] = [];
+      const memberThreads: any[] = [];
+      const companyIdsToResolve = new Set<string>();
       let totalUnread = 0;
       let dealUnreadCount = 0;
-
-      const metaCache = new Map<string, Awaited<ReturnType<typeof resolveB2BCompanyVisualMeta>>>();
-      const getMetaCached = async (cid?: string) => {
-        const clean = String(cid || "").trim();
-        if (!clean) return null;
-        if (!metaCache.has(clean)) {
-          metaCache.set(clean, await resolveB2BCompanyVisualMeta(clean));
-        }
-        return metaCache.get(clean) || null;
-      };
 
       for (const thread of threadMap.values()) {
         const participants: string[] = Array.isArray(thread.participants) ? thread.participants.map(String) : [];
@@ -12830,14 +13674,18 @@ function transliterate(str: string): string {
           }
         }
 
-        const [salonMeta, prodMeta] = await Promise.all([
-          getMetaCached(thread.salonCompanyId),
-          getMetaCached(thread.productionCompanyId)
-        ]);
+        if (thread.salonCompanyId) companyIdsToResolve.add(String(thread.salonCompanyId).trim());
+        if (thread.productionCompanyId) companyIdsToResolve.add(String(thread.productionCompanyId).trim());
+        memberThreads.push({ thread, unread });
+      }
 
+      const metaMap = await batchResolveB2BCompanyVisualMeta(Array.from(companyIdsToResolve));
+      const companyThreads = memberThreads.map(({ thread, unread }) => {
+        const salonMeta = thread.salonCompanyId ? metaMap.get(String(thread.salonCompanyId).trim()) : null;
+        const prodMeta = thread.productionCompanyId ? metaMap.get(String(thread.productionCompanyId).trim()) : null;
         const isGeneral = Boolean(thread.isGeneral || String(thread.orderId || "").startsWith("general__"));
 
-        companyThreads.push({
+        return {
           ...thread,
           isGeneral,
           salonCompanyName: salonMeta?.name || thread.salonCompanyName,
@@ -12845,8 +13693,8 @@ function transliterate(str: string): string {
           salonCompanyLogo: salonMeta?.logoUrl || thread.salonCompanyLogo || "",
           productionCompanyLogo: prodMeta?.logoUrl || thread.productionCompanyLogo || "",
           unreadCount: unread
-        });
-      }
+        };
+      });
 
       companyThreads.sort(
         (a, b) => new Date(b.lastMessageAt || 0).getTime() - new Date(a.lastMessageAt || 0).getTime()
@@ -12967,41 +13815,43 @@ function transliterate(str: string): string {
         idVariants.add(d.replace(/^b24_deal_/, ""));
       }
 
-      // Check all related docs in localStore and Postgres (sets, partner_sets, projects, partner_projects)
-      const inspectDocs = async (key: string) => {
-        const foundData: any[] = [];
-        for (const [path, doc] of localStore.entries()) {
-          if (path.endsWith(`/${key}`) || path.includes(`/${key}/`)) {
-            try {
-              foundData.push(typeof doc.data === "string" ? JSON.parse(doc.data) : doc.data);
-            } catch (_) {}
+      const isGeneralOrder = Boolean(orderId && String(orderId).trim().startsWith("general__"));
+
+      // 1. Fast path: resolve known aliases, dealIds, and read receipts directly from cached threads
+      let lastReadAtByCompany: Record<string, string> = {};
+      let matchedThread = false;
+      try {
+        const threadMap = await loadAllB2BChatThreads();
+        for (const t of threadMap.values()) {
+          const tAliases: string[] = Array.isArray(t.aliases) ? t.aliases.map(String) : [];
+          const tDeals: string[] = Array.isArray(t.dealIds) ? t.dealIds.map(String) : [];
+          if (
+            idVariants.has(String(t.id)) ||
+            idVariants.has(String(t.orderId || "")) ||
+            tAliases.some((a) => idVariants.has(a)) ||
+            tDeals.some((d) => idVariants.has(d))
+          ) {
+            matchedThread = true;
+            if (t.id) idVariants.add(String(t.id));
+            if (t.orderId) idVariants.add(String(t.orderId));
+            tAliases.forEach((a) => a && idVariants.add(String(a)));
+            tDeals.forEach((d) => {
+              if (d) {
+                idVariants.add(String(d));
+                idVariants.add(`b24_deal_${d}`);
+              }
+            });
+            lastReadAtByCompany = t.lastReadAtByCompany || {};
+            break;
           }
         }
-        if (isPostgresAvailable) {
-          try {
-            const dbDocs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
-              where: {
-                OR: [
-                  { docId: key },
-                  { path: { contains: key } }
-                ]
-              }
-            }));
-            for (const d of dbDocs) {
-              try {
-                foundData.push(typeof d.data === "string" ? JSON.parse(d.data) : d.data);
-              } catch (_) {}
-            }
-          } catch (_) {}
-        }
-        return foundData;
-      };
+      } catch (_) {}
 
-      const initialKeys = Array.from(idVariants);
-      for (const k of initialKeys) {
-        const dataList = await inspectDocs(k);
-        for (const item of dataList) {
-          if (!item) continue;
+      // 2. For non-general order chats, enrich aliases from fast in-memory localStore (never full-table Postgres LIKE scan!)
+      if (!isGeneralOrder) {
+        const initialKeys = Array.from(idVariants);
+        const absorbItemAliases = (item: any) => {
+          if (!item || typeof item !== "object") return;
           if (item.bitrix24DealId) {
             idVariants.add(String(item.bitrix24DealId));
             idVariants.add(`b24_deal_${item.bitrix24DealId}`);
@@ -13014,15 +13864,38 @@ function transliterate(str: string): string {
           if (item.data?.setId) idVariants.add(String(item.data.setId));
           if (item.sourceProjectId) idVariants.add(String(item.sourceProjectId));
           if (Array.isArray(item.projectIds)) {
-            item.projectIds.forEach((pid: string) => idVariants.add(String(pid)));
+            item.projectIds.forEach((pid: string) => pid && idVariants.add(String(pid)));
           }
           if (Array.isArray(item.subProjects)) {
-            item.subProjects.forEach((sp: any) => sp.id && idVariants.add(String(sp.id)));
+            item.subProjects.forEach((sp: any) => sp?.id && idVariants.add(String(sp.id)));
           }
           if (item.contractNumber) idVariants.add(String(item.contractNumber));
           if (Array.isArray(item.aliases)) {
             item.aliases.forEach((a: string) => a && idVariants.add(String(a)));
           }
+        };
+
+        for (const [docPath, doc] of localStore.entries()) {
+          if (docPath.startsWith("b2b_order_chats/")) continue;
+          const docIdPart = doc.docId || docPath.split("/").pop() || "";
+          if (initialKeys.includes(docIdPart)) {
+            absorbItemAliases(parseDocSafe(doc.data));
+          }
+        }
+
+        // Only query Postgres by exact indexed docId (never slow path LIKE '%key%') if no thread matched yet
+        if (!matchedThread && isPostgresAvailable && initialKeys.length > 0) {
+          try {
+            const dbDocs = await dbQueryWithRetry(() =>
+              prisma.dbDocument.findMany({
+                where: { docId: { in: initialKeys } },
+                take: 15
+              })
+            );
+            for (const d of dbDocs) {
+              absorbItemAliases(parseDocSafe(d.data));
+            }
+          } catch (_) {}
         }
       }
 
@@ -13041,7 +13914,7 @@ function transliterate(str: string): string {
         }
       }
 
-      if (isPostgresAvailable) {
+      if (isPostgresAvailable && collections.length > 0) {
         try {
           const messagesDocs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
             where: { collection: { in: collections } }
@@ -13049,8 +13922,11 @@ function transliterate(str: string): string {
           for (const d of messagesDocs) {
             try {
               const msg = JSON.parse(d.data);
-              if (msg && msg.id && !messageMap.has(msg.id)) {
-                messageMap.set(msg.id, msg);
+              if (msg && msg.id) {
+                localStore.setDoc(d.path, d.collection, d.docId, d.data, false, false);
+                if (!messageMap.has(msg.id)) {
+                  messageMap.set(msg.id, msg);
+                }
               }
             } catch (_) {}
           }
@@ -13060,23 +13936,6 @@ function transliterate(str: string): string {
       const messages = Array.from(messageMap.values())
         .filter((m) => !m.deleted)
         .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
-
-      // Look up matching thread for read receipts (lastReadAtByCompany)
-      let lastReadAtByCompany: Record<string, string> = {};
-      try {
-        const threadMap = await loadAllB2BChatThreads();
-        for (const t of threadMap.values()) {
-          const tAliases: string[] = Array.isArray(t.aliases) ? t.aliases.map(String) : [];
-          if (
-            idVariants.has(String(t.id)) ||
-            idVariants.has(String(t.orderId || "")) ||
-            tAliases.some((a) => idVariants.has(a))
-          ) {
-            lastReadAtByCompany = t.lastReadAtByCompany || {};
-            break;
-          }
-        }
-      } catch (_) {}
 
       res.json({ success: true, messages, lastReadAtByCompany });
     } catch (e: any) {
@@ -13559,89 +14418,46 @@ function transliterate(str: string): string {
         }
       );
 
-      // Dispatch cross-portal Bitrix24 system notification with clickable Deal link
+      // Dispatch cross-portal Bitrix24 system notification (supports BOTH OAuth Marketplace installs AND webhooks)
       let notificationSent = false;
-      const targetWebhookUrl: string | null = targetCompData?.bitrix24?.webhookUrl || null;
-      const targetDomain: string | null = targetCompData?.bitrix24?.domain || targetCompData?.bitrix24Domain || null;
-      let targetManagerId: any = null;
-
-      if (targetWebhookUrl) {
-        const cleanWebhook = targetWebhookUrl.replace(/\/$/, "");
+      try {
         const notifyDealId =
           resolvedTargetDealId ||
           (senderType === "production" ? salonDealId : productionDealId) ||
           mergedDealIds[0] ||
           "";
+        const orderLabel = updatedThread.orderName;
+        const shortSnippet = previewText.length > 140 ? previewText.substring(0, 137) + "..." : previewText;
+        const partnerRoleLabel = senderType === "production" ? "Производство" : "Партнер (Салон)";
 
-        let portalOrigin = "";
-        try {
-          portalOrigin = new URL(cleanWebhook).origin;
-        } catch (_) {}
-        if (!portalOrigin && targetDomain) {
-          const cleanDom = String(targetDomain).replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
-          if (cleanDom) portalOrigin = `https://${cleanDom}`;
-        }
-
-        if (notifyDealId && /^\d+$/.test(String(notifyDealId))) {
-          try {
-            const dealRes = await fetch(`${cleanWebhook}/crm.deal.get`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ id: notifyDealId })
-            });
-            if (dealRes.ok) {
-              const dealJson = await dealRes.json();
-              targetManagerId = dealJson.result?.ASSIGNED_BY_ID;
-            }
-          } catch (_) {}
-        }
-
-        if (!targetManagerId) {
-          try {
-            const userRes = await fetch(`${cleanWebhook}/user.current`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" }
-            });
-            if (userRes.ok) {
-              const userJson = await userRes.json();
-              targetManagerId = userJson.result?.ID;
-            }
-          } catch (_) {}
-        }
-
-        if (targetManagerId) {
-          try {
-            const orderLabel = updatedThread.orderName;
-            const shortSnippet = previewText.length > 140 ? previewText.substring(0, 137) + "..." : previewText;
-            const partnerRoleLabel = senderType === "production" ? "Производство" : "Партнер (Салон)";
-            const dealLinkLine =
+        const notifRes = await sendBitrix24PortalNotification(resolvedTargetCompanyId, targetCompData, {
+          dealId: notifyDealId,
+          notifyAllManagers: !notifyDealId,
+          targetTab: "messenger",
+          tag: `MEBEL_PLAN_B2B_CHAT_${canonicalThreadId}_${messageId}`,
+          buildMessage: ({ portalOrigin, appUrl }) => {
+            const linkLine =
               portalOrigin && notifyDealId && /^\d+$/.test(String(notifyDealId))
                 ? `\n[URL=${portalOrigin}/crm/deal/details/${notifyDealId}/]Открыть сделку #${notifyDealId} → вкладка «Мебель План»[/URL]`
+                : appUrl
+                ? `\n[URL=${appUrl}]Открыть «Мебель План» → Мессенджер[/URL]`
                 : portalOrigin
                 ? `\n[URL=${portalOrigin}/crm/deal/list/]Открыть CRM и приложение «Мебель План»[/URL]`
-                : "\nОткройте сделку и вкладку «Мебель План» — окно чата откроется автоматически.";
+                : "\nОткройте приложение «Мебель План» → Мессенджер.";
 
             const bellMessage =
               `[b]Мебель План — новое сообщение от партнера[/b]\n` +
               `${partnerRoleLabel}: [b]${senderCompanyName}[/b] (${senderUserName})\n` +
               `Заказ: [b]${orderLabel}[/b]${notifyDealId ? ` (Сделка #${notifyDealId})` : ""}\n` +
               `«${shortSnippet}»` +
-              dealLinkLine;
-
-            await fetch(`${cleanWebhook}/im.notify.system.add`, {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                USER_ID: targetManagerId,
-                MESSAGE: bellMessage,
-                TAG: `MEBEL_PLAN_B2B_CHAT_${canonicalThreadId}_${messageId}`
-              })
-            });
-            notificationSent = true;
-          } catch (notifErr) {
-            console.warn("Could not dispatch cross-portal notification:", notifErr);
-          }
-        }
+              linkLine;
+            const plain = `Мебель План: ${senderCompanyName} (${senderUserName}): ${shortSnippet}`;
+            return { message: bellMessage, messageOut: plain };
+          },
+        });
+        notificationSent = notifRes.sent;
+      } catch (notifErr) {
+        console.warn("Could not dispatch cross-portal notification:", notifErr);
       }
 
       res.json({
@@ -14668,16 +15484,17 @@ function transliterate(str: string): string {
             create: { uid: yandexUid, email: yandexEmail, password: hashedPassword, verified: true }
           });
 
-          // Preload critical collections from PostgreSQL into localStore so localStore is never empty
+          // Preload ALL companies, ALL company settings, B2B chat threads, and critical collections from PostgreSQL into localStore
           const docs = await prisma.dbDocument.findMany({
             where: {
               OR: [
-                { path: "companies/e5om9lzxh" },
+                { collection: "companies" },
+                { collection: "b2b_chat_threads" },
+                { path: { contains: "/settings/" } },
                 { collection: "companies/e5om9lzxh/projects" },
                 { collection: "companies/e5om9lzxh/projectSets" },
                 { collection: "companies/e5om9lzxh/employees" },
                 { collection: "companies/e5om9lzxh/erp_orders" },
-                { path: { startsWith: "companies/e5om9lzxh/settings/" } },
                 { path: { startsWith: "users/" } }
               ]
             }
@@ -14685,7 +15502,10 @@ function transliterate(str: string): string {
           for (const d of docs) {
             localStore.setDoc(d.path, d.collection, d.docId || d.id, d.data, false, false);
           }
-          console.log(`--- [BOOTSTRAP PRELOAD] Cached ${docs.length} critical documents from PostgreSQL into localStore ---`);
+          // Warm B2B chat threads memory cache immediately on boot
+          b2bThreadsMemoryCache.expiresAt = 0;
+          b2bAllCompaniesCache = null;
+          console.log(`--- [BOOTSTRAP PRELOAD] Cached ${docs.length} critical documents (all companies, settings & chat threads) from PostgreSQL into localStore ---`);
         } catch (dbErr: any) {
           console.warn("--- [BOOTSTRAP ADMIN] Notice during PostgreSQL bootstrap/preload:", dbErr);
           isPostgresAvailable = false;
