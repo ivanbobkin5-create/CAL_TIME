@@ -24,6 +24,7 @@ import React, { useState, useMemo, useEffect, useRef, useCallback } from "react"
 import { motion, AnimatePresence } from "motion/react";
 import * as ReactDOM from "react-dom";
 import { formatPhoneNumber } from "./lib/utils";
+import { buildProjectsSummary } from "./lib/projectSummary";
 
 import Papa from "papaparse";
 import * as XLSX from "xlsx";
@@ -171,6 +172,10 @@ import {
   B24PartnerCompanyWidget,
   B24DealProcurementView
 } from "./components/Bitrix24";
+import { B2BMessengerView } from "./components/Messenger/B2BMessengerView";
+import { useB2BChatRealtime, B2BChatThread } from "./hooks/useB2BChatRealtime";
+import { extractCompanyCity, resolveChatUserName } from "./lib/chatUser";
+import { RUSSIAN_CITIES } from "./lib/cities";
 import { B3DTestView } from "./components/B3DTest/B3DTestView";
 import { LegalDocumentsView } from "./components/Legal/LegalDocumentsView";
 import { FurnitureConstructor3D } from "./components/Constructor3D/FurnitureConstructor3D";
@@ -898,6 +903,7 @@ const serializeEssentialCompany = (c: any) => {
       procurementAllowed: c.procurementAllowed,
       procurementEnabled: c.procurementEnabled,
       productionFormat: c.productionFormat,
+      manufacturerId: c.manufacturerId || null,
     };
     return JSON.stringify(essential);
   } catch (_) {
@@ -1080,18 +1086,88 @@ let isSyncing = false;
 let lastFailedUrl = "";
 let lastFailedCount = 0;
 
+// In-memory + IndexedDB-backed pending writes queue (avoids 5MB localStorage QuotaExceededError on large projects)
+let inMemoryPendingWrites: any[] = [];
+let pendingWritesHydrated = false;
+
+const loadLegacyLocalStoragePendingWrites = (): any[] => {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem("meb_pending_writes");
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (_) {
+    return [];
+  }
+};
+
+// Synchronously seed from legacy localStorage if present
+inMemoryPendingWrites = loadLegacyLocalStoragePendingWrites();
+
+const persistPendingWrites = async (queue: any[]) => {
+  inMemoryPendingWrites = Array.isArray(queue) ? queue : [];
+  const serialized = JSON.stringify(inMemoryPendingWrites);
+
+  // 1. Primary durable store: IndexedDB (hundreds of MB, never hits 5MB localStorage quota)
+  try {
+    await idbCache.set("meb_pending_writes", serialized);
+  } catch (err) {
+    console.warn("Failed to persist pending writes to IndexedDB:", err);
+  }
+
+  // 2. Best-effort localStorage mirror ONLY for small payloads (<200 KB)
+  if (typeof window !== "undefined") {
+    try {
+      if (inMemoryPendingWrites.length === 0) {
+        localStorage.removeItem("meb_pending_writes");
+      } else if (serialized.length < 200_000) {
+        localStorage.setItem("meb_pending_writes", serialized);
+      } else {
+        // Remove stale localStorage entry so large writes live safely in IndexedDB + memory
+        localStorage.removeItem("meb_pending_writes");
+      }
+    } catch (_) {
+      try {
+        localStorage.removeItem("meb_pending_writes");
+      } catch (_) {}
+    }
+  }
+};
+
+const getPendingWritesAsync = async (): Promise<any[]> => {
+  if (!pendingWritesHydrated) {
+    pendingWritesHydrated = true;
+    try {
+      const idbRaw = await idbCache.get("meb_pending_writes");
+      if (idbRaw) {
+        const parsed = JSON.parse(idbRaw);
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          // Merge any items added before hydration completed
+          const existingKeys = new Set(parsed.map((item: any) => `${item.method}:${item.url}:${item.timestamp}`));
+          const extra = inMemoryPendingWrites.filter((item: any) => !existingKeys.has(`${item.method}:${item.url}:${item.timestamp}`));
+          inMemoryPendingWrites = [...parsed, ...extra];
+        }
+      }
+    } catch (_) {}
+  }
+  return inMemoryPendingWrites;
+};
+
+const clearPendingWritesMemory = () => {
+  inMemoryPendingWrites = [];
+  pendingWritesHydrated = true;
+};
+
 async function triggerSync() {
   if (isSyncing || typeof window === 'undefined' || !navigator.onLine) return;
   isSyncing = true;
   try {
     let syncedAny = false;
     while (true) {
-      const currentQueueStr = localStorage.getItem("meb_pending_writes") || "[]";
-      let currentQueue: any[] = [];
-      try { currentQueue = JSON.parse(currentQueueStr); } catch (_) {}
-      
+      const currentQueue = await getPendingWritesAsync();
       if (currentQueue.length === 0) break;
-      
+
       const req = currentQueue[0];
       try {
         const res = await originalFetch(req.url, {
@@ -1103,21 +1179,18 @@ async function triggerSync() {
           },
           body: req.body
         });
-        
+
         const isSuccess = res.ok;
         const isClientError = res.status >= 400 && res.status < 500;
-        
+
         if (isSuccess || isClientError) {
           syncedAny = true;
           lastFailedUrl = "";
           lastFailedCount = 0;
-          const latestQueueStr = localStorage.getItem("meb_pending_writes") || "[]";
-          let latestQueue: any[] = [];
-          try { latestQueue = JSON.parse(latestQueueStr); } catch (_) {}
-          
+          const latestQueue = [...inMemoryPendingWrites];
           if (latestQueue.length > 0) {
             latestQueue.shift();
-            localStorage.setItem("meb_pending_writes", JSON.stringify(latestQueue));
+            await persistPendingWrites(latestQueue);
           }
         } else {
           // Server error or temporary issue: handle potential head-of-line blocking
@@ -1127,15 +1200,13 @@ async function triggerSync() {
             lastFailedUrl = req.url;
             lastFailedCount = 1;
           }
-          
+
           if (lastFailedCount >= 3) {
             console.error("Head-of-line blocking detected on server error. Skipping blocked request:", req.url);
-            const latestQueueStr = localStorage.getItem("meb_pending_writes") || "[]";
-            let latestQueue: any[] = [];
-            try { latestQueue = JSON.parse(latestQueueStr); } catch (_) {}
+            const latestQueue = [...inMemoryPendingWrites];
             if (latestQueue.length > 0) {
               latestQueue.shift();
-              localStorage.setItem("meb_pending_writes", JSON.stringify(latestQueue));
+              await persistPendingWrites(latestQueue);
             }
             lastFailedUrl = "";
             lastFailedCount = 0;
@@ -1147,7 +1218,7 @@ async function triggerSync() {
         break;
       }
     }
-    
+
     if (syncedAny && typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent("meb_sync_completed"));
     }
@@ -1163,14 +1234,18 @@ if (typeof window !== "undefined") {
   window.addEventListener('online', () => {
     triggerSync();
   });
+  // Hydrate any pending writes persisted in IndexedDB on startup
+  getPendingWritesAsync().then((q) => {
+    if (q.length > 0 && navigator.onLine) {
+      setTimeout(triggerSync, 500);
+    }
+  });
 }
 
 function applyPendingWrites(url: string, data: any) {
   try {
-    const queueStr = localStorage.getItem("meb_pending_writes") || "[]";
-    let queue: any[] = [];
-    try { queue = JSON.parse(queueStr); } catch (_) {}
-    if (queue.length === 0) return data;
+    const queue = inMemoryPendingWrites;
+    if (!Array.isArray(queue) || queue.length === 0) return data;
 
     const isCol = url.includes("/api/db/col/");
     const baseApi = isCol ? "/api/db/col/" : "/api/db/doc/";
@@ -1389,13 +1464,11 @@ const customFetch = async function (this: any, input: any, init?: any): Promise<
         }
       }
       
-      const queueStr = localStorage.getItem("meb_pending_writes") || "[]";
-      let queue: any[] = [];
-      try { queue = JSON.parse(queueStr); } catch (_) {}
-      
+      const queue = [...(await getPendingWritesAsync())];
+
       if (typeof window !== "undefined" && navigator.onLine && queue.length === 0) {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 3000);
+        const timeoutId = setTimeout(() => controller.abort(), 12000);
         try {
           const fetchOptions = { ...init, signal: controller.signal };
           const res = await originalFetch(url, fetchOptions);
@@ -1410,20 +1483,26 @@ const customFetch = async function (this: any, input: any, init?: any): Promise<
           console.warn("Direct online write fetch failed or timed out, falling back to offline sync queue:", err);
         }
       }
-      
+
       await updateLocalCache(url, method, bodyStr);
-      
-      queue.push({
+
+      // Deduplicate queued writes for the same document URL + method so large project saves never pile up
+      const dedupedQueue =
+        method === "PUT" || method === "POST"
+          ? queue.filter((item: any) => !(item.url === url && item.method === method))
+          : queue;
+
+      dedupedQueue.push({
         url,
         method,
         headers: init && init.headers ? (init.headers as any) : {},
         body: bodyStr,
         timestamp: Date.now()
       });
-      localStorage.setItem("meb_pending_writes", JSON.stringify(queue));
-      
-      setTimeout(triggerSync, 100);
-      
+      await persistPendingWrites(dedupedQueue);
+
+      setTimeout(triggerSync, 150);
+
       return new Response(JSON.stringify({ success: true, offline: true }), {
         status: 200,
         headers: { "Content-Type": "application/json" }
@@ -2180,6 +2259,7 @@ interface OwnProductionConfig {
   drilling: { cnc: boolean; manual: boolean };
   facades: Record<string, boolean>;
   customFacades: string[];
+  city?: string;
   address: string;
   photos: string[];
   tightNestingThreshold?: number;
@@ -2534,38 +2614,36 @@ const ProductionView = ({
     });
   }, [allCompanies, companyId]);
 
-  const availableCities = useMemo(() => {
-    const citiesSet = new Set<string>();
+  const { availableCities, cityCounts, productionsWithoutCityCount } = useMemo(() => {
+    const counts: Record<string, number> = {};
+    let withoutCity = 0;
+
     availableProductions.forEach((c) => {
-      const city =
-        c.city ||
-        c.data?.city ||
-        c.settings?.production?.city ||
-        c.ownProductionConfig?.city ||
-        c.address?.city ||
-        c.data?.address?.city;
-      if (city && typeof city === "string" && city.trim()) {
-        citiesSet.add(city.trim());
+      const city = extractCompanyCity(c);
+      if (city) {
+        counts[city] = (counts[city] || 0) + 1;
+      } else {
+        withoutCity += 1;
       }
     });
-    const result = Array.from(citiesSet).sort();
-    if (result.length === 0 && availableProductions.length > 0) {
-      return ["Москва", "Санкт-Петербург", "Екатеринбург", "Новосибирск", "Казань"];
-    }
-    return result;
+
+    const cities = Object.keys(counts).sort((a, b) => a.localeCompare(b, "ru"));
+    return {
+      availableCities: cities,
+      cityCounts: counts,
+      productionsWithoutCityCount: withoutCity,
+    };
   }, [availableProductions]);
 
   const productionsInCity = useMemo(() => {
     if (!contractConfig.city) return availableProductions;
+    if (contractConfig.city === "__no_city__") {
+      return availableProductions.filter((c) => !extractCompanyCity(c));
+    }
+    const target = contractConfig.city.trim().toLowerCase();
     return availableProductions.filter((c) => {
-      const city =
-        c.city ||
-        c.data?.city ||
-        c.settings?.production?.city ||
-        c.ownProductionConfig?.city ||
-        c.address?.city ||
-        c.data?.address?.city;
-      return !city || city === contractConfig.city;
+      const city = extractCompanyCity(c);
+      return Boolean(city) && city.toLowerCase() === target;
     });
   }, [availableProductions, contractConfig.city]);
 
@@ -3351,26 +3429,52 @@ const ProductionView = ({
                   )}
                 </div>
 
-                <div>
-                  <label className="block text-sm font-bold text-gray-700 mb-2">
-                    Адрес производства
-                  </label>
-                  <div className="relative">
-                    <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
-                      <MapPin className="h-5 w-5 text-gray-400" />
-                    </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  <div>
+                    <label className="block text-sm font-bold text-gray-700 mb-2">
+                      Город производства
+                    </label>
                     <input
                       type="text"
-                      value={ownProductionConfig.address || ""}
+                      list="own-production-cities-list"
+                      value={ownProductionConfig.city || ""}
                       onChange={(e) =>
                         setOwnProductionConfig((prev) => ({
                           ...prev,
-                          address: e.target.value,
+                          city: e.target.value,
                         }))
                       }
-                      placeholder="г. Москва, ул. Производственная, д. 1"
-                      className="w-full pl-10 pr-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none"
+                      placeholder="Например: Санкт-Петербург"
+                      className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none bg-white"
                     />
+                    <datalist id="own-production-cities-list">
+                      {RUSSIAN_CITIES.map((c) => (
+                        <option key={c} value={c} />
+                      ))}
+                    </datalist>
+                  </div>
+
+                  <div>
+                    <label className="block text-sm font-bold text-gray-700 mb-2">
+                      Адрес производства
+                    </label>
+                    <div className="relative">
+                      <div className="absolute inset-y-0 left-0 pl-3 flex items-center pointer-events-none">
+                        <MapPin className="h-5 w-5 text-gray-400" />
+                      </div>
+                      <input
+                        type="text"
+                        value={ownProductionConfig.address || ""}
+                        onChange={(e) =>
+                          setOwnProductionConfig((prev) => ({
+                            ...prev,
+                            address: e.target.value,
+                          }))
+                        }
+                        placeholder="г. Москва, ул. Производственная, д. 1"
+                        className="w-full pl-10 pr-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none"
+                      />
+                    </div>
                   </div>
                 </div>
 
@@ -3716,12 +3820,19 @@ const ProductionView = ({
                   }
                   className="w-full px-4 py-3 border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none bg-white"
                 >
-                  <option value="">Все города ({availableCities.length})</option>
+                  <option value="">
+                    Все города ({availableProductions.length} произв.)
+                  </option>
                   {availableCities.map((city) => (
                     <option key={city} value={city}>
-                      {city}
+                      {city} ({cityCounts[city] || 0})
                     </option>
                   ))}
+                  {productionsWithoutCityCount > 0 && (
+                    <option value="__no_city__">
+                      Город не указан ({productionsWithoutCityCount})
+                    </option>
+                  )}
                 </select>
               </div>
 
@@ -3742,10 +3853,10 @@ const ProductionView = ({
                   <option value="">Выберите зарегистрированное производство ({productionsInCity.length})</option>
                   {productionsInCity.map((prod) => {
                     const prodName = prod.name || prod.companyName || prod.title || prod.data?.name || `Производство ${prod.id}`;
-                    const prodCity = prod.city || prod.data?.city || prod.settings?.production?.city || prod.address?.city || "";
+                    const prodCity = extractCompanyCity(prod);
                     return (
                       <option key={prod.id} value={prod.id}>
-                        {prodName} {prodCity ? `(${prodCity})` : ""}
+                        {prodName} ({prodCity || "город не указан"})
                       </option>
                     );
                   })}
@@ -10885,6 +10996,8 @@ const Bitrix24DashboardView = ({
   onOpenReclamation,
   onOpenNotification,
   onOpenB2BChat,
+  dealUnreadChatCount = 0,
+  latestDealChatPreview = null,
   setActiveTab,
   companyData,
   suppliers = [],
@@ -10910,6 +11023,8 @@ const Bitrix24DashboardView = ({
   onOpenReclamation?: () => void;
   onOpenNotification?: () => void;
   onOpenB2BChat?: () => void;
+  dealUnreadChatCount?: number;
+  latestDealChatPreview?: { senderCompanyName: string; senderUserName: string; text: string } | null;
   setActiveTab: (tab: any) => void;
   companyData?: any;
   suppliers?: Supplier[];
@@ -10939,14 +11054,41 @@ const Bitrix24DashboardView = ({
   // Filter projects for this deal or show associated ones
   const dealProjects = useMemo(() => {
     if (!b24Context?.dealId) return projects;
-    return projects.filter((p: any) => {
-      return (
-        p.id?.startsWith(`b24_deal_${b24Context.dealId}`) ||
-        p.data?.b24DealId === b24Context.dealId ||
-        p.id === currentProjectId
-      );
+    const targetDealStr = String(b24Context.dealId).trim();
+    const matched = projects.filter((p: any) => {
+      if (!p || p.isDeleted || p.status === "deleted") return false;
+      const explicitTopNull = p.bitrix24DealId === null && p.b24DealId === null;
+      const pDeal = explicitTopNull
+        ? null
+        : (p.bitrix24DealId ??
+           p.b24DealId ??
+           p.dealId ??
+           p.data?.bitrix24DealId ??
+           p.data?.b24DealId ??
+           p.data?.dealId ??
+           (String(p.id || "").match(/^b24_deal_(\d+)/)?.[1]));
+      return pDeal != null && String(pDeal).trim() === targetDealStr;
     });
-  }, [projects, b24Context?.dealId, currentProjectId]);
+
+    // Exclude empty 0-price auto-created placeholder b24_deal_<id> when real variants exist or when it has no calculations
+    const hasCalculatedVariant = matched.some((p: any) => {
+      const price = Number(p.totalPrice || p.data?.totalPrice || 0);
+      const hasRes = Boolean(p.data?.results && Object.keys(p.data.results).length > 0);
+      const hasScene = Boolean(p.constructorScene || p.data?.constructorScene);
+      return price > 0 || hasRes || hasScene;
+    });
+
+    return matched.filter((p: any) => {
+      const price = Number(p.totalPrice || p.data?.totalPrice || 0);
+      const hasRes = Boolean(p.data?.results && Object.keys(p.data.results).length > 0);
+      const hasScene = Boolean(p.constructorScene || p.data?.constructorScene);
+      const isDefaultPlaceholderId = String(p.id || "") === `b24_deal_${targetDealStr}`;
+      if (isDefaultPlaceholderId && price === 0 && !hasRes && !hasScene) {
+        return !hasCalculatedVariant && matched.length === 1 ? false : false;
+      }
+      return true;
+    });
+  }, [projects, b24Context?.dealId]);
 
   // Check if any project or deal is formalized (Contract signed)
   const isAnyFormalized = useMemo(() => {
@@ -11008,48 +11150,106 @@ const Bitrix24DashboardView = ({
 
   return (
     <div className="p-4 md:p-8 space-y-7 max-w-7xl mx-auto animate-in fade-in duration-300">
-      {/* Top Deal Navigation Tabs */}
-      <div className="flex items-center flex-wrap gap-2 bg-white/90 backdrop-blur-md p-1.5 rounded-2xl border border-gray-200 shadow-xs max-w-fit">
-        <button
-          onClick={() => setDealActiveSubTab('variants')}
-          className={cn(
-            "flex items-center gap-2 px-4 py-2.5 rounded-xl font-black text-xs transition-all cursor-pointer",
-            dealActiveSubTab === 'variants'
-              ? "bg-blue-600 text-white shadow-sm"
-              : "text-gray-600 hover:text-gray-900 hover:bg-gray-100"
-          )}
-        >
-          <FolderOpen className="w-4 h-4" />
-          <span>Варианты расчётов ({dealProjects.length})</span>
-        </button>
-
-        {Boolean(companyData?.procurementEnabled || companyData?.activeModules?.procurement || companyData?.modules?.procurement) && (
+      {/* Unread partner chat alert banner inside Bitrix24 Deal */}
+      {dealUnreadChatCount > 0 && onOpenB2BChat && (
+        <div className="bg-blue-50 border border-blue-200 rounded-2xl px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+              <MessageSquare className="w-4 h-4" />
+            </div>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-slate-900">
+                  Новые сообщения от партнера ({dealUnreadChatCount})
+                </span>
+              </div>
+              {latestDealChatPreview && (
+                <p className="text-xs text-slate-600 truncate mt-0.5">
+                  <span className="font-semibold text-slate-800">{latestDealChatPreview.senderCompanyName}:</span>{" "}
+                  {latestDealChatPreview.text}
+                </p>
+              )}
+            </div>
+          </div>
           <button
-            onClick={() => setDealActiveSubTab('procurement')}
+            type="button"
+            onClick={onOpenB2BChat}
+            className="px-3.5 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-xs font-bold transition-colors cursor-pointer shrink-0"
+          >
+            Открыть чат
+          </button>
+        </div>
+      )}
+
+      {/* Top Deal Navigation Tabs */}
+      <div className="flex items-center justify-between flex-wrap gap-3">
+        <div className="flex items-center flex-wrap gap-2 bg-white/90 backdrop-blur-md p-1.5 rounded-2xl border border-gray-200 shadow-xs max-w-fit">
+          <button
+            onClick={() => setDealActiveSubTab('variants')}
             className={cn(
               "flex items-center gap-2 px-4 py-2.5 rounded-xl font-black text-xs transition-all cursor-pointer",
-              dealActiveSubTab === 'procurement'
+              dealActiveSubTab === 'variants'
                 ? "bg-blue-600 text-white shadow-sm"
                 : "text-gray-600 hover:text-gray-900 hover:bg-gray-100"
             )}
           >
-            <Truck className="w-4 h-4" />
-            <span>Снабжение и закупки</span>
+            <FolderOpen className="w-4 h-4" />
+            <span>Варианты расчётов ({dealProjects.length})</span>
+          </button>
+
+          {Boolean(companyData?.procurementEnabled || companyData?.activeModules?.procurement || companyData?.modules?.procurement) && (
+            <button
+              onClick={() => setDealActiveSubTab('procurement')}
+              className={cn(
+                "flex items-center gap-2 px-4 py-2.5 rounded-xl font-black text-xs transition-all cursor-pointer",
+                dealActiveSubTab === 'procurement'
+                  ? "bg-blue-600 text-white shadow-sm"
+                  : "text-gray-600 hover:text-gray-900 hover:bg-gray-100"
+              )}
+            >
+              <Truck className="w-4 h-4" />
+              <span>Снабжение и закупки</span>
+            </button>
+          )}
+
+          <button
+            onClick={() => setDealActiveSubTab('timeline')}
+            className={cn(
+              "flex items-center gap-2 px-4 py-2.5 rounded-xl font-black text-xs transition-all cursor-pointer",
+              dealActiveSubTab === 'timeline'
+                ? "bg-blue-600 text-white shadow-sm"
+                : "text-gray-600 hover:text-gray-900 hover:bg-gray-100"
+            )}
+          >
+            <Clock className="w-4 h-4" />
+            <span>История этапов (CRM)</span>
+          </button>
+        </div>
+
+        {onOpenB2BChat && (
+          <button
+            type="button"
+            onClick={onOpenB2BChat}
+            className={cn(
+              "flex items-center gap-2 px-4 py-2.5 rounded-xl font-bold text-xs transition-colors cursor-pointer border",
+              dealUnreadChatCount > 0
+                ? "bg-blue-600 hover:bg-blue-700 text-white border-blue-600"
+                : "bg-white hover:bg-slate-50 text-slate-800 border-slate-200"
+            )}
+          >
+            <MessageSquare className="w-4 h-4" />
+            <span>
+              {String(companyData?.type || "").toLowerCase().includes("производ")
+                ? "Чат с салоном"
+                : "Чат с производством"}
+            </span>
+            {dealUnreadChatCount > 0 && (
+              <span className="px-1.5 py-0.5 rounded bg-white text-blue-700 text-[10px] font-extrabold tabular-nums">
+                {dealUnreadChatCount}
+              </span>
+            )}
           </button>
         )}
-
-        <button
-          onClick={() => setDealActiveSubTab('timeline')}
-          className={cn(
-            "flex items-center gap-2 px-4 py-2.5 rounded-xl font-black text-xs transition-all cursor-pointer",
-            dealActiveSubTab === 'timeline'
-              ? "bg-blue-600 text-white shadow-sm"
-              : "text-gray-600 hover:text-gray-900 hover:bg-gray-100"
-          )}
-        >
-          <Clock className="w-4 h-4" />
-          <span>История этапов (CRM)</span>
-        </button>
       </div>
 
       {/* Procurement Tab */}
@@ -13480,7 +13680,7 @@ const SummaryView = ({
     .reduce((sum, r) => sum + (r.netPaid !== undefined ? r.netPaid : r.total), 0);
 
   const hardwareSubtotalValue = summaryRows
-    .filter((r) => r.type === "hardware")
+    .filter((r) => r.type === "hardware" || r.type === "product" || r.type === "product_edge")
     .reduce((sum, r) => sum + (r.netPaid !== undefined ? r.netPaid : r.total), 0);
 
   // Function to determine if an item is present in the summary rows
@@ -17499,8 +17699,8 @@ const SettingsView = ({
 
   useEffect(() => {
     const url = companyData?.bitrix24?.webhookUrl;
-    const procCatId = companyData?.bitrix24?.procurementCategoryId;
-    if (activeSubTab === "bitrix24" && url && procCatId) {
+    const procCatId = companyData?.bitrix24?.procurementCategoryId || "0";
+    if (activeSubTab === "bitrix24" && url) {
       loadProcurementB24Stages(url, procCatId);
     }
   }, [activeSubTab, companyData?.bitrix24?.webhookUrl, companyData?.bitrix24?.procurementCategoryId, loadProcurementB24Stages]);
@@ -36445,9 +36645,53 @@ export default function App() {
   const [showB24ReclamationModal, setShowB24ReclamationModal] = useState(false);
   const [showB24NotificationModal, setShowB24NotificationModal] = useState(false);
   const [showB2BChatModal, setShowB2BChatModal] = useState(false);
+  const [activeMessengerThreadId, setActiveMessengerThreadId] = useState<string | null>(null);
+  const [b2bChatOverrideThread, setB2bChatOverrideThread] = useState<B2BChatThread | null>(null);
+  const b24AutoOpenedDealChatRef = useRef<string | null>(null);
   const [isConstructor3DOpen, setIsConstructor3DOpen] = useState(false);
   const [currentConstructorScene, setCurrentConstructorScene] = useState<ConstructorSceneData | null>(null);
   const [showConstructorSubscriptionModal, setShowConstructorSubscriptionModal] = useState(false);
+
+  const effectiveB2BCompanyId = useMemo(() => {
+    if (companyData?.id) return String(companyData.id);
+    if (b24Context?.domain) return `b24_${b24Context.domain.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+    return "";
+  }, [companyData?.id, b24Context?.domain]);
+
+  const {
+    threads: b2bChatThreads,
+    dealThreads: b24DealChatThreads,
+    totalUnread: unreadChatCount,
+    dealUnreadCount: dealUnreadChatCount,
+    isLoadingThreads: isLoadingChatThreads,
+    hasLoadedThreads: hasLoadedChatThreads,
+    incomingToast: incomingChatToast,
+    dismissToast: dismissIncomingChatToast,
+    refreshThreads: refreshB2BChatThreads,
+    markThreadRead: markB2BChatThreadRead
+  } = useB2BChatRealtime({
+    companyId: effectiveB2BCompanyId,
+    dealId: b24Context?.dealId
+  });
+
+  const totalBellUnreadCount = unreadNewsCount + unreadChatCount;
+
+  // Auto-open B2B chat when entering a Bitrix24 Deal tab that has unread partner messages (or ?openChat=1)
+  useEffect(() => {
+    if (!b24Context?.isBitrix24 || !b24Context?.dealId) return;
+    const dealKey = String(b24Context.dealId);
+    if (b24AutoOpenedDealChatRef.current === dealKey) return;
+
+    const urlWantsChat =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("openChat") === "1";
+
+    if (urlWantsChat || (hasLoadedChatThreads && dealUnreadChatCount > 0)) {
+      b24AutoOpenedDealChatRef.current = dealKey;
+      setB2bChatOverrideThread(null);
+      setShowB2BChatModal(true);
+    }
+  }, [b24Context?.isBitrix24, b24Context?.dealId, hasLoadedChatThreads, dealUnreadChatCount]);
 
   useEffect(() => {
     initBitrix24().then(async (ctx) => {
@@ -36588,19 +36832,30 @@ export default function App() {
           console.warn("Could not sync B24 company doc with server DB:", e);
         }
 
-        const b24Email = (ctx.userEmail && !ctx.userEmail.includes("bitrix24.ru")) 
-          ? ctx.userEmail 
-          : ((compDocData?.ownerEmail && !compDocData.ownerEmail.includes("bitrix24.ru")) 
-              ? compDocData.ownerEmail 
-              : (compDocData?.contactEmail && !compDocData.contactEmail.includes("bitrix24.ru")) 
-                  ? compDocData.contactEmail 
-                  : (ctx.userEmail || `admin@${ctx.domain || "bitrix24.ru"}`));
-        const b24Name = ctx.userName || "";
-        const b24Photo = ctx.userPhoto || "";
-        const b24Phone = ctx.userPhone || "";
+        const isNonOwnerB24Employee = Boolean(
+          (ctx.userId && String(ctx.userId) !== "1") ||
+          (ctx.userName && !ctx.userName.toLowerCase().includes("бобкин"))
+        );
 
-        let userUid = resolvedServerUser?.uid || (userData?.uid && !userData.uid.startsWith('b24_') ? userData.uid : "") || `b24_${ctx.domain || "user"}`;
-        if (userUid.startsWith('b24_') && (b24Email === "lk.ivanbobkin@yandex.ru" || b24Email === "lk.ivanbobkin@gmail.com")) {
+        const b24Email =
+          (resolvedServerUser?.email && !String(resolvedServerUser.email).includes("bitrix24.ru"))
+            ? resolvedServerUser.email
+            : (ctx.userEmail && !ctx.userEmail.includes("bitrix24.ru"))
+              ? ctx.userEmail
+              : (!isNonOwnerB24Employee && compDocData?.ownerEmail && !compDocData.ownerEmail.includes("bitrix24.ru"))
+                ? compDocData.ownerEmail
+                : (!isNonOwnerB24Employee && compDocData?.contactEmail && !compDocData.contactEmail.includes("bitrix24.ru"))
+                  ? compDocData.contactEmail
+                  : (ctx.userEmail || `${ctx.userId ? `user_${ctx.userId}` : "admin"}@${ctx.domain || "bitrix24.ru"}`);
+        const b24Name = resolvedServerUser?.name || resolvedServerUser?.displayName || ctx.userName || "";
+        const b24Photo = ctx.userPhoto || resolvedServerUser?.photoURL || resolvedServerUser?.avatarUrl || "";
+        const b24Phone = ctx.userPhone || resolvedServerUser?.phone || "";
+
+        let userUid =
+          resolvedServerUser?.uid ||
+          (!isNonOwnerB24Employee && userData?.uid && !userData.uid.startsWith("b24_") ? userData.uid : "") ||
+          `b24_${ctx.userId || ctx.domain || "user"}`;
+        if (userUid.startsWith("b24_") && !isNonOwnerB24Employee && (b24Email === "lk.ivanbobkin@yandex.ru" || b24Email === "lk.ivanbobkin@gmail.com")) {
           userUid = "5adbd3b0-f5b4-41d3-8abb-d106e2a3d013";
         }
 
@@ -36611,11 +36866,12 @@ export default function App() {
           displayName: b24Name || "Сотрудник Битрикс24",
           name: b24Name || "Сотрудник Битрикс24",
           phone: b24Phone,
-          role: "admin",
+          role: resolvedServerUser?.role || resolvedServerUser?.accessLevel || (isNonOwnerB24Employee ? "manager" : "admin"),
           companyId: compId,
+          ...(ctx.userId ? { bitrix24UserId: String(ctx.userId), b24UserId: String(ctx.userId) } : {}),
         };
 
-        if (!userUid.startsWith('b24_')) {
+        if (!userUid.startsWith("b24_")) {
           try {
             const syncRes = await fetch('/api/bitrix24/sync-user-profile', {
               method: 'POST',
@@ -36624,7 +36880,7 @@ export default function App() {
                 uid: userUid,
                 companyId: compId,
                 email: b24Email,
-                b24Name,
+                b24Name: ctx.userName || b24Name,
                 b24Photo,
                 b24UserId: ctx.userId,
               })
@@ -36645,10 +36901,11 @@ export default function App() {
             id: userUid,
             email: baseUserForPriority?.email && !baseUserForPriority.email.includes("bitrix24.ru") ? baseUserForPriority.email : b24Email,
             phone: baseUserForPriority?.phone || b24Phone,
-            role: baseUserForPriority?.role || "admin",
+            role: baseUserForPriority?.role || (isNonOwnerB24Employee ? "manager" : "admin"),
             companyId: compId,
+            ...(ctx.userId ? { bitrix24UserId: String(ctx.userId), b24UserId: String(ctx.userId) } : {}),
           },
-          { b24Name, b24Photo, b24UserId: ctx.userId }
+          { b24Name: baseUserForPriority?.name || baseUserForPriority?.displayName || b24Name, b24Photo, b24UserId: ctx.userId }
         );
 
         setUserData(finalB24User);
@@ -37368,8 +37625,8 @@ export default function App() {
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/promotions`),
         fetchWithTimeout(`/api/db/col/companies/${companyId}/employees`),
         fetchWithTimeout(`/api/db/col/companies/${companyId}/products`),
-        fetchWithTimeout(`/api/db/col/companies/${companyId}/projects`),
-        fetchWithTimeout(`/api/db/col/companies/${companyId}/sets`),
+        fetchWithTimeout(`/api/db/col/companies/${companyId}/projects`, 20000),
+        fetchWithTimeout(`/api/db/col/companies/${companyId}/sets`, 20000),
         fetchWithTimeout(`/api/db/col/companies`)
       ]);
 
@@ -37439,6 +37696,9 @@ export default function App() {
           city: prodData.city || prev.city,
           productionId: prodData.productionId || prev.productionId,
         }));
+        if (prodData.productionId && prodData.productionId !== companyId) {
+          setCompanyData((prev: any) => (prev ? { ...prev, manufacturerId: prev.manufacturerId || prodData.productionId } : prev));
+        }
         setOwnProductionConfig((prev: any) => ({
           ...prev,
           ...prodData,
@@ -37580,6 +37840,81 @@ export default function App() {
       setIsPreloaded(true);
     }
   };
+
+  useEffect(() => {
+    const cid = companyData?.id;
+    if (!cid) return;
+    let isMounted = true;
+
+    const refreshCompanyProjectsAndSets = async () => {
+      try {
+        const [pRes, sRes] = await Promise.all([
+          fetch(`/api/db/col/companies/${cid}/projects`, { cache: "no-store" }).catch(() => null),
+          fetch(`/api/db/col/companies/${cid}/sets`, { cache: "no-store" }).catch(() => null),
+        ]);
+        if (!isMounted) return;
+
+        if (pRes && pRes.ok) {
+          const pList = await pRes.json().catch(() => null);
+          if (Array.isArray(pList) && isMounted) {
+            const seenIds = new Set<string>();
+            const uniqueProjs = pList.filter((d: any) => {
+              if (!d?.id || seenIds.has(d.id)) return false;
+              seenIds.add(d.id);
+              return true;
+            });
+            await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${cid}/projects`, JSON.stringify(uniqueProjs));
+            setProjects(uniqueProjs.map((d: any) => {
+              const item = { id: d.id, ...(d.data || d) };
+              if (!item.bitrix24DealId) {
+                const idMatch = String(item.id || "").match(/b24_deal_(\d+)/);
+                if (idMatch) {
+                  item.bitrix24DealId = idMatch[1];
+                  item.b24DealId = Number(idMatch[1]);
+                } else if (item.b24DealId) {
+                  item.bitrix24DealId = String(item.b24DealId);
+                } else if (item.dealId) {
+                  item.bitrix24DealId = String(item.dealId);
+                } else if (item.data?.b24DealId) {
+                  item.bitrix24DealId = String(item.data.b24DealId);
+                } else if (item.data?.bitrix24DealId) {
+                  item.bitrix24DealId = String(item.data.bitrix24DealId);
+                }
+              }
+              return item;
+            }));
+            setIsProjectsLoading(false);
+          }
+        }
+
+        if (sRes && sRes.ok) {
+          const sList = await sRes.json().catch(() => null);
+          if (Array.isArray(sList) && isMounted) {
+            const seenSetIds = new Set<string>();
+            const uniqueSets = sList.filter((d: any) => {
+              if (!d?.id || seenSetIds.has(d.id)) return false;
+              seenSetIds.add(d.id);
+              return true;
+            });
+            await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${cid}/sets`, JSON.stringify(uniqueSets));
+            setProjectSets(uniqueSets.map((d: any) => ({ id: d.id, ...(d.data || d) })));
+            setIsSetsLoading(false);
+          }
+        }
+      } catch (_) {}
+    };
+
+    refreshCompanyProjectsAndSets();
+    const intervalId = setInterval(refreshCompanyProjectsAndSets, 15000);
+    window.addEventListener("focus", refreshCompanyProjectsAndSets);
+    window.addEventListener("meb_sync_completed", refreshCompanyProjectsAndSets);
+    return () => {
+      isMounted = false;
+      clearInterval(intervalId);
+      window.removeEventListener("focus", refreshCompanyProjectsAndSets);
+      window.removeEventListener("meb_sync_completed", refreshCompanyProjectsAndSets);
+    };
+  }, [companyData?.id]);
 
   // Auth Persistence and Instant Session Hydration
   useEffect(() => {
@@ -38149,6 +38484,9 @@ export default function App() {
       localStorage.removeItem('auth_company');
       localStorage.removeItem('currentUser');
       localStorage.removeItem('meb_pending_writes');
+      clearPendingWritesMemory();
+      clearPendingWritesMemory();
+      clearPendingWritesMemory();
       localStorage.removeItem('meb_active_tab');
       localStorage.removeItem('meb_admin_active_tab');
       localStorage.removeItem('meb_show_admin');
@@ -38230,6 +38568,7 @@ export default function App() {
     | "arrivals"
     | "ready_made"
     | "partner_orders"
+    | "messenger"
     | "b3d_test"
     | "b24_dashboard"
     | "warehouse"
@@ -38238,7 +38577,7 @@ export default function App() {
       "calculator", "price", "summary", "settings", "products", "services", "service-section",
       "production", "employees", "salaries", "projects", "specification", "checkout_current",
       "profile", "promotions", "procurement", "procurement_plan", "arrivals", "ready_made",
-      "partner_orders", "b3d_test", "b24_dashboard", "warehouse"
+      "partner_orders", "messenger", "b3d_test", "b24_dashboard", "warehouse"
     ];
     if (typeof window !== "undefined") {
       try {
@@ -38319,11 +38658,11 @@ export default function App() {
 
   useEffect(() => {
     const url = companyData?.bitrix24?.webhookUrl;
-    const procCatId = companyData?.bitrix24?.procurementCategoryId;
-    if (activeTab === "procurement" && url && procCatId) {
+    const procCatId = companyData?.bitrix24?.procurementCategoryId || "0";
+    if ((activeTab === "procurement" || activeTab === "procurement_plan" || activeTab === "arrivals" || activeTab === "warehouse") && url) {
       loadProcurementB24Stages(url, procCatId);
     }
-  }, [activeTab, companyData?.bitrix24?.webhookUrl, companyData?.bitrix24?.procurementCategoryId]);
+  }, [activeTab, companyData?.bitrix24?.webhookUrl, companyData?.bitrix24?.procurementCategoryId, loadProcurementB24Stages]);
 
   const [companyEmployees, setCompanyEmployees] = useState<any[]>([]);
   useEffect(() => {
@@ -38374,7 +38713,7 @@ export default function App() {
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [projectSets, setProjectSets] = useState<any[]>([]);
   const [isSetsLoading, setIsSetsLoading] = useState(true);
-  const [procurementOrders, setProcurementOrders] = useState<any[]>([]);
+  const [rawProcurementOrders, setRawProcurementOrders] = useState<any[]>([]);
 
   useEffect(() => {
     if (!companyData?.id) return;
@@ -38384,13 +38723,87 @@ export default function App() {
     });
     const unsubOrders = onSnapshot(collection(db, "companies", companyData.id, "projectSets"), (snap: any) => {
       const orders = snap.docs.map((d: any) => ({ id: d.id, ...d.data() }));
-      setProcurementOrders(orders);
+      setRawProcurementOrders(orders);
     });
     return () => {
       unsubSuppliers();
       unsubOrders();
     };
   }, [companyData?.id, db, collection, onSnapshot]);
+
+  const procurementOrders = useMemo(() => {
+    const catId = companyData?.bitrix24?.procurementCategoryId || "0";
+    const procurementStageId = companyData?.bitrix24?.procurementStageId;
+    const finalStageId = companyData?.bitrix24?.procurementFinalStageId;
+
+    const isProcStageClosed = (stageId?: string) => {
+      if (!stageId) return false;
+      const sid = String(stageId).trim().toUpperCase();
+      return (
+        sid === "WON" ||
+        sid === "LOSE" ||
+        sid === "APOLOGY" ||
+        sid.endsWith(":WON") ||
+        sid.endsWith(":LOSE") ||
+        sid.endsWith(":APOLOGY") ||
+        sid.includes(":LOSE") ||
+        sid.includes(":APOLOGY")
+      );
+    };
+
+    const isSameProcStage = (st1?: string, st2?: string) => {
+      if (!st1 || !st2) return false;
+      const s1 = String(st1).trim().toUpperCase();
+      const s2 = String(st2).trim().toUpperCase();
+      if (s1 === s2) return true;
+      const cId = String(catId || "0").trim();
+      if (cId !== "0" && (`C${cId}:${s1}` === s2 || s1 === `C${cId}:${s2}`)) return true;
+      const stripPrefix = (s: string) => {
+        const idx = s.indexOf(":");
+        return idx !== -1 ? s.slice(idx + 1) : s;
+      };
+      return stripPrefix(s1) === stripPrefix(s2);
+    };
+
+    let validStageIds: string[] = procurementStageId ? [procurementStageId] : [];
+    if (procurementStageId && b24ProcurementStages && b24ProcurementStages.length > 0) {
+      const stageIndex = b24ProcurementStages.findIndex((s) => isSameProcStage(s.id, procurementStageId));
+      const finalStageIndex = finalStageId ? b24ProcurementStages.findIndex((s) => isSameProcStage(s.id, finalStageId)) : -1;
+
+      if (stageIndex !== -1 && finalStageIndex !== -1 && finalStageIndex > stageIndex) {
+        validStageIds = b24ProcurementStages
+          .slice(stageIndex, finalStageIndex)
+          .map((s) => s.id)
+          .filter((id) => !isProcStageClosed(id));
+        if (validStageIds.length === 0) validStageIds = [b24ProcurementStages[stageIndex].id];
+      } else if (stageIndex !== -1) {
+        validStageIds = [b24ProcurementStages[stageIndex].id];
+      }
+    }
+
+    return rawProcurementOrders.filter((o: any) => {
+      const stageRaw = String(o.b24DealStageId || o.b24StageId || o.stageId || "").trim();
+      if (o.b24Closed === true || o.b24Closed === "Y" || o.closed === true || o.isProcurementInactive === true) {
+        return false;
+      }
+      if (stageRaw && isProcStageClosed(stageRaw)) return false;
+      if (finalStageId && (!procurementStageId || !isSameProcStage(finalStageId, procurementStageId))) {
+        if (stageRaw && isSameProcStage(stageRaw, finalStageId)) return false;
+      }
+      if (procurementStageId) {
+        if (!stageRaw) return false;
+        const matchesValid = validStageIds.some((validId) => isSameProcStage(stageRaw, validId));
+        if (!matchesValid) return false;
+      }
+      return true;
+    });
+  }, [
+    rawProcurementOrders,
+    b24ProcurementStages,
+    companyData?.bitrix24?.procurementCategoryId,
+    companyData?.bitrix24?.procurementStageId,
+    companyData?.bitrix24?.procurementFinalStageId,
+  ]);
   const [selectedProjectForSpec, setSelectedProjectForSpec] = useState<
     any | null
   >(null);
@@ -42026,7 +42439,12 @@ export default function App() {
       const existingProject = projects.find((p: any) => p.id === projectId);
       const createdByValue = existingProject?.createdBy || userData.uid;
       const createdByNameValue = existingProject?.createdByName || userData.displayName || userData.email || "Пользователь";
-      const createdByPhotoValue = existingProject?.createdByPhoto || (userData as any)?.photoURL || (userData as any)?.avatarUrl || (userData as any)?.photoUrl || (userData as any)?.photo || auth.currentUser?.photoURL || "";
+      const isEditingOwnProject = !existingProject?.createdBy || existingProject.createdBy === userData.uid;
+      const createdByPhotoValue =
+        existingProject?.createdByPhoto ||
+        (isEditingOwnProject
+          ? ((userData as any)?.photoURL || (userData as any)?.avatarUrl || (userData as any)?.photoUrl || (userData as any)?.photo || auth.currentUser?.photoURL || "")
+          : "");
 
       const coeffSnapshotToSave = selectedProjectCoefficientsMode === 'current'
         ? {
@@ -42044,6 +42462,24 @@ export default function App() {
           };
 
       const currentHardwareTotal = activeProducts.reduce((acc: number, p: any) => acc + (Number(p.price || 0) * Number(p.quantity || p.qty || 1)), 0);
+      const freshSummary = buildProjectsSummary([
+        {
+          id: projectId,
+          name: projectName,
+          totalPrice: activeTotal,
+          data: {
+            summaryRows: activeSummaryRows,
+            results: activeResults,
+            selectedDecor,
+            edgeToEdge,
+            edgeThickness,
+            edgeDecor,
+            addedProducts: activeProducts,
+            addedServices: activeServices,
+            serviceData,
+          },
+        },
+      ]);
 
       const projectData: any = {
         id: projectId,
@@ -42055,6 +42491,7 @@ export default function App() {
         status: existingProject?.status || "draft",
         totalPrice: activeTotal,
         totalHardwareCost: currentHardwareTotal,
+        summary: freshSummary,
         type: furnitureType || facadeType || "Мебель",
         companyId: companyData?.id || "",
         manufacturerId: companyData?.manufacturerId || null,
@@ -42089,6 +42526,7 @@ export default function App() {
             return m ? parseInt(m[1], 10) : undefined;
           })(),
           createdByPhoto: createdByPhotoValue,
+          summary: freshSummary,
           summaryRows: activeSummaryRows,
           results: activeResults,
           selectedDecor,
@@ -42273,6 +42711,16 @@ export default function App() {
     isDirtyRef.current = currentStateHash !== lastSavedHash;
 
     if (!autoSaveEnabled || !currentProjectId || !currentProjectName) return;
+    if (activeTab === "b24_dashboard" || activeTab === "projects") return;
+
+    const hasCalcResults = Boolean(results && Object.keys(results).length > 0);
+    const hasProductsOrServices =
+      (Array.isArray(addedProducts) && addedProducts.length > 0) ||
+      (Array.isArray(addedServices) && addedServices.length > 0);
+    const has3DScene = Boolean(currentConstructorScene);
+    if (stableTotal === 0 && !hasCalcResults && !hasProductsOrServices && !has3DScene) {
+      return;
+    }
 
     if (currentStateHash !== lastSavedHash) {
       const timer = setTimeout(() => {
@@ -42282,14 +42730,53 @@ export default function App() {
     }
   }, [
     autoSaveEnabled,
+    activeTab,
     currentProjectTotal,
     results,
     selectedDecor,
     addedProducts,
     addedServices,
+    currentConstructorScene,
     currentProjectId,
     currentProjectName,
   ]);
+
+  // Ensure that when opening a Bitrix24 Deal tab, if a linked project exists for this deal, it becomes active
+  useEffect(() => {
+    if (!b24Context?.dealId || !Array.isArray(projects) || projects.length === 0) return;
+    const targetDealStr = String(b24Context.dealId).trim();
+    const defaultPlaceholderId = `b24_deal_${targetDealStr}`;
+    if (currentProjectId && currentProjectId !== defaultPlaceholderId) return;
+
+    const linkedForDeal = projects.filter((p: any) => {
+      if (!p || p.isDeleted || p.status === "deleted") return false;
+      const explicitTopNull = p.bitrix24DealId === null && p.b24DealId === null;
+      const pDeal = explicitTopNull
+        ? null
+        : (p.bitrix24DealId ??
+           p.b24DealId ??
+           p.dealId ??
+           p.data?.bitrix24DealId ??
+           p.data?.b24DealId ??
+           p.data?.dealId ??
+           (String(p.id || "").match(/^b24_deal_(\d+)/)?.[1]));
+      if (pDeal == null || String(pDeal).trim() !== targetDealStr) return false;
+      const price = Number(p.totalPrice || p.data?.totalPrice || 0);
+      const hasRes = Boolean(p.data?.results && Object.keys(p.data.results).length > 0);
+      const hasScene = Boolean(p.constructorScene || p.data?.constructorScene);
+      return price > 0 || hasRes || hasScene;
+    });
+
+    if (linkedForDeal.length > 0) {
+      const currentPlaceholder = projects.find((p: any) => p.id === defaultPlaceholderId);
+      const placeholderPrice = Number(currentPlaceholder?.totalPrice || currentPlaceholder?.data?.totalPrice || 0);
+      if (!currentPlaceholder || placeholderPrice === 0) {
+        const bestProj = linkedForDeal[0];
+        setCurrentProjectId(bestProj.id);
+        if (bestProj.name) setCurrentProjectName(bestProj.name);
+      }
+    }
+  }, [b24Context?.dealId, projects, currentProjectId]);
 
   const finalizeSet = async (
     setData: any,
@@ -42601,7 +43088,20 @@ export default function App() {
         customerType: customerType,
       });
     }
-    setSelectedProjectCoefficientsMode(d.pricingApplied === 'current' ? 'current' : 'saved');
+    const isPartnerOrderFromSalon = Boolean(
+      (project.isPartnerOrder || (project.originalSalonId && project.originalSalonId !== companyData?.id)) &&
+      (companyData?.type === "Мебельное производство" ||
+        companyData?.type === "Производство" ||
+        (typeof companyData?.type === "string" && companyData.type.toLowerCase().includes("производст")))
+    );
+
+    if (isPartnerOrderFromSalon) {
+      setCustomerType("wholesale");
+      setSelectedSalonId(project.originalSalonId || project.sourceCompanyId || "");
+      setSelectedProjectCoefficientsMode("current");
+    } else {
+      setSelectedProjectCoefficientsMode(d.pricingApplied === 'current' ? 'current' : 'saved');
+    }
 
     setCurrentProjectId(project.id);
     setCurrentProjectName(project.name);
@@ -42956,20 +43456,27 @@ export default function App() {
         { merge: true },
       );
 
-      // Also save productionFormat and manufacturerId to company document
+      // Also save productionFormat, manufacturerId, and own city/address to company document
+      const resolvedManufacturerId = isOwn ? null : (config.productionId || contractConfig.productionId || null);
+      const companyRootPatch: Record<string, any> = {
+        productionFormat: isOwn ? "own" : "contract",
+        manufacturerId: resolvedManufacturerId,
+      };
+      if (isOwn) {
+        const cleanOwnCity = String(config.city || ownProductionConfig.city || "").trim();
+        const cleanOwnAddr = String(config.address || ownProductionConfig.address || "").trim();
+        if (cleanOwnCity) companyRootPatch.city = cleanOwnCity;
+        if (cleanOwnAddr) companyRootPatch.address = cleanOwnAddr;
+      }
       await setDoc(
         doc(db, "companies", companyData.id),
-        {
-          productionFormat: isOwn ? "own" : "contract",
-          manufacturerId: isOwn ? null : contractConfig.productionId || null,
-        },
+        companyRootPatch,
         { merge: true },
       );
 
       setCompanyData((prev: any) => ({
         ...prev,
-        productionFormat: isOwn ? "own" : "contract",
-        manufacturerId: isOwn ? null : contractConfig.productionId || null,
+        ...companyRootPatch,
       }));
 
       if (!silent) {
@@ -44078,7 +44585,7 @@ export default function App() {
     "legal", "terms", "privacy", "privacy-policy", "politika", "license", "eula", "oferta",
     "calculator", "projects", "products", "services", "service-section", "price", "production", 
     "employees", "salaries", "settings", "promotions", "specification", "profile", "procurement", 
-    "procurement_plan", "arrivals", "summary", "checkout_current", "ready_made", "warehouse", "b24_dashboard", "partner_orders", "b3d_test"
+    "procurement_plan", "arrivals", "summary", "checkout_current", "ready_made", "warehouse", "b24_dashboard", "partner_orders", "messenger", "b3d_test"
   ];
 
   if (pathSegments.length > 0 && !reservedSystemRoutes.includes(pathSegments[0].toLowerCase())) {
@@ -44687,7 +45194,7 @@ export default function App() {
                     </button>
                   )}
 
-                  {(userRole === "admin" || companyData?.type === "Мебельное производство" || companyData?.type === "Производство" || companyData?.companyType === "Мебельное производство" || companyData?.companyType === "Производство" || (typeof companyData?.type === 'string' && companyData.type.toLowerCase().includes('производст')) || (typeof companyData?.companyType === 'string' && companyData.companyType.toLowerCase().includes('производст'))) && (
+                  {(companyData?.type === "Мебельное производство" || companyData?.type === "Производство" || companyData?.companyType === "Мебельное производство" || companyData?.companyType === "Производство" || (typeof companyData?.type === 'string' && companyData.type.toLowerCase().includes('производст')) || (typeof companyData?.companyType === 'string' && companyData.companyType.toLowerCase().includes('производст')) || salonsUsingMe.length > 0) && (
                     <button
                       onClick={() => setActiveTab("partner_orders")}
                       className={cn(
@@ -44718,6 +45225,42 @@ export default function App() {
                     <FolderOpen className="w-4 h-4 flex-shrink-0" />
                     {isSidebarOpen && (
                       <span className="text-[13px] font-medium">Проекты</span>
+                    )}
+                  </button>
+
+                  <button
+                    onClick={() => setActiveTab("messenger")}
+                    className={cn(
+                      "w-full flex items-center rounded-lg transition-all mb-1 relative",
+                      isSidebarOpen ? "gap-2.5 px-2.5 py-1.5" : "justify-center py-1.5",
+                      activeTab === "messenger"
+                        ? "bg-blue-600 text-white shadow-md shadow-blue-200"
+                        : "text-gray-600 hover:bg-gray-100",
+                    )}
+                    title="Мессенджер — чаты по заказам с партнерами"
+                  >
+                    <div className="relative flex-shrink-0 flex items-center justify-center">
+                      <MessageSquare className="w-4 h-4" />
+                      {!isSidebarOpen && unreadChatCount > 0 && (
+                        <span className="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full ring-2 ring-white" />
+                      )}
+                    </div>
+                    {isSidebarOpen && (
+                      <div className="flex items-center justify-between w-full">
+                        <span className="text-[13px] font-medium">Мессенджер</span>
+                        {unreadChatCount > 0 && (
+                          <span
+                            className={cn(
+                              "px-1.5 py-0.2 text-[10px] font-bold rounded-md tabular-nums",
+                              activeTab === "messenger"
+                                ? "bg-white text-blue-700"
+                                : "bg-blue-600 text-white"
+                            )}
+                          >
+                            {unreadChatCount}
+                          </span>
+                        )}
+                      </div>
                     )}
                   </button>
                 </>
@@ -45118,22 +45661,22 @@ export default function App() {
                 className={cn(
                   "w-full flex items-center rounded-lg transition-all relative",
                   isSidebarOpen ? "gap-2 px-2.5 py-1" : "justify-center py-1",
-                  unreadNewsCount > 0 ? "text-blue-600 bg-blue-50/70 hover:bg-blue-100/70" : "text-gray-600 hover:bg-gray-100"
+                  totalBellUnreadCount > 0 ? "text-blue-600 bg-blue-50/70 hover:bg-blue-100/70" : "text-gray-600 hover:bg-gray-100"
                 )}
-                title="Новости и оповещения"
+                title="Уведомления: сообщения партнеров и новости"
               >
                 <div className="relative flex-shrink-0 flex items-center justify-center">
                   <Bell className="w-4 h-4" />
-                  {unreadNewsCount > 0 && (
+                  {totalBellUnreadCount > 0 && (
                     <span className="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full ring-2 ring-white" />
                   )}
                 </div>
                 {isSidebarOpen && (
                   <div className="flex items-center justify-between w-full">
-                    <span className="text-[12px] font-medium">Новости</span>
-                    {unreadNewsCount > 0 && (
-                      <span className="px-1.5 py-0.2 bg-red-500 text-white text-[10px] font-black rounded-full shadow-xs">
-                        {unreadNewsCount}
+                    <span className="text-[12px] font-medium">Уведомления</span>
+                    {totalBellUnreadCount > 0 && (
+                      <span className="px-1.5 py-0.2 bg-red-600 text-white text-[10px] font-bold rounded-md tabular-nums">
+                        {totalBellUnreadCount}
                       </span>
                     )}
                   </div>
@@ -45335,6 +45878,28 @@ export default function App() {
                   <span>Производство</span>
                 </button>
 
+                <button
+                  onClick={() => {
+                    setB2bChatOverrideThread(null);
+                    setShowB2BChatModal(true);
+                  }}
+                  className={cn(
+                    "px-2 py-0.5 rounded text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer h-6 relative",
+                    dealUnreadChatCount > 0
+                      ? "bg-blue-600 text-white hover:bg-blue-700"
+                      : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
+                  )}
+                  title="Чат с партнером по этой сделке"
+                >
+                  <MessageSquare className={cn("w-3 h-3", dealUnreadChatCount > 0 ? "text-white" : "text-emerald-600")} />
+                  <span>Чат</span>
+                  {dealUnreadChatCount > 0 && (
+                    <span className="px-1 rounded bg-white text-blue-700 text-[9px] font-extrabold tabular-nums leading-tight">
+                      {dealUnreadChatCount}
+                    </span>
+                  )}
+                </button>
+
                 {/* Additional CRM actions dropdown */}
                 <div className="relative">
                   <button
@@ -45382,13 +45947,21 @@ export default function App() {
 
                         <button
                           onClick={() => {
+                            setB2bChatOverrideThread(null);
                             setShowB2BChatModal(true);
                             setB24MoreMenuOpen(false);
                           }}
-                          className="w-full text-left px-3 py-1.5 text-xs font-bold flex items-center gap-2 hover:bg-[#f5f7f8] transition-colors cursor-pointer text-emerald-700"
+                          className="w-full text-left px-3 py-1.5 text-xs font-bold flex items-center justify-between gap-2 hover:bg-[#f5f7f8] transition-colors cursor-pointer text-emerald-700"
                         >
-                          <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
-                          <span>B2B-Чат заказа</span>
+                          <span className="flex items-center gap-2">
+                            <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+                            <span>B2B-Чат заказа</span>
+                          </span>
+                          {dealUnreadChatCount > 0 && (
+                            <span className="px-1.5 py-0.2 rounded bg-blue-600 text-white text-[10px] font-bold tabular-nums">
+                              {dealUnreadChatCount}
+                            </span>
+                          )}
                         </button>
 
                         <button
@@ -45419,11 +45992,13 @@ export default function App() {
                 <button
                   onClick={() => setIsNotificationModalOpen(true)}
                   className="relative p-1.5 bg-[#eef2f4] hover:bg-[#dfe5ec] text-[#535c69] hover:text-[#1058d0] rounded-lg transition-all cursor-pointer border border-[#d5dbe0] flex items-center justify-center h-6 shrink-0"
-                  title="Новости и системные объявления"
+                  title="Сообщения партнеров и новости"
                 >
                   <Bell className="w-3.5 h-3.5" />
-                  {unreadNewsCount > 0 && (
-                    <span className="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full ring-1 ring-white" />
+                  {totalBellUnreadCount > 0 && (
+                    <span className="absolute -top-1.5 -right-1.5 min-w-[15px] h-[15px] px-0.5 bg-red-600 text-white text-[9px] font-bold rounded-full ring-1 ring-white flex items-center justify-center tabular-nums">
+                      {totalBellUnreadCount > 9 ? "9+" : totalBellUnreadCount}
+                    </span>
                   )}
                 </button>
 
@@ -45552,6 +46127,24 @@ export default function App() {
                   )}
 
                   <button
+                    onClick={() => setActiveTab("messenger")}
+                    className={cn(
+                      "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer relative",
+                      (activeTab as string) === "messenger"
+                        ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
+                        : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
+                    )}
+                  >
+                    <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Мессенджер</span>
+                    {unreadChatCount > 0 && (
+                      <span className="px-1.5 py-0.2 rounded bg-blue-600 text-white text-[10px] font-bold tabular-nums">
+                        {unreadChatCount}
+                      </span>
+                    )}
+                  </button>
+
+                  <button
                     onClick={() => setActiveTab("settings")}
                     className={cn(
                       "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
@@ -45568,11 +46161,13 @@ export default function App() {
                   <button
                     onClick={() => setIsNotificationModalOpen(true)}
                     className="relative p-1.5 bg-white hover:bg-gray-50 text-[#535c69] hover:text-[#1058d0] rounded-lg transition-all cursor-pointer border border-[#c6cdd3] flex items-center justify-center h-7 shrink-0 shadow-xs ml-1"
-                    title="Новости и системные объявления"
+                    title="Сообщения партнеров и новости"
                   >
                     <Bell className="w-3.5 h-3.5" />
-                    {unreadNewsCount > 0 && (
-                      <span className="absolute -top-1 -right-1 w-2 h-2 bg-red-500 rounded-full ring-1 ring-white" />
+                    {totalBellUnreadCount > 0 && (
+                      <span className="absolute -top-1.5 -right-1.5 min-w-[15px] h-[15px] px-0.5 bg-red-600 text-white text-[9px] font-bold rounded-full ring-1 ring-white flex items-center justify-center tabular-nums">
+                        {totalBellUnreadCount > 9 ? "9+" : totalBellUnreadCount}
+                      </span>
                     )}
                   </button>
                 </div>
@@ -45753,6 +46348,7 @@ export default function App() {
                   data: {
                     proposalTitle: "Коммерческое предложение",
                     clientName: proj.name,
+                    summary: buildProjectsSummary([proj]),
                   },
                 });
               }}
@@ -45766,6 +46362,20 @@ export default function App() {
               onOpenPhotoReport={() => setShowB24PhotoReportModal(true)}
               onOpenReclamation={() => setShowB24ReclamationModal(true)}
               onOpenNotification={() => setShowB24NotificationModal(true)}
+              onOpenB2BChat={() => {
+                setB2bChatOverrideThread(null);
+                setShowB2BChatModal(true);
+              }}
+              dealUnreadChatCount={dealUnreadChatCount}
+              latestDealChatPreview={
+                b24DealChatThreads[0]
+                  ? {
+                      senderCompanyName: b24DealChatThreads[0].lastSenderCompanyName,
+                      senderUserName: b24DealChatThreads[0].lastSenderUserName,
+                      text: b24DealChatThreads[0].lastMessage
+                    }
+                  : null
+              }
               setActiveTab={setActiveTab}
               companyData={companyData}
               suppliers={suppliers}
@@ -45845,7 +46455,7 @@ export default function App() {
               spareSheets={spareSheets}
               toggleSpareSheet={toggleSpareSheet}
               onOpenNotifications={() => setIsNotificationModalOpen(true)}
-              unreadNotificationsCount={unreadNewsCount}
+              unreadNotificationsCount={totalBellUnreadCount}
               currentConstructorScene={currentConstructorScene}
               onOpenConstructor3D={() => {
                 const isAllowed = Boolean(
@@ -46232,26 +46842,34 @@ export default function App() {
                   setIsCheckoutModalOpen(true);
                 }
               }}
+              onCheckoutProjects={(projectsToCheckout) => {
+                if (!Array.isArray(projectsToCheckout) || projectsToCheckout.length === 0) return;
+                if (projectsToCheckout.length === 1) {
+                  const single = projectsToCheckout[0];
+                  if (single.status === 'sent' || single.status === 'transferred') {
+                    setSelectedProjectForSpec(single);
+                    setActiveTab("specification");
+                  } else {
+                    setSelectedProjectsForCheckout([single]);
+                    setEditingSet(single);
+                    setIsCheckoutModalOpen(true);
+                  }
+                } else {
+                  setSelectedProjectsForCheckout(projectsToCheckout);
+                  setEditingSet(null);
+                  setIsCheckoutModalOpen(true);
+                }
+              }}
               onOpenProposal={(project) => {
                 const singleProjectData = {
-                  contractNumber: project.id.slice(0, 8),
-                  contractDate: (project as any).sentAt || new Date().toISOString(),
-                  readyDate: (project as any).readyDate || null,
-                  summary: project.data?.summary || (() => {
-                    const del = project.data?.serviceData?.deliveryPrice || project.data?.summary?.totalDeliveryPrice || (project as any).deliveryPrice || 0;
-                    const as = project.data?.serviceData?.assemblyPrice || project.data?.summary?.totalAssemblyPrice || (project as any).assemblyPrice || 0;
-                    return {
-                      totalMaterialsPrice: Math.max(0, (project.totalPrice || 0) - del - as),
-                      totalHardwarePrice: 0,
-                      totalServicesPrice: 0,
-                      materials: project.data?.summaryRows?.filter((r: any) => r.type === 'material') || [],
-                      hardware: project.data?.summaryRows?.filter((r: any) => r.type === 'hardware' || r.type === 'product') || [],
-                      services: project.data?.summaryRows?.filter((r: any) => r.type === 'service') || [],
-                      totalDeliveryPrice: del,
-                      totalAssemblyPrice: as,
-                    };
-                  })(),
-                  sketches: project.sketches || [],
+                  contractNumber: (project as any).contractNumber || project.data?.contractNumber || project.id.slice(0, 8),
+                  contractDate: (project as any).contractDate || project.data?.contractDate || (project as any).sentAt || new Date().toISOString(),
+                  readyDate: (project as any).readyDate || project.data?.readyDate || null,
+                  paymentMethod: (project as any).paymentMethod || project.data?.paymentMethod,
+                  paymentPartsCount: (project as any).paymentPartsCount || project.data?.paymentPartsCount,
+                  paymentPercentages: (project as any).paymentPercentages || project.data?.paymentPercentages,
+                  summary: buildProjectsSummary([project]),
+                  sketches: project.sketches || project.data?.sketches || [],
                 };
                 setPrintProposalData({ 
                   projects: [project], 
@@ -46263,64 +46881,28 @@ export default function App() {
                 setEditingSet(set || null);
                 setIsCheckoutModalOpen(true);
               }}
-                             onOpenSetProposal={(set, setProjectsList) => {
-                 const allMaterials: any[] = [];
-                 const allHardware: any[] = [];
-                 const allServices: any[] = [];
-                 let totalMatPrice = 0;
-                 let totalHwPrice = 0;
-                 let totalServPrice = 0;
-                 let totalDelPrice = 0;
-                 let totalAsPrice = 0;
-                 const allSketches: any[] = [];
+              onOpenSetProposal={(set, setProjectsList) => {
+                const allSketches: any[] = [...(set.sketches || set.data?.sketches || [])];
+                setProjectsList.forEach((p) => {
+                  if (p.sketches) allSketches.push(...p.sketches);
+                });
 
-                 setProjectsList.forEach(p => {
-                   const sum = p.data?.summary || {};
-                   const rows = p.data?.summaryRows || [];
-                   
-                   const mats = sum.materials || rows.filter((r: any) => r.type === 'material');
-                   allMaterials.push(...mats.map((m: any) => ({ ...m, projectName: p.name })));
-
-                   const hws = sum.hardware || rows.filter((r: any) => r.type === 'hardware' || r.type === 'product');
-                   allHardware.push(...hws.map((h: any) => ({ ...h, projectName: p.name })));
-
-                   const srvs = sum.services || rows.filter((r: any) => r.type === 'service');
-                   allServices.push(...srvs.map((s: any) => ({ ...s, projectName: p.name })));
-
-                   totalMatPrice += sum.totalMaterialsPrice || mats.reduce((acc: number, m: any) => acc + (m.total || 0), 0);
-                   totalHwPrice += sum.totalHardwarePrice || hws.reduce((acc: number, h: any) => acc + (h.total || 0), 0);
-                   totalServPrice += sum.totalServicesPrice || srvs.reduce((acc: number, s: any) => acc + (s.total || 0), 0);
-                   totalDelPrice += sum.totalDeliveryPrice || 0;
-                   totalAsPrice += sum.totalAssemblyPrice || 0;
-
-                   if (p.sketches) {
-                     allSketches.push(...p.sketches);
-                   }
-                 });
-
-                 const setData = {
-                   contractNumber: set.contractNumber || set.id?.slice(0, 8) || "КОМПЛЕКТ",
-                   contractDate: set.createdAt || new Date().toISOString(),
-                   readyDate: set.readyDate || null,
-                   summary: {
-                     totalMaterialsPrice: totalMatPrice,
-                     totalHardwarePrice: totalHwPrice,
-                     totalServicesPrice: totalServPrice,
-                     materials: allMaterials,
-                     hardware: allHardware,
-                     services: allServices,
-                     totalDeliveryPrice: totalDelPrice,
-                     totalAssemblyPrice: totalAsPrice,
-                   },
-                   sketches: allSketches,
-                 };
-                 setPrintProposalData({
-                   projects: setProjectsList,
-                   data: setData,
-                 });
-               }}
+                const setData = {
+                  contractNumber: set.contractNumber || set.id?.slice(0, 8) || "КОМПЛЕКТ",
+                  contractDate: set.contractDate || set.createdAt || new Date().toISOString(),
+                  readyDate: set.readyDate || null,
+                  summary: buildProjectsSummary(setProjectsList, {
+                    useSeparateDelivery: Boolean(set.useSeparateDelivery || set.data?.useSeparateDelivery),
+                  }),
+                  sketches: Array.from(new Set(allSketches)),
+                };
+                setPrintProposalData({
+                  projects: setProjectsList,
+                  data: setData,
+                });
+              }}
               companyType={companyData?.type}
-              manufacturerId={companyData?.manufacturerId}
+              manufacturerId={companyData?.manufacturerId || contractConfig?.productionId || undefined}
               showConfirm={showConfirm}
               showAlert={showAlert}
             />
@@ -46329,6 +46911,31 @@ export default function App() {
               companyId={companyData.id}
               showAlert={showAlert}
               showConfirm={showConfirm}
+              onLoadProject={(proj) => loadProject(proj)}
+              onOpenSpecification={(proj) => {
+                setSelectedProjectForSpec(proj);
+                setActiveTab("specification");
+              }}
+            />
+          ) : activeTab === "messenger" && effectiveB2BCompanyId ? (
+            <B2BMessengerView
+              companyId={effectiveB2BCompanyId}
+              companyName={companyData?.name || "Моя компания"}
+              companyType={companyData?.type || companyData?.companyType || "Салон"}
+              userName={resolveChatUserName(userData?.name || userData?.displayName, b24Context?.userName, userData)}
+              userPhone={userData?.phone || b24Context?.userPhone || ""}
+              threads={b2bChatThreads}
+              isLoadingThreads={isLoadingChatThreads}
+              initialThreadId={activeMessengerThreadId}
+              projects={projects}
+              allCompanies={allCompanies}
+              onOpenProject={(proj) => {
+                loadProject(proj);
+                setActiveTab("calculator");
+              }}
+              onMarkThreadRead={markB2BChatThreadRead}
+              onRefreshThreads={refreshB2BChatThreads}
+              showAlert={showAlert}
             />
           ) : null}
 
@@ -46638,24 +47245,17 @@ export default function App() {
               onClose={() => setActiveTab(b24Context?.isBitrix24 ? "b24_dashboard" : "projects")}
               onPrint={(project) => {
                 const singleProjectData = {
-                  contractNumber: project.id.slice(0, 8),
-                  contractDate: (project as any).sentAt || new Date().toISOString(),
-                  readyDate: (project as any).readyDate || null,
-                  summary: project.data?.summary || (() => {
-                    const del = project.data?.serviceData?.deliveryPrice || project.data?.summary?.totalDeliveryPrice || (project as any).deliveryPrice || 0;
-                    const as = project.data?.serviceData?.assemblyPrice || project.data?.summary?.totalAssemblyPrice || (project as any).assemblyPrice || 0;
-                    return {
-                      totalMaterialsPrice: Math.max(0, (project.totalPrice || 0) - del - as),
-                      totalHardwarePrice: 0,
-                      totalServicesPrice: 0,
-                      materials: project.data?.summaryRows?.filter((r: any) => r.type === 'material') || [],
-                      hardware: project.data?.summaryRows?.filter((r: any) => r.type === 'hardware' || r.type === 'product') || [],
-                      services: project.data?.summaryRows?.filter((r: any) => r.type === 'service') || [],
-                      totalDeliveryPrice: del,
-                      totalAssemblyPrice: as,
-                    };
-                  })(),
-                  sketches: project.sketches || [],
+                  contractNumber: (project as any).contractNumber || project.data?.contractNumber || project.id.slice(0, 8),
+                  contractDate: (project as any).contractDate || project.data?.contractDate || (project as any).sentAt || new Date().toISOString(),
+                  readyDate: (project as any).readyDate || project.data?.readyDate || null,
+                  paymentMethod: (project as any).paymentMethod || project.data?.paymentMethod,
+                  paymentPartsCount: (project as any).paymentPartsCount || project.data?.paymentPartsCount,
+                  paymentPercentages: (project as any).paymentPercentages || project.data?.paymentPercentages,
+                  useSeparateDelivery: (project as any).useSeparateDelivery || project.data?.useSeparateDelivery,
+                  summary: buildProjectsSummary([project], {
+                    useSeparateDelivery: Boolean((project as any).useSeparateDelivery || project.data?.useSeparateDelivery),
+                  }),
+                  sketches: project.sketches || project.data?.sketches || [],
                 };
                 setPrintSetData({ 
                   projects: [project], 
@@ -46664,24 +47264,17 @@ export default function App() {
               }}
               onPrintProposal={(project) => {
                 const singleProjectData = {
-                  contractNumber: project.id.slice(0, 8),
-                  contractDate: (project as any).sentAt || new Date().toISOString(),
-                  readyDate: (project as any).readyDate || null,
-                  summary: project.data?.summary || (() => {
-                    const del = project.data?.serviceData?.deliveryPrice || project.data?.summary?.totalDeliveryPrice || (project as any).deliveryPrice || 0;
-                    const as = project.data?.serviceData?.assemblyPrice || project.data?.summary?.totalAssemblyPrice || (project as any).assemblyPrice || 0;
-                    return {
-                      totalMaterialsPrice: Math.max(0, (project.totalPrice || 0) - del - as),
-                      totalHardwarePrice: 0,
-                      totalServicesPrice: 0,
-                      materials: project.data?.summaryRows?.filter((r: any) => r.type === 'material') || [],
-                      hardware: project.data?.summaryRows?.filter((r: any) => r.type === 'hardware' || r.type === 'product') || [],
-                      services: project.data?.summaryRows?.filter((r: any) => r.type === 'service') || [],
-                      totalDeliveryPrice: del,
-                      totalAssemblyPrice: as,
-                    };
-                  })(),
-                  sketches: project.sketches || [],
+                  contractNumber: (project as any).contractNumber || project.data?.contractNumber || project.id.slice(0, 8),
+                  contractDate: (project as any).contractDate || project.data?.contractDate || (project as any).sentAt || new Date().toISOString(),
+                  readyDate: (project as any).readyDate || project.data?.readyDate || null,
+                  paymentMethod: (project as any).paymentMethod || project.data?.paymentMethod,
+                  paymentPartsCount: (project as any).paymentPartsCount || project.data?.paymentPartsCount,
+                  paymentPercentages: (project as any).paymentPercentages || project.data?.paymentPercentages,
+                  useSeparateDelivery: (project as any).useSeparateDelivery || project.data?.useSeparateDelivery,
+                  summary: buildProjectsSummary([project], {
+                    useSeparateDelivery: Boolean((project as any).useSeparateDelivery || project.data?.useSeparateDelivery),
+                  }),
+                  sketches: project.sketches || project.data?.sketches || [],
                 };
                 setPrintProposalData({ 
                   projects: [project], 
@@ -47703,25 +48296,6 @@ export default function App() {
           </div>
         )}
 
-        {printSetData && (
-          <SpecificationPrintView
-            projects={printSetData.projects}
-            setData={printSetData.data}
-            specificationConfig={specificationConfig}
-            onClose={() => setPrintSetData(null)}
-          />
-        )}
-
-        {printProposalData && (
-          <CommercialProposalPrintView
-            projects={printProposalData.projects}
-            setData={printProposalData.data}
-            specificationConfig={specificationConfig}
-            catalogProducts={catalogProducts}
-            onClose={() => setPrintProposalData(null)}
-          />
-        )}
-
         {requiredProductsModal?.isOpen && (
           <div className="fixed inset-0 z-[999] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-in fade-in duration-200">
             <div className="bg-white w-full max-w-lg rounded-3xl shadow-2xl overflow-hidden animate-in zoom-in-95 duration-200 flex flex-col max-h-[90vh]">
@@ -48374,6 +48948,85 @@ export default function App() {
           />
         )}
 
+        {showB2BChatModal && (() => {
+          const activeProj = currentProjectId ? projects.find((p: any) => p.id === currentProjectId) : null;
+          const compId = effectiveB2BCompanyId || "b24_default_company";
+          const compType = companyData?.type || companyData?.companyType || "Салон";
+          const isProd = String(compType).toLowerCase().includes("производ");
+
+          if (b2bChatOverrideThread) {
+            const t = b2bChatOverrideThread;
+            const partnerId = isProd ? t.salonCompanyId : t.productionCompanyId;
+            const partnerName = isProd
+              ? (t.salonCompanyName || "Салон-партнер")
+              : (t.productionCompanyName || "Производство");
+            return (
+              <B2BOrderChatModal
+                orderId={t.orderId || t.id}
+                orderName={t.orderName}
+                currentCompanyId={compId}
+                currentCompanyName={companyData?.name || "Моя компания"}
+                currentCompanyType={compType}
+                currentUserName={resolveChatUserName(userData?.name || userData?.displayName, b24Context?.userName, userData)}
+                partnerCompanyId={partnerId || undefined}
+                partnerCompanyName={partnerName}
+                currentDealId={isProd ? t.productionDealId : t.salonDealId || b24Context?.dealId}
+                partnerDealId={isProd ? t.salonDealId : t.productionDealId}
+                onRead={refreshB2BChatThreads}
+                onClose={() => {
+                  setShowB2BChatModal(false);
+                  setB2bChatOverrideThread(null);
+                }}
+                showAlert={showAlert}
+              />
+            );
+          }
+
+          const dealThread = b24DealChatThreads[0] || null;
+          const resolvedOrderId =
+            dealThread?.orderId ||
+            currentProjectId ||
+            (b24Context?.dealId ? `b24_deal_${b24Context.dealId}` : "default_order");
+          const resolvedOrderName =
+            currentProjectName ||
+            activeProj?.name ||
+            dealThread?.orderName ||
+            (b24Context?.dealId ? `Сделка #${b24Context.dealId}` : "Заказ");
+          const resolvedPartnerId = isProd
+            ? (activeProj?.originalSalonId || activeProj?.sourceCompanyId || dealThread?.salonCompanyId || undefined)
+            : (activeProj?.targetManufacturerId || activeProj?.manufacturerId || dealThread?.productionCompanyId || companyData?.manufacturerId || contractConfig?.productionId || undefined);
+          const resolvedPartnerName = isProd
+            ? (activeProj?.originalSalonName || dealThread?.salonCompanyName || "Салон-партнер")
+            : (activeProj?.targetManufacturerName || activeProj?.manufacturerName || dealThread?.productionCompanyName || companyData?.manufacturerName || "Производство");
+          const resolvedCurrentDealId =
+            b24Context?.dealId ||
+            activeProj?.bitrix24DealId ||
+            activeProj?.b24DealId ||
+            (isProd ? dealThread?.productionDealId : dealThread?.salonDealId) ||
+            null;
+          const resolvedPartnerDealId = isProd
+            ? (activeProj?.salonDealId || dealThread?.salonDealId || null)
+            : (activeProj?.productionDealId || activeProj?.partnerDealId || dealThread?.productionDealId || null);
+
+          return (
+            <B2BOrderChatModal
+              orderId={String(resolvedOrderId)}
+              orderName={resolvedOrderName}
+              currentCompanyId={compId}
+              currentCompanyName={companyData?.name || "Моя компания"}
+              currentCompanyType={compType}
+              currentUserName={resolveChatUserName(userData?.name || userData?.displayName, b24Context?.userName, userData)}
+              partnerCompanyId={resolvedPartnerId}
+              partnerCompanyName={resolvedPartnerName}
+              currentDealId={resolvedCurrentDealId}
+              partnerDealId={resolvedPartnerDealId}
+              onRead={refreshB2BChatThreads}
+              onClose={() => setShowB2BChatModal(false)}
+              showAlert={showAlert}
+            />
+          );
+        })()}
+
         {modal.isOpen && (
           <div 
             style={{ paddingTop: modalPaddingTop > 0 ? `${modalPaddingTop}px` : undefined }}
@@ -48453,7 +49106,72 @@ export default function App() {
           onMarkAllAsRead={handleMarkAllNewsAsRead}
           companyData={companyData}
           userData={userData}
+          chatThreads={b2bChatThreads}
+          unreadChatCount={unreadChatCount}
+          currentCompanyId={effectiveB2BCompanyId}
+          onOpenChatThread={(thread) => {
+            if (b24Context?.isBitrix24 && b24Context?.dealId) {
+              setB2bChatOverrideThread(thread);
+              setShowB2BChatModal(true);
+            } else {
+              setActiveMessengerThreadId(thread.id);
+              setActiveTab("messenger");
+            }
+          }}
+          onOpenMessenger={
+            !(b24Context?.isBitrix24 && b24Context?.dealId)
+              ? () => setActiveTab("messenger")
+              : undefined
+          }
         />
+
+        {/* Real-Time Incoming Partner Message Toast */}
+        {incomingChatToast && !showB2BChatModal && activeTab !== "messenger" && (
+          <div className="fixed bottom-4 right-4 z-[150] w-[340px] max-w-[calc(100vw-2rem)] bg-white border border-slate-200 rounded-2xl shadow-xl p-3.5 flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+              <MessageSquare className="w-4 h-4" />
+            </div>
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-bold text-slate-900 truncate">
+                  {incomingChatToast.message.senderCompanyName}
+                </span>
+                <button
+                  type="button"
+                  onClick={dismissIncomingChatToast}
+                  className="text-slate-400 hover:text-slate-600 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <p className="text-[11px] text-slate-500 truncate">
+                {incomingChatToast.thread.orderName} · {incomingChatToast.message.senderUserName}
+              </p>
+              <p className="text-xs text-slate-800 line-clamp-2 mt-1">
+                {incomingChatToast.message.text || "Новое вложение"}
+              </p>
+              <div className="mt-2 flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const targetThread = incomingChatToast.thread;
+                    dismissIncomingChatToast();
+                    if (b24Context?.isBitrix24 && b24Context?.dealId) {
+                      setB2bChatOverrideThread(targetThread);
+                      setShowB2BChatModal(true);
+                    } else {
+                      setActiveMessengerThreadId(targetThread.id);
+                      setActiveTab("messenger");
+                    }
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-semibold transition-colors cursor-pointer"
+                >
+                  Ответить
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
 
         {/* Module Subscription Modal for 3D Constructor */}
         {showConstructorSubscriptionModal && (

@@ -9,10 +9,12 @@ import {
   Tag,
   Building2,
   Calendar,
-  Eye,
-  ChevronRight
+  ChevronRight,
+  MessageSquare,
+  ArrowRight
 } from "lucide-react";
 import { cn } from "../../lib/utils";
+import { B2BChatThread } from "../../hooks/useB2BChatRealtime";
 
 export interface SystemNewsItem {
   id: string;
@@ -39,6 +41,11 @@ interface NotificationCenterModalProps {
   onMarkAllAsRead: () => void;
   companyData?: any;
   userData?: any;
+  chatThreads?: B2BChatThread[];
+  unreadChatCount?: number;
+  currentCompanyId?: string;
+  onOpenChatThread?: (thread: B2BChatThread) => void;
+  onOpenMessenger?: () => void;
 }
 
 export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = ({
@@ -49,16 +56,20 @@ export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = (
   onMarkAsRead,
   onMarkAllAsRead,
   companyData,
-  userData
+  userData,
+  chatThreads = [],
+  unreadChatCount = 0,
+  currentCompanyId,
+  onOpenChatThread,
+  onOpenMessenger
 }) => {
+  const [section, setSection] = useState<"messages" | "news">("news");
   const [filter, setFilter] = useState<"all" | "unread" | "important">("all");
   const [selectedNews, setSelectedNews] = useState<SystemNewsItem | null>(null);
 
   // Filter news relevant to current user and company
   const relevantNews = newsList.filter((item) => {
     if (!item.isActive) return false;
-    
-    // Check audience targeting
     if (item.targetAudience === "all") return true;
 
     const compType = (companyData?.type || "").toLowerCase();
@@ -90,7 +101,23 @@ export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = (
     return true;
   });
 
-  const unreadCount = relevantNews.filter(n => !readNewsIds.includes(n.id)).length;
+  const unreadNewsCount = relevantNews.filter((n) => !readNewsIds.includes(n.id)).length;
+  const totalUnread = unreadNewsCount + unreadChatCount;
+
+  // Auto-select Messages tab when opening the bell if there are unread partner messages
+  useEffect(() => {
+    if (isOpen) {
+      if (unreadChatCount > 0) {
+        setSection("messages");
+      } else if (unreadNewsCount > 0) {
+        setSection("news");
+      } else if (chatThreads.length > 0 && relevantNews.length === 0) {
+        setSection("messages");
+      } else {
+        setSection("news");
+      }
+    }
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -129,7 +156,7 @@ export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = (
       const d = new Date(iso);
       return d.toLocaleDateString("ru-RU", {
         day: "numeric",
-        month: "long",
+        month: "short",
         hour: "2-digit",
         minute: "2-digit"
       });
@@ -138,219 +165,330 @@ export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = (
     }
   };
 
+  const getThreadUnread = (t: B2BChatThread) => {
+    if (t.unreadCount !== undefined) return Number(t.unreadCount || 0);
+    if (currentCompanyId) return Number(t.unreadByCompany?.[currentCompanyId] || 0);
+    return 0;
+  };
+
   return (
-    <div className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-4 bg-gray-900/60 backdrop-blur-xs animate-in fade-in duration-200">
-      <div 
-        className="fixed inset-0"
-        onClick={onClose}
-      />
-      
-      <div className="relative w-full max-w-2xl bg-white rounded-3xl shadow-2xl border border-gray-100 flex flex-col max-h-[90vh] overflow-hidden z-10 animate-in zoom-in-95 duration-200">
+    <div className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-4 bg-slate-900/60 backdrop-blur-xs">
+      <div className="fixed inset-0" onClick={onClose} />
+
+      <div className="relative w-full max-w-2xl bg-white rounded-2xl shadow-2xl border border-slate-200 flex flex-col max-h-[88vh] overflow-hidden z-10">
         {/* Header */}
-        <div className="p-5 sm:p-6 border-b border-gray-100 flex items-center justify-between bg-gradient-to-r from-blue-50/50 via-white to-indigo-50/30">
+        <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between bg-white">
           <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-2xl bg-blue-600 text-white flex items-center justify-center shadow-md shadow-blue-600/20">
-              <Bell className="w-5 h-5" />
+            <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+              <Bell className="w-4.5 h-4.5" />
             </div>
             <div>
               <div className="flex items-center gap-2">
-                <h2 className="text-lg font-black text-gray-900">Новости и объявления</h2>
-                {unreadCount > 0 && (
-                  <span className="px-2 py-0.5 rounded-full text-xs font-black bg-red-500 text-white animate-pulse">
-                    +{unreadCount}
+                <h2 className="text-base font-bold text-slate-900">Центр уведомлений</h2>
+                {totalUnread > 0 && (
+                  <span className="px-2 py-0.5 rounded-md text-xs font-bold bg-red-600 text-white tabular-nums">
+                    {totalUnread}
                   </span>
                 )}
               </div>
-              <p className="text-xs text-gray-500">Официальные уведомления и обновления Мебель План</p>
+              <p className="text-xs text-slate-500">Сообщения от партнеров и новости системы</p>
             </div>
           </div>
 
           <div className="flex items-center gap-2">
-            {unreadCount > 0 && (
+            {section === "news" && unreadNewsCount > 0 && (
               <button
+                type="button"
                 onClick={onMarkAllAsRead}
-                className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold text-blue-600 hover:bg-blue-50 transition-colors cursor-pointer border border-blue-100"
-                title="Отметить все новости как прочитанные"
+                className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold text-blue-600 hover:bg-blue-50 transition-colors cursor-pointer border border-blue-200"
               >
-                <CheckCheck className="w-4 h-4" />
+                <CheckCheck className="w-3.5 h-3.5" />
                 <span>Прочитать все</span>
               </button>
             )}
             <button
+              type="button"
               onClick={onClose}
-              className="p-2 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-xl transition-colors cursor-pointer"
+              className="p-2 text-slate-400 hover:text-slate-700 hover:bg-slate-100 rounded-lg transition-colors cursor-pointer"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
 
-        {/* Filter bar */}
-        <div className="px-5 py-3 border-b border-gray-100 bg-gray-50/60 flex items-center justify-between gap-2 overflow-x-auto">
-          <div className="flex items-center gap-1.5 shrink-0">
+        {/* Section Tabs: Messages vs News */}
+        <div className="px-5 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-1.5">
             <button
-              onClick={() => setFilter("all")}
+              type="button"
+              onClick={() => setSection("messages")}
               className={cn(
-                "px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer",
-                filter === "all"
-                  ? "bg-white text-blue-700 shadow-xs border border-blue-100 font-extrabold"
-                  : "text-gray-600 hover:text-gray-900 hover:bg-white/60"
+                "px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 border",
+                section === "messages"
+                  ? "bg-white text-blue-700 border-slate-200 shadow-2xs"
+                  : "text-slate-600 border-transparent hover:text-slate-900 hover:bg-white/60"
               )}
             >
-              Все ({relevantNews.length})
-            </button>
-            <button
-              onClick={() => setFilter("unread")}
-              className={cn(
-                "px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer flex items-center gap-1.5",
-                filter === "unread"
-                  ? "bg-white text-blue-700 shadow-xs border border-blue-100 font-extrabold"
-                  : "text-gray-600 hover:text-gray-900 hover:bg-white/60"
-              )}
-            >
-              <span>Непрочитанные</span>
-              {unreadCount > 0 && (
-                <span className="w-4 h-4 rounded-full bg-blue-600 text-white text-[10px] flex items-center justify-center font-black">
-                  {unreadCount}
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>Сообщения</span>
+              {unreadChatCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded bg-blue-600 text-white text-[10px] font-bold tabular-nums">
+                  {unreadChatCount}
                 </span>
               )}
             </button>
+
             <button
-              onClick={() => setFilter("important")}
+              type="button"
+              onClick={() => setSection("news")}
               className={cn(
-                "px-3 py-1.5 rounded-xl text-xs font-bold transition-all cursor-pointer",
-                filter === "important"
-                  ? "bg-white text-amber-700 shadow-xs border border-amber-200 font-extrabold"
-                  : "text-gray-600 hover:text-gray-900 hover:bg-white/60"
+                "px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5 border",
+                section === "news"
+                  ? "bg-white text-blue-700 border-slate-200 shadow-2xs"
+                  : "text-slate-600 border-transparent hover:text-slate-900 hover:bg-white/60"
               )}
             >
-              Важные
+              <Bell className="w-3.5 h-3.5" />
+              <span>Новости</span>
+              {unreadNewsCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded bg-red-600 text-white text-[10px] font-bold tabular-nums">
+                  {unreadNewsCount}
+                </span>
+              )}
             </button>
           </div>
 
-          {unreadCount > 0 && (
+          {section === "messages" && onOpenMessenger && (
             <button
-              onClick={onMarkAllAsRead}
-              className="sm:hidden text-xs font-bold text-blue-600 hover:underline shrink-0 cursor-pointer"
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenMessenger();
+              }}
+              className="flex items-center gap-1 text-xs font-semibold text-blue-600 hover:text-blue-700 cursor-pointer shrink-0"
             >
-              Прочитать все
+              <span>Весь мессенджер</span>
+              <ArrowRight className="w-3.5 h-3.5" />
             </button>
           )}
         </div>
 
-        {/* Content list */}
-        <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-3 divide-y divide-gray-100">
-          {displayNews.length === 0 ? (
-            <div className="py-12 text-center text-gray-400 space-y-3">
-              <div className="w-14 h-14 mx-auto rounded-3xl bg-gray-50 flex items-center justify-center border border-gray-100 text-gray-300">
-                <Bell className="w-7 h-7" />
+        {/* Messages Section */}
+        {section === "messages" && (
+          <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-2.5">
+            {chatThreads.length === 0 ? (
+              <div className="py-12 text-center text-slate-400 space-y-2">
+                <MessageSquare className="w-8 h-8 mx-auto text-slate-300" />
+                <p className="text-sm font-semibold text-slate-700">Нет диалогов с партнерами</p>
+                <p className="text-xs text-slate-500">
+                  Новые сообщения от производства и салонов по заказам будут появляться здесь мгновенно.
+                </p>
               </div>
-              <p className="text-sm font-bold text-gray-600">Нет новостей в этом разделе</p>
-              <p className="text-xs text-gray-400">Когда администрация опубликует обновление, оно появится здесь</p>
-            </div>
-          ) : (
-            displayNews.map((item) => {
-              const isRead = readNewsIds.includes(item.id);
-              const badge = getTypeBadge(item.type);
-              const isExpanded = selectedNews?.id === item.id;
+            ) : (
+              chatThreads.map((thread) => {
+                const unread = getThreadUnread(thread);
+                const dealNum = thread.dealIds?.[0];
+                const partnerName =
+                  thread.salonCompanyId === currentCompanyId
+                    ? thread.productionCompanyName || "Производство"
+                    : thread.salonCompanyName || thread.lastSenderCompanyName || "Партнер";
 
-              return (
-                <div
-                  key={item.id}
-                  onClick={() => {
-                    if (!isRead) onMarkAsRead(item.id);
-                    setSelectedNews(prev => prev?.id === item.id ? null : item);
-                  }}
+                return (
+                  <button
+                    key={thread.id}
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenChatThread?.(thread);
+                    }}
+                    className={cn(
+                      "w-full text-left p-3.5 rounded-xl border transition-colors cursor-pointer flex items-start justify-between gap-3",
+                      unread > 0
+                        ? "bg-blue-50/50 border-blue-200 hover:bg-blue-50"
+                        : "bg-white border-slate-200 hover:bg-slate-50"
+                    )}
+                  >
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold text-slate-900 truncate">
+                          {thread.orderName}
+                        </span>
+                        {dealNum && (
+                          <span className="text-[11px] font-mono text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded shrink-0">
+                            #{dealNum}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-xs text-slate-500">
+                        {partnerName} · {thread.lastSenderUserName}
+                      </div>
+                      <p className={cn("text-xs truncate", unread > 0 ? "text-slate-900 font-medium" : "text-slate-600")}>
+                        {thread.lastMessage}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-col items-end gap-1.5 shrink-0">
+                      <span className="text-[11px] text-slate-400 tabular-nums">
+                        {formatDate(thread.lastMessageAt)}
+                      </span>
+                      {unread > 0 ? (
+                        <span className="px-2 py-0.5 rounded-md bg-blue-600 text-white text-[11px] font-bold tabular-nums">
+                          {unread}
+                        </span>
+                      ) : (
+                        <ChevronRight className="w-4 h-4 text-slate-400" />
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        )}
+
+        {/* News Section */}
+        {section === "news" && (
+          <>
+            <div className="px-5 py-2.5 border-b border-slate-100 bg-white flex items-center justify-between gap-2 overflow-x-auto">
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setFilter("all")}
                   className={cn(
-                    "pt-3 first:pt-0 p-4 rounded-2xl transition-all cursor-pointer border group",
-                    !isRead
-                      ? "bg-blue-50/40 border-blue-200/80 shadow-xs hover:bg-blue-50/70"
-                      : "bg-white border-gray-100 hover:border-gray-200 hover:bg-gray-50/50"
+                    "px-3 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer",
+                    filter === "all"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
                   )}
                 >
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="space-y-1.5 flex-1 min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className={cn(
-                          "px-2 py-0.5 rounded-lg text-[10px] font-extrabold uppercase tracking-wider border flex items-center gap-1",
-                          badge.classes
-                        )}>
-                          {badge.icon}
-                          <span>{badge.label}</span>
-                        </span>
+                  Все ({relevantNews.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilter("unread")}
+                  className={cn(
+                    "px-3 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer flex items-center gap-1.5",
+                    filter === "unread"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
+                  )}
+                >
+                  <span>Непрочитанные</span>
+                  {unreadNewsCount > 0 && <span className="tabular-nums">({unreadNewsCount})</span>}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilter("important")}
+                  className={cn(
+                    "px-3 py-1 rounded-lg text-xs font-semibold transition-colors cursor-pointer",
+                    filter === "important"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-slate-100"
+                  )}
+                >
+                  Важные
+                </button>
+              </div>
 
-                        {item.targetAudience === "private" && (
-                          <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-purple-50 text-purple-700 border border-purple-200">
-                            🔒 Личное
-                          </span>
-                        )}
+              {unreadNewsCount > 0 && (
+                <button
+                  type="button"
+                  onClick={onMarkAllAsRead}
+                  className="sm:hidden text-xs font-semibold text-blue-600 hover:underline shrink-0 cursor-pointer"
+                >
+                  Прочитать все
+                </button>
+              )}
+            </div>
 
-                        {item.targetAudience === "production" && (
-                          <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200">
-                            🏭 Для производств
-                          </span>
-                        )}
-
-                        {item.targetAudience === "salon" && (
-                          <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200">
-                            🛋️ Для салонов
-                          </span>
-                        )}
-
-                        {item.targetAudience === "designer" && (
-                          <span className="px-2 py-0.5 rounded-lg text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                            🎨 Для дизайнеров
-                          </span>
-                        )}
-
-                        {!isRead && (
-                          <span className="w-2 h-2 rounded-full bg-blue-600 shrink-0" />
-                        )}
-
-                        <span className="text-[11px] text-gray-400 flex items-center gap-1 ml-auto">
-                          <Calendar className="w-3 h-3" />
-                          <span>{formatDate(item.createdAt)}</span>
-                        </span>
-                      </div>
-
-                      <h3 className={cn(
-                        "text-sm font-bold text-gray-900 group-hover:text-blue-600 transition-colors",
-                        !isRead && "font-black"
-                      )}>
-                        {item.title}
-                      </h3>
-
-                      <div className={cn(
-                        "text-xs text-gray-600 whitespace-pre-wrap leading-relaxed",
-                        !isExpanded && "line-clamp-2"
-                      )}>
-                        {item.content}
-                      </div>
-                    </div>
-
-                    <div className="shrink-0 pt-1 text-gray-400 group-hover:text-blue-600 transition-colors">
-                      <ChevronRight className={cn(
-                        "w-4 h-4 transition-transform",
-                        isExpanded && "rotate-90"
-                      )} />
-                    </div>
-                  </div>
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-3">
+              {displayNews.length === 0 ? (
+                <div className="py-12 text-center text-slate-400 space-y-2">
+                  <Bell className="w-8 h-8 mx-auto text-slate-300" />
+                  <p className="text-sm font-semibold text-slate-600">Нет новостей в этом разделе</p>
+                  <p className="text-xs text-slate-400">Когда администрация опубликует обновление, оно появится здесь</p>
                 </div>
-              );
-            })
-          )}
-        </div>
+              ) : (
+                displayNews.map((item) => {
+                  const isRead = readNewsIds.includes(item.id);
+                  const badge = getTypeBadge(item.type);
+                  const isExpanded = selectedNews?.id === item.id;
+
+                  return (
+                    <div
+                      key={item.id}
+                      onClick={() => {
+                        if (!isRead) onMarkAsRead(item.id);
+                        setSelectedNews((prev) => (prev?.id === item.id ? null : item));
+                      }}
+                      className={cn(
+                        "p-4 rounded-xl transition-colors cursor-pointer border group",
+                        !isRead
+                          ? "bg-blue-50/40 border-blue-200 hover:bg-blue-50/70"
+                          : "bg-white border-slate-200 hover:bg-slate-50"
+                      )}
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="space-y-1.5 flex-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span
+                              className={cn(
+                                "px-2 py-0.5 rounded text-[10px] font-bold uppercase tracking-wider border flex items-center gap-1",
+                                badge.classes
+                              )}
+                            >
+                              {badge.icon}
+                              <span>{badge.label}</span>
+                            </span>
+
+                            <span className="text-[11px] text-slate-400 flex items-center gap-1 ml-auto tabular-nums">
+                              <Calendar className="w-3 h-3" />
+                              <span>{formatDate(item.createdAt)}</span>
+                            </span>
+                          </div>
+
+                          <h3
+                            className={cn(
+                              "text-sm font-semibold text-slate-900 group-hover:text-blue-600 transition-colors",
+                              !isRead && "font-bold"
+                            )}
+                          >
+                            {item.title}
+                          </h3>
+
+                          <div
+                            className={cn(
+                              "text-xs text-slate-600 whitespace-pre-wrap leading-relaxed",
+                              !isExpanded && "line-clamp-2"
+                            )}
+                          >
+                            {item.content}
+                          </div>
+                        </div>
+
+                        <div className="shrink-0 pt-1 text-slate-400 group-hover:text-blue-600 transition-colors">
+                          <ChevronRight className={cn("w-4 h-4 transition-transform", isExpanded && "rotate-90")} />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </>
+        )}
 
         {/* Footer */}
-        <div className="p-4 border-t border-gray-100 bg-gray-50 flex items-center justify-between text-xs text-gray-500">
+        <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between text-xs text-slate-500">
           <div className="flex items-center gap-2">
-            <Building2 className="w-4 h-4 text-gray-400" />
+            <Building2 className="w-4 h-4 text-slate-400" />
             <span>{companyData?.name || "Компания"}</span>
           </div>
 
           <button
+            type="button"
             onClick={onClose}
-            className="px-4 py-2 bg-gray-900 hover:bg-black text-white font-bold rounded-xl transition-all cursor-pointer"
+            className="px-4 py-1.5 bg-slate-900 hover:bg-black text-white font-semibold rounded-lg transition-colors cursor-pointer"
           >
             Закрыть
           </button>

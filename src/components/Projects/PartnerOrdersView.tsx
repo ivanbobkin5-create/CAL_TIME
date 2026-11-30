@@ -9,9 +9,9 @@ function doc(db: any, ...pathParts: string[]) {
 }
 async function setDoc(docRef: any, data: any, options?: any) {
   await fetch(`/api/db/doc/${docRef.path}`, {
-    method: options?.merge ? 'PATCH' : 'PUT',
+    method: options?.merge ? 'PATCH' : 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ data })
+    body: JSON.stringify({ data, merge: Boolean(options?.merge) })
   });
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("meb_sync_completed"));
@@ -109,10 +109,11 @@ import {
   ChevronUp,
   Link,
   ExternalLink,
-  MessageSquare
+  MessageSquare,
+  Calculator
 } from "lucide-react";
 import { cn } from "../../lib/utils";
-import { DealAnalysisModal } from "./DealAnalysisModal";
+import { DealAnalysisModal, getManufacturerCoeffForRow } from "./DealAnalysisModal";
 import { createBitrix24DealForPartnerOrder, updateBitrixLeftMenuCounter } from "../../services/bitrix24";
 import { B2BOrderChatModal } from "../Bitrix24";
 
@@ -120,20 +121,41 @@ interface PartnerOrdersViewProps {
   companyId: string;
   showAlert: (title: string, msg: string) => void;
   showConfirm: (title: string, msg: string, onConfirm: () => void) => void;
+  onLoadProject?: (project: any) => void;
+  onOpenSpecification?: (project: any) => void;
 }
 
 export const PartnerOrdersView = ({
   companyId,
   showAlert,
-  showConfirm
+  showConfirm,
+  onLoadProject,
+  onOpenSpecification
 }: PartnerOrdersViewProps) => {
   const [sets, setSets] = useState<any[]>([]);
   const [projects, setProjects] = useState<any[]>([]);
+  const [mCoeffs, setMCoeffs] = useState<any>(null);
   const [isLoading, setIsLoading] = useState(true);
   const [activeFilter, setActiveFilter] = useState<"all" | "pending" | "accepted">("all");
   const [selectedSetForAnalysis, setSelectedSetForAnalysis] = useState<any | null>(null);
   const [selectedOrderForChat, setSelectedOrderForChat] = useState<any | null>(null);
   const [expandedSetIds, setExpandedSetIds] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!companyId) return;
+    let isCancelled = false;
+    fetch(`/api/db/doc/companies/${companyId}/settings/production`)
+      .then(res => (res.ok ? res.json() : null))
+      .then(docData => {
+        if (!isCancelled && docData) {
+          setMCoeffs(docData?.data || docData);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      isCancelled = true;
+    };
+  }, [companyId]);
 
   useEffect(() => {
     if (!companyId) return;
@@ -145,30 +167,12 @@ export const PartnerOrdersView = ({
     let partnerProjsList: any[] = [];
     let mainProjsList: any[] = [];
 
-    const mergeAndSetSets = () => {
-      const setsMap = new Map<string, any>();
-      partnerSetsList.forEach(s => setsMap.set(s.id, s));
-      mainSetsList.forEach(s => {
-        const isGenuinePartner = (s.isPartnerOrder || (s.originalSalonId && s.originalSalonId !== companyId) || (s.sourceCompanyId && s.sourceCompanyId !== companyId)) && s.originalSalonId !== companyId;
-        if (isGenuinePartner) {
-          if (!setsMap.has(s.id)) {
-            setsMap.set(s.id, s);
-          } else {
-            setsMap.set(s.id, { ...s, ...setsMap.get(s.id) });
-          }
-        }
-      });
-      const combined = Array.from(setsMap.values());
-      setSets(combined);
-      setIsLoading(false);
-
-      const unreadCount = combined.filter((s: any) => !s.status || s.status === 'pending' || s.status === 'new' || s.status === 'draft').length;
-      updateBitrixLeftMenuCounter(unreadCount);
-    };
-
-    const mergeAndSetProjects = () => {
+    const rebuildState = () => {
       const projsMap = new Map<string, any>();
-      partnerProjsList.forEach(p => projsMap.set(p.id, p));
+      partnerProjsList.forEach(p => {
+        if (p.originalSalonId && p.originalSalonId === companyId) return;
+        projsMap.set(p.id, p);
+      });
       mainProjsList.forEach(p => {
         const isGenuinePartner = (p.isPartnerOrder || (p.originalSalonId && p.originalSalonId !== companyId) || (p.sourceCompanyId && p.sourceCompanyId !== companyId)) && p.originalSalonId !== companyId;
         if (isGenuinePartner) {
@@ -179,7 +183,69 @@ export const PartnerOrdersView = ({
           }
         }
       });
-      setProjects(Array.from(projsMap.values()));
+      const allPartnerProjs = Array.from(projsMap.values());
+      setProjects(allPartnerProjs);
+
+      const setsMap = new Map<string, any>();
+      partnerSetsList.forEach(s => {
+        if (s.originalSalonId && s.originalSalonId === companyId) return;
+        if (!s.name && (!Array.isArray(s.projectIds) || s.projectIds.length === 0)) return;
+        setsMap.set(s.id, s);
+      });
+      mainSetsList.forEach(s => {
+        const isGenuinePartner = (s.isPartnerOrder || (s.originalSalonId && s.originalSalonId !== companyId) || (s.sourceCompanyId && s.sourceCompanyId !== companyId)) && s.originalSalonId !== companyId;
+        if (isGenuinePartner) {
+          if (!s.name && (!Array.isArray(s.projectIds) || s.projectIds.length === 0)) return;
+          if (!setsMap.has(s.id)) {
+            setsMap.set(s.id, s);
+          } else {
+            setsMap.set(s.id, { ...s, ...setsMap.get(s.id) });
+          }
+        }
+      });
+
+      // Synthesize virtual set records for any standalone partner_projects that don't match an existing set
+      allPartnerProjs.forEach(p => {
+        const matchedExistingSet = Array.from(setsMap.values()).find(s =>
+          p.setId === s.id ||
+          p.data?.setId === s.id ||
+          s.projectIds?.includes(p.id) ||
+          s.id === p.id ||
+          s.id === `set_${p.id}` ||
+          s.sourceSetId === p.id
+        );
+        if (!matchedExistingSet) {
+          const synthSetId = p.setId || p.data?.setId || `set_${p.id}`;
+          setsMap.set(synthSetId, {
+            id: synthSetId,
+            sourceSetId: p.id,
+            name: p.name || `Заказ #${String(p.id).slice(0, 6)}`,
+            contractNumber: p.contractNumber || p.data?.contractNumber || String(p.id).slice(0, 6),
+            contractDate: p.contractDate || p.data?.contractDate || p.createdAt,
+            readyDate: p.readyDate || p.data?.readyDate || null,
+            leadTimeDays: p.leadTimeDays || p.data?.leadTimeDays || null,
+            projectIds: [p.id],
+            status: p.status === "production_transferred" ? "pending" : (p.status || "pending"),
+            originalSalonId: p.originalSalonId || p.sourceCompanyId,
+            originalSalonName: p.originalSalonName || p.companyName || "Салон-партнер",
+            targetManufacturerId: companyId,
+            isPartnerOrder: true,
+            createdAt: p.createdAt || new Date().toISOString(),
+            totalPrice: p.totalPrice || 0,
+          });
+        }
+      });
+
+      const combined = Array.from(setsMap.values()).sort((a, b) => {
+        const tA = new Date(a.createdAt || 0).getTime() || 0;
+        const tB = new Date(b.createdAt || 0).getTime() || 0;
+        return tB - tA;
+      });
+      setSets(combined);
+      setIsLoading(false);
+
+      const unreadCount = combined.filter((s: any) => !s.status || s.status === 'pending' || s.status === 'new' || s.status === 'draft').length;
+      updateBitrixLeftMenuCounter(unreadCount);
     };
 
     const qPartnerSets = query(
@@ -201,22 +267,22 @@ export const PartnerOrdersView = ({
 
     const unsub1 = onSnapshot(qPartnerSets, (snap) => {
       partnerSetsList = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      mergeAndSetSets();
+      rebuildState();
     }, () => setIsLoading(false));
 
     const unsub2 = onSnapshot(qMainSets, (snap) => {
       mainSetsList = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      mergeAndSetSets();
+      rebuildState();
     }, () => setIsLoading(false));
 
     const unsub3 = onSnapshot(qPartnerProjs, (snap) => {
       partnerProjsList = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      mergeAndSetProjects();
+      rebuildState();
     });
 
     const unsub4 = onSnapshot(qMainProjs, (snap) => {
       mainProjsList = snap.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-      mergeAndSetProjects();
+      rebuildState();
     });
 
     return () => {
@@ -226,6 +292,22 @@ export const PartnerOrdersView = ({
       unsub4();
     };
   }, [companyId]);
+
+  const getSubProjectsForSet = (setRecord: any) => {
+    const matched = projects.filter(p =>
+      p.setId === setRecord.id ||
+      p.data?.setId === setRecord.id ||
+      setRecord.projectIds?.includes(p.id) ||
+      p.id === setRecord.id ||
+      `set_${p.id}` === setRecord.id ||
+      p.id === setRecord.sourceSetId
+    );
+    if (matched.length > 0) return matched;
+    if (Array.isArray(setRecord.projects) && setRecord.projects.length > 0) return setRecord.projects;
+    if (Array.isArray(setRecord.subProjects) && setRecord.subProjects.length > 0) return setRecord.subProjects;
+    if (setRecord.data?.summaryRows || setRecord.specification?.summaryRows) return [setRecord];
+    return [];
+  };
 
   const toggleSetExpand = (setId: string) => {
     setExpandedSetIds(prev => {
@@ -247,16 +329,22 @@ export const PartnerOrdersView = ({
     return true;
   });
 
-  // Calculate the production cost for a set based on its projects
+  // Calculate the production cost for a set based on its projects and manufacturer coefficients for that salon
   const calculateSetProductionCost = (setRecord: any) => {
-    const subProjs = projects.filter(p => p.setId === setRecord.id || setRecord.projectIds?.includes(p.id));
+    const subProjs = getSubProjectsForSet(setRecord);
+    const projectCompanyId =
+      setRecord.originalSalonId ||
+      setRecord.sourceCompanyId ||
+      subProjs[0]?.originalSalonId ||
+      subProjs[0]?.sourceCompanyId ||
+      subProjs[0]?.companyId;
+
     let totalCost = 0;
     subProjs.forEach(p => {
       const rows = p.data?.summaryRows || p.specification?.summaryRows || [];
       rows.forEach((row: any) => {
+        if (row.isStandardEquipment) return;
         const qty = parseFloat(row.qty) || 1;
-        const rawUnitCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
-        
         const rawProd = row.rawProduct;
         const isFromProduction =
           row.isCustomFacade ||
@@ -269,13 +357,29 @@ export const PartnerOrdersView = ({
             rawProd.source === "manufacturer" ||
             rawProd.isManufacturer ||
             rawProd.fromProduction ||
-            rawProd.isManufacturerProduct
+            rawProd.isManufacturerProduct ||
+            (rawProd.companyId && rawProd.companyId === companyId) ||
+            (rawProd.source !== "own" && rawProd.companyId && projectCompanyId && rawProd.companyId !== projectCompanyId)
           )) ||
           (row.type === "product" && !rawProd) ||
           (row.type === "service" && (row.isFromProduction || row.isProductionService || row.createdByProduction));
 
         if (isFromProduction) {
-          totalCost += Math.round(rawUnitCost * qty);
+          const mCoeff = getManufacturerCoeffForRow(row, mCoeffs, projectCompanyId);
+          let baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+          let appliedMCoeff = 1;
+          if (row.rawProduct?.purchasePrice !== undefined && row.rawProduct.purchasePrice > 0) {
+            baseCost = row.rawProduct.purchasePrice;
+            appliedMCoeff = mCoeff;
+          } else if (row.type === "material" || row.type === "edge" || row.isCustomFacade) {
+            baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+            appliedMCoeff = mCoeff;
+          } else {
+            const rowCoefVal = parseFloat(row.coef) || 1.0;
+            const isUnmultipliedRaw = row.rawPrice && Math.abs((row.price || 0) - row.rawPrice) < 0.01 && rowCoefVal === 1;
+            appliedMCoeff = isUnmultipliedRaw ? mCoeff : 1;
+          }
+          totalCost += Math.round(baseCost * appliedMCoeff * qty);
         }
       });
     });
@@ -299,7 +403,7 @@ export const PartnerOrdersView = ({
             acceptedAt: timestamp,
           });
 
-          const subProjs = projects.filter(p => p.setId === setRecord.id || setRecord.projectIds?.includes(p.id));
+          const subProjs = getSubProjectsForSet(setRecord);
           for (const sp of subProjs) {
             batch.update(doc(db, "companies", companyId, "partner_projects", sp.id), {
               status: "accepted",
@@ -307,12 +411,17 @@ export const PartnerOrdersView = ({
             });
           }
 
-          // 2. Update status in Salon's copy
+          // 2. Update status in Salon's copy (only update Salon's sets collection if it was an actual set in the Salon)
           if (setRecord.originalSalonId) {
-            batch.update(doc(db, "companies", setRecord.originalSalonId, "sets", setRecord.id), {
-              status: "accepted",
-              acceptedAt: timestamp,
-            });
+            const isRealSalonSet =
+              setRecord.id.startsWith("set-") &&
+              !subProjs.some((sp: any) => `set_${sp.id}` === setRecord.id || sp.id === setRecord.id);
+            if (isRealSalonSet) {
+              batch.update(doc(db, "companies", setRecord.originalSalonId, "sets", setRecord.id), {
+                status: "accepted",
+                acceptedAt: timestamp,
+              });
+            }
             for (const sp of subProjs) {
               batch.update(doc(db, "companies", setRecord.originalSalonId, "projects", sp.id), {
                 status: "accepted",
@@ -364,7 +473,7 @@ export const PartnerOrdersView = ({
         productionRevisionsComment: comment,
       });
 
-      const subProjs = projects.filter(p => p.setId === setRecord.id || setRecord.projectIds?.includes(p.id));
+      const subProjs = getSubProjectsForSet(setRecord);
       for (const sp of subProjs) {
         batch.update(doc(db, "companies", companyId, "partner_projects", sp.id), {
           status: "accepted_with_revisions",
@@ -375,11 +484,16 @@ export const PartnerOrdersView = ({
 
       // 2. Update status and comment in Salon's copy
       if (setRecord.originalSalonId) {
-        batch.update(doc(db, "companies", setRecord.originalSalonId, "sets", setRecord.id), {
-          status: "accepted_with_revisions",
-          acceptedAt: timestamp,
-          productionRevisionsComment: comment,
-        });
+        const isRealSalonSet =
+          setRecord.id.startsWith("set-") &&
+          !subProjs.some((sp: any) => `set_${sp.id}` === setRecord.id || sp.id === setRecord.id);
+        if (isRealSalonSet) {
+          batch.update(doc(db, "companies", setRecord.originalSalonId, "sets", setRecord.id), {
+            status: "accepted_with_revisions",
+            acceptedAt: timestamp,
+            productionRevisionsComment: comment,
+          });
+        }
         for (const sp of subProjs) {
           batch.update(doc(db, "companies", setRecord.originalSalonId, "projects", sp.id), {
             status: "accepted_with_revisions",
@@ -458,7 +572,7 @@ export const PartnerOrdersView = ({
           </div>
         ) : (
           filteredSets.map((setRecord) => {
-            const subProjs = projects.filter(p => p.setId === setRecord.id || setRecord.projectIds?.includes(p.id));
+            const subProjs = getSubProjectsForSet(setRecord);
             const totalProductionPrice = calculateSetProductionCost(setRecord);
             const isExpanded = expandedSetIds.has(setRecord.id);
 
@@ -483,7 +597,7 @@ export const PartnerOrdersView = ({
                         <Building2 className="w-3.5 h-3.5" /> {setRecord.originalSalonName || "Салон-партнер"}
                       </span>
                       <span className="px-2.5 py-1 bg-slate-100 text-slate-600 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5">
-                        <Layers className="w-3.5 h-3.5" /> Комплект ({subProjs.length})
+                        <Layers className="w-3.5 h-3.5" /> {subProjs.length > 1 ? `Комплект (${subProjs.length})` : `Заказ (${subProjs.length || 1} изд.)`}
                       </span>
                       {setRecord.status === "accepted" && (
                         <span className="px-2.5 py-1 bg-emerald-50 text-emerald-600 border border-emerald-100 rounded-xl text-[10px] font-black uppercase tracking-wider">
@@ -528,7 +642,18 @@ export const PartnerOrdersView = ({
                       </span>
                     </div>
 
-                    <div className="flex items-center gap-2.5 w-full sm:w-auto">
+                    <div className="flex flex-wrap items-center gap-2.5 w-full sm:w-auto">
+                      {subProjs.length === 1 && onLoadProject && (
+                        <button
+                          onClick={() => onLoadProject({ ...subProjs[0], isPartnerOrder: true, originalSalonId: setRecord.originalSalonId || subProjs[0].originalSalonId })}
+                          className="px-4 py-3.5 bg-slate-50 hover:bg-slate-100 text-slate-700 font-extrabold text-xs rounded-xl border border-slate-200 transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-xs"
+                          title="Открыть проект в калькуляторе с оптовыми ценами для этого салона"
+                        >
+                          <Calculator className="w-4 h-4 text-indigo-600" />
+                          <span>В калькулятор</span>
+                        </button>
+                      )}
+
                       {typeof window !== "undefined" && (window.BX24 || (window.location.search && window.location.search.includes('DOMAIN'))) && (
                         <button
                           onClick={() => handleCreateDealInB24(setRecord, subProjs, totalProductionPrice)}
@@ -551,7 +676,7 @@ export const PartnerOrdersView = ({
 
                       <button
                         onClick={() => setSelectedSetForAnalysis({ ...setRecord, subProjects: subProjs })}
-                        className="flex-1 sm:flex-none px-5 py-3.5 bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs rounded-xl shadow-md shadow-indigo-100 transition-all flex items-center justify-center gap-2"
+                        className="flex-1 sm:flex-none px-5 py-3.5 bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold text-xs rounded-xl shadow-md shadow-indigo-100 transition-all flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <Eye className="w-4 h-4" />
                         Анализ и решение
@@ -559,7 +684,7 @@ export const PartnerOrdersView = ({
                       
                       <button
                         onClick={() => toggleSetExpand(setRecord.id)}
-                        className="p-3 hover:bg-slate-100 rounded-xl text-slate-400 hover:text-slate-800 transition-colors flex-shrink-0"
+                        className="p-3 hover:bg-slate-100 rounded-xl text-slate-400 hover:text-slate-800 transition-colors flex-shrink-0 cursor-pointer"
                       >
                         {isExpanded ? <ChevronUp className="w-5 h-5" /> : <ChevronDown className="w-5 h-5" />}
                       </button>
@@ -572,19 +697,35 @@ export const PartnerOrdersView = ({
                 {/* Expanded Project Details (Inline mapping of projects inside the set) */}
                 {isExpanded && (
                   <div className="bg-slate-50/50 px-6 pb-6 pt-2 border-t border-slate-50 space-y-3">
-                    <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1.5 block">Состав комплекта ({subProjs.length} проекта):</div>
+                    <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1.5 block">Состав заказа ({subProjs.length} изд.):</div>
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                       {subProjs.map((p) => {
                         const projRows = p.data?.summaryRows || p.specification?.summaryRows || [];
                         return (
-                          <div key={p.id} className="bg-white p-4 rounded-2xl border border-slate-100 flex items-center justify-between">
-                            <div className="space-y-1">
-                              <h4 className="font-extrabold text-sm text-slate-800">{p.name}</h4>
-                              <p className="text-[11px] text-slate-500 font-medium">Товаров: {projRows.length} шт.</p>
+                          <div key={p.id} className="bg-white p-4 rounded-2xl border border-slate-100 flex items-center justify-between gap-3">
+                            <div className="space-y-1 min-w-0">
+                              <h4 className="font-extrabold text-sm text-slate-800 truncate">{p.name}</h4>
+                              <p className="text-[11px] text-slate-500 font-medium">Позиций в спецификации: {projRows.length} шт.</p>
                             </div>
-                            <span className="px-2 py-0.5 rounded-lg text-[10px] font-black bg-indigo-50 text-indigo-700 uppercase tracking-wide">
-                              Спецификация
-                            </span>
+                            <div className="flex items-center gap-2 shrink-0">
+                              {onLoadProject && (
+                                <button
+                                  onClick={() => onLoadProject({ ...p, isPartnerOrder: true, originalSalonId: setRecord.originalSalonId || p.originalSalonId })}
+                                  className="px-3 py-1.5 rounded-xl text-[11px] font-black bg-indigo-600 hover:bg-indigo-700 text-white transition-all flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <Calculator className="w-3.5 h-3.5" />
+                                  В калькулятор
+                                </button>
+                              )}
+                              {onOpenSpecification && (
+                                <button
+                                  onClick={() => onOpenSpecification({ ...p, isPartnerOrder: true, originalSalonId: setRecord.originalSalonId || p.originalSalonId })}
+                                  className="px-2.5 py-1.5 rounded-xl text-[10px] font-black bg-indigo-50 hover:bg-indigo-100 text-indigo-700 uppercase tracking-wide transition-all cursor-pointer"
+                                >
+                                  Спецификация
+                                </button>
+                              )}
+                            </div>
                           </div>
                         );
                       })}

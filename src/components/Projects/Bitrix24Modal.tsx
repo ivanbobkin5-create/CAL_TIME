@@ -8,6 +8,7 @@ import {
   BitrixNotificationModal,
   B2BOrderChatModal
 } from "../Bitrix24";
+import { buildProjectsSummary } from "../../lib/projectSummary";
 
 export const Bitrix24Modal = ({
   project,
@@ -15,12 +16,14 @@ export const Bitrix24Modal = ({
   userId,
   onClose,
   showAlert,
+  onDealUpdated,
 }: {
   project: any;
   companyId: string;
   userId?: string;
   onClose: () => void;
   showAlert: (title: string, message: string) => void;
+  onDealUpdated?: (projectId: string, dealId: string | null) => void;
 }) => {
   const { modalRef, paddingTop } = useBitrixModalScroll(true);
   const activeDealId = useMemo(() => {
@@ -134,124 +137,19 @@ export const Bitrix24Modal = ({
 
   // Dynamically calculate individual structural sums
   const computedSummary = useMemo(() => {
-    let totalMaterialsPrice = 0;
-    let totalHardwarePrice = 0;
-    let totalServicesPrice = 0;
-    let totalDeliveryPrice = 0;
-    let totalAssemblyPrice = 0;
-    let totalFacadePrice = 0;
-    let totalCustomFacadePrice = 0;
-
-    const materials: any[] = [];
-    const hardware: any[] = [];
-    const services: any[] = [];
-
-    // Fallback direct summary checks
+    const hasLiveRows = associatedProjects.some(
+      (p) => Array.isArray(p?.data?.summaryRows) && p.data.summaryRows.length > 0,
+    );
+    if (hasLiveRows) {
+      return buildProjectsSummary(associatedProjects);
+    }
     if (project.summary) {
       return project.summary;
     }
     if (project.data?.summary) {
       return project.data.summary;
     }
-
-    associatedProjects.forEach((p) => {
-      if (!p.data) return;
-      
-      const rows = p.data.summaryRows;
-      if (rows && rows.length > 0) {
-        rows.forEach((row: any) => {
-          const rowNameLower = (row.name || "").toLowerCase();
-          if (
-            row.type === "product" ||
-            row.type === "product_edge" ||
-            row.type === "hardware"
-          ) {
-            if (row.name === "Комплект метизов") {
-              totalMaterialsPrice += row.total || 0;
-              materials.push({ ...row, projectName: p.name });
-            } else {
-              totalHardwarePrice += row.total || 0;
-              hardware.push({ ...row, projectName: p.name });
-            }
-          } else if (row.type === "service") {
-            if (rowNameLower.includes("доставка")) {
-              totalDeliveryPrice += row.total || 0;
-            } else if (rowNameLower.includes("сборк") || rowNameLower.includes("монтаж")) {
-              totalAssemblyPrice += row.total || 0;
-            } else {
-              totalServicesPrice += row.total || 0;
-              services.push({ ...row, projectName: p.name });
-            }
-          } else if (row.type === "facade" || rowNameLower.includes("фасад")) {
-             if (rowNameLower.includes("заказн")) {
-               totalCustomFacadePrice += row.total || 0;
-             } else {
-               totalFacadePrice += row.total || 0;
-             }
-             materials.push({ ...row, projectName: p.name });
-          } else {
-            totalMaterialsPrice += row.total || 0;
-            materials.push({ ...row, projectName: p.name });
-          }
-        });
-      } else {
-        // Obsolete or fallback schemas calculation
-        const results = p.data.results || {};
-        const selectedDecor = p.data.selectedDecor || {};
-
-        Object.entries(results).forEach(([key, r]: [string, any]) => {
-          totalMaterialsPrice += r.totalPrice || 0;
-          materials.push({
-            projectName: p.name,
-            name: r.name || r.type,
-            category: r.category,
-            brand: (selectedDecor[key] || "Не указан").split("|")[0],
-            decor: (selectedDecor[key] || "Не указан"),
-            total: r.totalPrice,
-            type: "material"
-          });
-        });
-
-        (p.data.addedProducts || []).forEach((item: any) => {
-          const qty = parseFloat(item.quantity || item.qty || 1) || 1;
-          totalHardwarePrice += (item.price || 0) * qty;
-          hardware.push({ ...item, qty, projectName: p.name });
-        });
-
-        (p.data.addedServices || []).forEach((item: any) => {
-          const qty = parseFloat(item.quantity || item.qty || 1) || 1;
-          const rowNameLower = (item.name || "").toLowerCase();
-          if (rowNameLower.includes("доставка")) {
-            totalDeliveryPrice += (item.price || 0) * qty;
-          } else if (rowNameLower.includes("сборк") || rowNameLower.includes("монтаж")) {
-            totalAssemblyPrice += (item.price || 0) * qty;
-          } else {
-            totalServicesPrice += (item.price || 0) * qty;
-            services.push({ ...item, qty, projectName: p.name });
-          }
-        });
-
-        const serviceData = p.data.serviceData || {};
-        totalDeliveryPrice += serviceData.deliveryPrice || 0;
-        if (serviceData.assemblyPrice) {
-          totalAssemblyPrice += serviceData.assemblyPrice;
-        }
-      }
-    });
-
-    return {
-      totalMaterialsPrice,
-      totalHardwarePrice,
-      totalServicesPrice,
-      totalDeliveryPrice,
-      totalAssemblyPrice,
-      totalFacadePrice,
-      totalCustomFacadePrice,
-      materials,
-      hardware,
-      services,
-      totalOverall: totalMaterialsPrice + totalHardwarePrice + totalServicesPrice + totalDeliveryPrice + totalAssemblyPrice
-    };
+    return buildProjectsSummary(associatedProjects.length > 0 ? associatedProjects : [project]);
   }, [associatedProjects, project]);
 
   const handleLinkDeal = async () => {
@@ -264,16 +162,28 @@ export const Bitrix24Modal = ({
 
       console.log("DEBUG: Linking deal ID:", cleanDealId);
 
+      const numericDealId = Number(cleanDealId) || cleanDealId;
       const collectionName = project.isSet ? "sets" : "projects";
       const response = await fetch(`/api/db/doc/companies/${companyId}/${collectionName}/${project.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          data: { bitrix24DealId: cleanDealId }
+          data: {
+            bitrix24DealId: String(cleanDealId),
+            b24DealId: numericDealId,
+            ...(project.data ? {
+              data: {
+                ...project.data,
+                bitrix24DealId: String(cleanDealId),
+                b24DealId: numericDealId,
+              }
+            } : {})
+          }
         })
       });
 
       if (response.ok) {
+        onDealUpdated?.(project.id, String(cleanDealId));
         showAlert('Успешно', 'Заказ связан со сделкой Bitrix24.');
         onClose();
       } else {
@@ -427,15 +337,27 @@ export const Bitrix24Modal = ({
       }).catch(() => {});
 
       // Ensure local project document has bitrix24DealId persisted
+      const numericDealId = Number(targetDealId) || targetDealId;
       const collectionName = project.isSet ? "sets" : "projects";
       await fetch(`/api/db/doc/companies/${companyId}/${collectionName}/${project.id}`, {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          data: { bitrix24DealId: targetDealId, b24DealId: Number(targetDealId) || targetDealId }
+          data: {
+            bitrix24DealId: String(targetDealId),
+            b24DealId: numericDealId,
+            ...(project.data ? {
+              data: {
+                ...project.data,
+                bitrix24DealId: String(targetDealId),
+                b24DealId: numericDealId,
+              }
+            } : {})
+          }
         })
       }).catch(() => {});
 
+      onDealUpdated?.(project.id, String(targetDealId));
       showAlert('Успешно', `Спецификация и расчет на сумму ${totalS.toLocaleString("ru-RU")} ₽ успешно отправлены в сделку #${targetDealId} в Битрикс24.`);
       onClose();
     } catch (e: any) {
@@ -904,15 +826,28 @@ export const Bitrix24Modal = ({
         throw new Error("Неверный формат ответа от сервера (ожидался JSON)");
       }
       if (resData.result) {
+        const createdDealStr = String(resData.result);
+        const createdDealNum = Number(resData.result) || resData.result;
         const collectionName = project.isSet ? "sets" : "projects";
         await fetch(`/api/db/doc/companies/${companyId}/${collectionName}/${project.id}`, {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            data: { bitrix24DealId: resData.result }
+            data: {
+              bitrix24DealId: createdDealStr,
+              b24DealId: createdDealNum,
+              ...(project.data ? {
+                data: {
+                  ...project.data,
+                  bitrix24DealId: createdDealStr,
+                  b24DealId: createdDealNum,
+                }
+              } : {})
+            }
           })
         });
 
+        onDealUpdated?.(project.id, createdDealStr);
         showAlert('Успешно', 'Сделка сохранена и связана с Bitrix24.');
         onClose();
       } else {
@@ -1141,8 +1076,23 @@ export const Bitrix24Modal = ({
                         await fetch(`/api/db/doc/companies/${companyId}/${collectionName}/${project.id}`, {
                           method: "PATCH",
                           headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({ data: { bitrix24DealId: null, b24DealId: null, dealId: null } })
+                          body: JSON.stringify({
+                            data: {
+                              bitrix24DealId: null,
+                              b24DealId: null,
+                              dealId: null,
+                              ...(project.data ? {
+                                data: {
+                                  ...project.data,
+                                  bitrix24DealId: null,
+                                  b24DealId: null,
+                                  dealId: null,
+                                }
+                              } : {})
+                            }
+                          })
                         });
+                        onDealUpdated?.(project.id, null);
                         showAlert('Успешно', 'Связь со сделкой удалена.');
                         onClose();
                       } catch (e) {

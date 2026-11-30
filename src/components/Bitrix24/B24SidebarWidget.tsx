@@ -18,6 +18,7 @@ import {
   Sparkles
 } from "lucide-react";
 import { Bitrix24Context, resizeBitrix24WindowToContent } from "../../services/bitrix24";
+import { useB2BChatRealtime } from "../../hooks/useB2BChatRealtime";
 import { AppIcon } from "../Common/AppIcon";
 import { B2BOrderChatModal } from "./B2BOrderChatModal";
 import { BitrixPhotoReportModal } from "./BitrixPhotoReportModal";
@@ -40,6 +41,14 @@ export const B24SidebarWidget: React.FC<B24SidebarWidgetProps> = ({
   const [showPhotoReport, setShowPhotoReport] = useState(false);
   const [showReclamation, setShowReclamation] = useState(false);
   const [showNotification, setShowNotification] = useState(false);
+
+  const {
+    dealUnreadCount: dealUnreadChatCount,
+    refreshThreads: refreshChatThreads
+  } = useB2BChatRealtime({
+    companyId: companyData?.id || (b24Context.domain ? `b24_${b24Context.domain.replace(/[^a-zA-Z0-9_-]/g, "_")}` : ""),
+    dealId
+  });
 
   useEffect(() => {
     if (typeof window !== "undefined" && window.BX24?.resizeWindow) {
@@ -217,11 +226,18 @@ export const B24SidebarWidget: React.FC<B24SidebarWidgetProps> = ({
                 onClick={() => setShowChat(true)}
                 className="p-3 rounded-xl bg-white hover:bg-emerald-50/60 text-[#333333] border border-emerald-200 text-left transition-all cursor-pointer shadow-2xs space-y-1 relative"
               >
+                {dealUnreadChatCount > 0 && (
+                  <span className="absolute top-2 right-2 px-1.5 py-0.5 rounded-md bg-blue-600 text-white text-[10px] font-bold tabular-nums">
+                    {dealUnreadChatCount}
+                  </span>
+                )}
                 <div className="w-7 h-7 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center">
                   <MessageSquare className="w-4 h-4" />
                 </div>
                 <div className="font-extrabold text-[12px] text-emerald-800 leading-snug">B2B-Чат</div>
-                <div className="text-[10px] text-[#535c69]">Диалог по заказу</div>
+                <div className="text-[10px] text-[#535c69]">
+                  {dealUnreadChatCount > 0 ? `Новых: ${dealUnreadChatCount}` : "Диалог по заказу"}
+                </div>
               </button>
             </div>
 
@@ -272,13 +288,32 @@ export const B24SidebarWidget: React.FC<B24SidebarWidgetProps> = ({
       {/* Modals */}
       {showChat && (
         <B2BOrderChatModal
-          orderId={String(dealId || "default")}
+          orderId={dealData?.id || (dealId ? `b24_deal_${dealId}` : "default")}
           orderName={dealData?.name || `Сделка #${dealId}`}
           currentCompanyId={companyData?.id || "default"}
           currentCompanyName={companyData?.name || "Наша компания"}
-          partnerCompanyId={dealData?.partnerCompanyId || "partner_default"}
-          partnerCompanyName={dealData?.partnerCompanyName || "Мебельная Фабрика"}
+          currentUserName={b24Context.userName || "Менеджер"}
+          partnerCompanyId={
+            dealData?.targetManufacturerId ||
+            dealData?.manufacturerId ||
+            dealData?.originalSalonId ||
+            dealData?.partnerCompanyId ||
+            companyData?.manufacturerId ||
+            companyData?.contractConfig?.productionId ||
+            undefined
+          }
+          partnerCompanyName={
+            dealData?.targetManufacturerName ||
+            dealData?.manufacturerName ||
+            dealData?.originalSalonName ||
+            dealData?.partnerCompanyName ||
+            companyData?.manufacturerName ||
+            "Партнер"
+          }
+          currentDealId={dealId}
+          partnerDealId={dealData?.productionDealId || dealData?.partnerDealId || null}
           currentCompanyType={companyData?.type || "Салон"}
+          onRead={refreshChatThreads}
           onClose={() => setShowChat(false)}
         />
       )}

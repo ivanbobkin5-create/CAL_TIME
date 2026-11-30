@@ -95,7 +95,7 @@ const getManufacturerCoefficient = (category: string, brand: string, mCoeffs: an
   return baseMarkup;
 };
 
-const getManufacturerCoeffForRow = (row: any, mCoeffs: any, projectCompanyId?: string) => {
+export const getManufacturerCoeffForRow = (row: any, mCoeffs: any, projectCompanyId?: string) => {
   if (!mCoeffs) return 1;
   const rawProd = row.rawProduct;
   if (rawProd && rawProd.useCustomCoeffs) {
@@ -140,9 +140,11 @@ export const DealAnalysisModal = ({
 
   const resolvedManufacturerId =
     manufacturerId ||
+    project?.targetManufacturerId ||
     project?.manufacturerId ||
     project?.data?.manufacturerId ||
-    project?.data?.companyData?.manufacturerId;
+    project?.data?.companyData?.manufacturerId ||
+    "e5om9lzxh";
 
   useEffect(() => {
     if (!resolvedManufacturerId) return;
@@ -169,7 +171,9 @@ export const DealAnalysisModal = ({
 
   // We gather all projects inside the set or the single project itself
   const subProjects = useMemo(() => {
-    return project.subProjects || project.projects || [project];
+    if (Array.isArray(project?.subProjects) && project.subProjects.length > 0) return project.subProjects;
+    if (Array.isArray(project?.projects) && project.projects.length > 0) return project.projects;
+    return [project];
   }, [project]);
 
   // Comprehensive extraction of items and categories
@@ -202,22 +206,21 @@ export const DealAnalysisModal = ({
     let totalOwnProductsCount = 0;
     let totalProductionProductsCount = 0;
 
+    const projectCompanyId =
+      project?.originalSalonId ||
+      project?.sourceCompanyId ||
+      subProjects[0]?.originalSalonId ||
+      subProjects[0]?.sourceCompanyId ||
+      subProjects[0]?.companyId ||
+      project?.companyId ||
+      project?.data?.companyId ||
+      project?.data?.companyData?.id;
+
     const itemsBreakdown = analysisRows.map((row) => {
-      const rowNameLower = (row.name || "").toLowerCase();
       const qty = parseFloat(row.qty) || 1;
       const clientTotal = row.netPaid !== undefined ? row.netPaid : (row.total || 0);
       
       const rawProd = row.rawProduct;
-      const resolvedManufacturerId =
-        manufacturerId ||
-        project?.manufacturerId ||
-        project?.data?.manufacturerId ||
-        project?.data?.companyData?.manufacturerId;
-
-      const projectCompanyId =
-        project?.companyId ||
-        project?.data?.companyId ||
-        project?.data?.companyData?.id;
 
       const isFromProduction =
         row.isCustomFacade ||
@@ -245,17 +248,17 @@ export const DealAnalysisModal = ({
         appliedMCoeff = 1;
       } else if (isFromProduction) {
         const mCoeff = getManufacturerCoeffForRow(row, mCoeffs, projectCompanyId);
-        if (row.rawProduct?.purchasePrice !== undefined) {
+        if (row.rawProduct?.purchasePrice !== undefined && row.rawProduct.purchasePrice > 0) {
           baseCost = row.rawProduct.purchasePrice;
           appliedMCoeff = mCoeff;
+        } else if (row.type === "material" || row.type === "edge" || row.isCustomFacade) {
+          baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+          appliedMCoeff = mCoeff;
         } else {
+          // For product/service rows without rawProduct.purchasePrice, row.rawPrice already includes manufacturer markup if saved in contract mode
           const rowCoefVal = parseFloat(row.coef) || 1.0;
-          const hasCoeffAlready = row.rawPrice && rowCoefVal && Math.abs((row.price / row.rawPrice) - rowCoefVal) < 0.1;
-          if (hasCoeffAlready) {
-            appliedMCoeff = mCoeff;
-          } else {
-            appliedMCoeff = 1;
-          }
+          const isUnmultipliedRaw = row.rawPrice && Math.abs((row.price || 0) - row.rawPrice) < 0.01 && rowCoefVal === 1;
+          appliedMCoeff = isUnmultipliedRaw ? mCoeff : 1;
         }
       }
 

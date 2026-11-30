@@ -1,4 +1,4 @@
-import React, { useState, useEffect, Suspense, lazy } from 'react';
+import React, { useState, useEffect } from 'react';
 import { LandingPage } from './components/Landing/LandingPage';
 import { LoginForm } from './components/Auth/LoginForm';
 import { RegistrationForm, RegistrationData } from './components/Auth/RegistrationForm';
@@ -7,31 +7,7 @@ import { AppIcon } from './components/Common/AppIcon';
 import { LegalDocumentsView } from './components/Legal/LegalDocumentsView';
 import { PublicWidgetPage } from './components/Constructor3D/PublicWidgetPage';
 import { PartnerCabinetView } from './components/Partner/PartnerCabinetView';
-
-// Lazy-load the heavy App module with automatic retry so transient dev/network hiccups never fail
-const loadAppModule = async (): Promise<{ default: React.ComponentType<any> }> => {
-  const maxRetries = 4;
-  let lastError: any;
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    try {
-      if (attempt === 0) {
-        return await import('./App');
-      }
-      // Wait briefly before retrying (e.g. while Vite finishes transforming App.tsx)
-      await new Promise((r) => setTimeout(r, 700 * attempt));
-      try {
-        return await import('./App');
-      } catch {
-        return await import(/* @vite-ignore */ `./App.tsx?t=${Date.now()}`);
-      }
-    } catch (err) {
-      lastError = err;
-    }
-  }
-  throw lastError;
-};
-
-const App = lazy(loadAppModule);
+import App from './App';
 
 function getInitialView(): 'landing' | 'login' | 'register' | 'app' | 'legal' | 'widget' | 'partner' {
   if (typeof window === 'undefined') return 'landing';
@@ -93,40 +69,6 @@ function getInitialView(): 'landing' | 'login' | 'register' | 'app' | 'legal' | 
   return 'landing';
 }
 
-function LoadingSpinner() {
-  const [showTimeout, setShowTimeout] = useState(false);
-
-  useEffect(() => {
-    const timer = setTimeout(() => {
-      setShowTimeout(true);
-    }, 4000);
-    return () => clearTimeout(timer);
-  }, []);
-
-  return (
-    <div className="min-h-screen bg-slate-900 flex flex-col items-center justify-center p-4 text-center">
-      <div className="flex items-center gap-3 mb-4">
-        <div className="w-8 h-8 border-4 border-blue-500 border-t-transparent rounded-full animate-spin"></div>
-        <span className="text-white font-medium text-base">Загрузка личного кабинета...</span>
-      </div>
-      {showTimeout && (
-        <div className="mt-4 animate-fadeIn">
-          <p className="text-slate-400 text-sm mb-3">Загрузка занимает больше времени, чем обычно.</p>
-          <button
-            onClick={() => {
-              sessionStorage.removeItem('mebel_in_app');
-              window.location.href = '/';
-            }}
-            className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-sm font-medium transition-colors border border-slate-700"
-          >
-            ← Вернуться на главную страницу
-          </button>
-        </div>
-      )}
-    </div>
-  );
-}
-
 export default function RootApp() {
   const [view, setView] = useState<'landing' | 'login' | 'register' | 'app' | 'legal' | 'widget' | 'partner'>(getInitialView);
 
@@ -140,13 +82,9 @@ export default function RootApp() {
     };
     window.addEventListener('popstate', handlePopState);
     window.addEventListener('mebel:logout', handleLogoutEvent);
-    const preloadTimer = setTimeout(() => {
-      loadAppModule().catch(() => {});
-    }, 300);
     return () => {
       window.removeEventListener('popstate', handlePopState);
       window.removeEventListener('mebel:logout', handleLogoutEvent);
-      clearTimeout(preloadTimer);
     };
   }, []);
 
@@ -375,9 +313,5 @@ export default function RootApp() {
     );
   }
 
-  return (
-    <Suspense fallback={<LoadingSpinner />}>
-      <App />
-    </Suspense>
-  );
+  return <App />;
 }

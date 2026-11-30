@@ -128,10 +128,10 @@ class ConcurrencyLimiter {
     }
     this.activeCount++;
     try {
-      // 7-second hard safety timeout for any single database operation
+      // 20-second safety timeout for any single database operation
       return await Promise.race([
         fn(),
-        new Promise<T>((_, reject) => setTimeout(() => reject(new Error("Database query execution timed out")), 7000))
+        new Promise<T>((_, reject) => setTimeout(() => reject(new Error("Database query execution timed out")), 20000))
       ]);
     } finally {
       this.activeCount = Math.max(0, this.activeCount - 1);
@@ -2472,7 +2472,15 @@ function transliterate(str: string): string {
         !localParsed.imageUrl &&
         (!Array.isArray(localParsed.images) || localParsed.images.length === 0);
 
-      if ((!localDoc || isProductMissingImageInLocal) && isPostgresAvailable) {
+      const isLiveSyncedDoc =
+        docPath.includes("/projects/") ||
+        docPath.includes("/sets/") ||
+        docPath.includes("/projectSets/") ||
+        docPath.includes("/partner_projects/") ||
+        docPath.includes("/partner_sets/") ||
+        docPath.includes("/employees/");
+
+      if ((!localDoc || isProductMissingImageInLocal || isLiveSyncedDoc) && isPostgresAvailable) {
         try {
           const doc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
           if (doc) {
@@ -2544,8 +2552,7 @@ function transliterate(str: string): string {
       const localList = localStore.getCollection(colPath);
       const shouldMergeWithPostgres =
         isPostgresAvailable &&
-        (colPath === "companies" || colPath === "users" || localList.length === 0) &&
-        !colPath.endsWith("/products");
+        (!colPath.endsWith("/products") || localList.length === 0);
 
       if (shouldMergeWithPostgres) {
         const byPath = new Map<string, any>();
@@ -2728,7 +2735,7 @@ function transliterate(str: string): string {
         });
       }
 
-      // If fetching a products collection, strip heavy images for high-speed, lightweight delivery while preserving hasImage
+      // If fetching a products collection, strip heavy Base64 images for high-speed delivery while preserving external HTTP URLs and hasImage
       if (colPath.endsWith("/products")) {
         mapped = mapped.map(item => {
           const hasImage = Boolean(
@@ -2740,8 +2747,17 @@ function transliterate(str: string): string {
             (Array.isArray(item.data.photos) && item.data.photos.length > 0)
           );
           const lightData = { ...item.data };
-          delete lightData.image;
-          delete lightData.images;
+          if (typeof lightData.image === "string" && (lightData.image.startsWith("data:") || lightData.image.length > 1000)) {
+            delete lightData.image;
+          }
+          if (Array.isArray(lightData.images)) {
+            const externalImgs = lightData.images.filter((img: any) => typeof img === "string" && !img.startsWith("data:") && img.length < 1000);
+            if (externalImgs.length > 0) {
+              lightData.images = externalImgs;
+            } else {
+              delete lightData.images;
+            }
+          }
           return {
             ...item,
             data: {
@@ -2760,7 +2776,33 @@ function transliterate(str: string): string {
     }
   });
 
-  app.post("/api/db/doc/*", async (req, res) => {
+  const stripHeavyBase64ForProjectSave = (val: any): any => {
+    if (typeof val === "string") {
+      if (val.length > 15000 && (val.startsWith("data:image/") || val.startsWith("data:application/"))) {
+        return "";
+      }
+      return val;
+    }
+    if (Array.isArray(val)) {
+      return val.map((v) => stripHeavyBase64ForProjectSave(v)).filter((v) => v !== "");
+    }
+    if (val && typeof val === "object") {
+      const out: any = {};
+      for (const [k, v] of Object.entries(val)) {
+        if (k === "createdByPhoto" && typeof v === "string" && v.length > 15000) {
+          continue;
+        }
+        const cleaned = stripHeavyBase64ForProjectSave(v);
+        if (cleaned !== "") {
+          out[k] = cleaned;
+        }
+      }
+      return out;
+    }
+    return val;
+  };
+
+  const handlePostOrPutDbDoc = async (req: any, res: any) => {
     try {
       const rawPath = req.params[0] || "";
       const docPath = normalizeCompanyPath(rawPath);
@@ -2768,6 +2810,10 @@ function transliterate(str: string): string {
       const docId = parts.pop()!;
       const collection = parts.join('/');
       let { data, merge } = req.body;
+
+      if (docPath.includes("/projects/") || docPath.includes("/partner_projects/")) {
+        data = stripHeavyBase64ForProjectSave(data);
+      }
 
       // Smart protection for Bitrix24 and ERP settings
       if (docPath === "companies/e5om9lzxh" && data && typeof data === "object") {
@@ -2841,16 +2887,22 @@ function transliterate(str: string): string {
       res.json({ status: "ok" });
     } catch (e: any) {
       const errMsg = (e?.stack || e?.message || String(e)).replace(/\r?\n/g, " -- ");
-      console.error("Error in POST /api/db/doc/*:", errMsg);
+      console.error("Error in POST/PUT /api/db/doc/*:", errMsg);
       res.status(500).json({ error: String(e) });
     }
-  });
+  };
+  app.post("/api/db/doc/*", handlePostOrPutDbDoc);
+  app.put("/api/db/doc/*", handlePostOrPutDbDoc);
 
   app.patch("/api/db/doc/*", async (req, res) => {
     try {
       const rawPath = req.params[0] || "";
       const docPath = normalizeCompanyPath(rawPath);
       let { data } = req.body;
+
+      if (docPath.includes("/projects/") || docPath.includes("/partner_projects/")) {
+        data = stripHeavyBase64ForProjectSave(data);
+      }
 
       // Smart protection for Bitrix24 and ERP settings
       if (docPath === "companies/e5om9lzxh" && data && typeof data === "object") {
@@ -5946,6 +5998,144 @@ function transliterate(str: string): string {
         }
       }
 
+      const resolveEmployeeProfileForCompany = async (compId: string) => {
+        const cleanB24Uid = String(b24UserId || "").trim();
+        let matchedUid = "";
+        let matchedProfile: any = null;
+
+        // 1. Collect all company employees and users for this company
+        let empDocs: any[] = [];
+        let userDocs: any[] = [];
+        if (isPostgresAvailable) {
+          empDocs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({ where: { collection: `companies/${compId}/employees` } })).catch(() => []);
+          userDocs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({ where: { collection: "users" } })).catch(() => []);
+        }
+        const localEmps = localStore.getCollection(`companies/${compId}/employees`);
+        const seenEmpPaths = new Set(empDocs.map((d: any) => d.path));
+        for (const le of localEmps) {
+          if (!seenEmpPaths.has(le.path)) empDocs.push(le);
+        }
+        const localUsers = localStore.getCollection("users");
+        const seenUserPaths = new Set(userDocs.map((d: any) => d.path));
+        for (const lu of localUsers) {
+          if (!seenUserPaths.has(lu.path)) userDocs.push(lu);
+        }
+
+        const parsedEmployees: any[] = [];
+        for (const ed of empDocs) {
+          try {
+            const p = typeof ed.data === "string" ? JSON.parse(ed.data) : ed.data;
+            const uid = String(p?.uid || p?.id || ed.docId || ed.id || "").trim();
+            if (uid) parsedEmployees.push({ ...p, uid, id: uid });
+          } catch (_) {}
+        }
+
+        const parsedUsers: any[] = [];
+        for (const ud of userDocs) {
+          try {
+            const p = typeof ud.data === "string" ? JSON.parse(ud.data) : ud.data;
+            const uid = String(p?.uid || p?.id || ud.docId || ud.id || "").trim();
+            if (uid && (!p?.companyId || p.companyId === compId)) {
+              parsedUsers.push({ ...p, uid, id: uid });
+            }
+          } catch (_) {}
+        }
+
+        // Priority 1: Exact match by Bitrix24 User ID in company employees (authoritative mapping set in Employees tab)
+        if (cleanB24Uid) {
+          const empByB24 = parsedEmployees.find(
+            (e) => String(e.bitrix24UserId || e.b24UserId || "").trim() === cleanB24Uid
+          );
+          if (empByB24) {
+            matchedUid = empByB24.uid;
+            const uMatch = parsedUsers.find((u) => u.uid === matchedUid);
+            matchedProfile = { ...(uMatch || {}), ...empByB24, uid: matchedUid, id: matchedUid, companyId: compId };
+          } else {
+            const userByB24 = parsedUsers.find(
+              (u) =>
+                String(u.bitrix24UserId || "").trim() === cleanB24Uid ||
+                (String(u.b24UserId || "").trim() === cleanB24Uid && (cleanB24Uid === "1" || !String(u.email || "").includes("ivanbobkin")))
+            );
+            if (userByB24) {
+              matchedUid = userByB24.uid;
+              matchedProfile = { ...userByB24, uid: matchedUid, id: matchedUid, companyId: compId };
+            }
+          }
+        }
+
+        // Priority 2: Match by real email if not matched by Bitrix24 User ID
+        if (!matchedProfile && cleanEmail && !cleanEmail.includes("bitrix24.ru")) {
+          const empByEmail = parsedEmployees.find(
+            (e) => String(e.email || "").toLowerCase().trim() === cleanEmail
+          );
+          const userByEmail = parsedUsers.find(
+            (u) => String(u.email || "").toLowerCase().trim() === cleanEmail
+          );
+          if (empByEmail || userByEmail) {
+            matchedUid = (empByEmail?.uid || userByEmail?.uid || "").trim();
+            matchedProfile = { ...(userByEmail || {}), ...(empByEmail || {}), uid: matchedUid, id: matchedUid, companyId: compId };
+          } else {
+            let existingAuthForProfile: any = null;
+            if (isPostgresAvailable) {
+              existingAuthForProfile = await dbQueryWithRetry(() => prisma.authUser.findUnique({ where: { email: cleanEmail } })).catch(() => null);
+            }
+            if (!existingAuthForProfile) existingAuthForProfile = (localStore as any).getUserByEmail?.(cleanEmail);
+            if (existingAuthForProfile?.uid) {
+              matchedUid = existingAuthForProfile.uid;
+              matchedProfile = { uid: matchedUid, id: matchedUid, email: cleanEmail, role: "admin", companyId: compId };
+            }
+          }
+        }
+
+        // Priority 3: Match by first + last name if Bitrix24 user has no email and no bitrix24UserId yet
+        if (!matchedProfile && cleanB24Name) {
+          const normB24 = cleanB24Name.toLowerCase().replace(/\s+/g, " ").trim();
+          const b24Tokens = normB24.split(" ").filter(Boolean);
+          const empByName = parsedEmployees.find((e) => {
+            const eName = String(e.name || e.displayName || "").toLowerCase().replace(/\s+/g, " ").trim();
+            if (!eName) return false;
+            if (eName === normB24) return true;
+            return b24Tokens.length >= 2 && b24Tokens.every((t) => eName.includes(t));
+          });
+          if (empByName) {
+            matchedUid = empByName.uid;
+            const uMatch = parsedUsers.find((u) => u.uid === matchedUid);
+            matchedProfile = { ...(uMatch || {}), ...empByName, uid: matchedUid, id: matchedUid, companyId: compId };
+          }
+        }
+
+        if (matchedProfile && matchedUid) {
+          const isEmployeeRecord = parsedEmployees.some((e) => e.uid === matchedUid);
+          const effectiveProfileName =
+            (isEmployeeRecord && (matchedProfile.name || matchedProfile.displayName)) ||
+            matchedProfile.displayName ||
+            matchedProfile.name ||
+            cleanB24Name;
+          const resolved = applyUserProfilePriority(
+            {
+              ...matchedProfile,
+              ...(effectiveProfileName ? { name: effectiveProfileName, displayName: effectiveProfileName, customNameSet: true } : {}),
+              ...(cleanB24Uid ? { bitrix24UserId: cleanB24Uid, b24UserId: cleanB24Uid } : {}),
+            },
+            {
+              b24Name: cleanB24Name,
+              b24Photo: cleanB24Photo,
+              b24UserId: cleanB24Uid,
+            }
+          );
+          localStore.setDoc(`users/${matchedUid}`, "users", matchedUid, JSON.stringify(resolved), false, !isPostgresAvailable);
+          if (isPostgresAvailable) {
+            dbQueryWithRetry(() => prisma.dbDocument.upsert({
+              where: { path: `users/${matchedUid}` },
+              create: { path: `users/${matchedUid}`, collection: "users", docId: matchedUid, data: JSON.stringify(resolved) },
+              update: { data: JSON.stringify(resolved) },
+            })).catch(() => {});
+          }
+          return resolved;
+        }
+        return null;
+      };
+
       if (matchedCompany && matchedDocId) {
         const existingWebhook = matchedCompany.bitrix24?.webhookUrl || matchedCompany.erpConfig?.bitrix24WebhookUrl || matchedCompany.settings?.erp?.bitrix24WebhookUrl || "";
         const updatedData = safeDeepMerge(matchedCompany, {
@@ -6033,39 +6223,7 @@ function transliterate(str: string): string {
           }
         }
 
-        let resolvedUserProfile: any = null;
-        if (cleanEmail && !cleanEmail.includes("bitrix24.ru")) {
-          try {
-            let existingAuthForProfile: any = null;
-            if (isPostgresAvailable) {
-              existingAuthForProfile = await dbQueryWithRetry(() => prisma.authUser.findUnique({ where: { email: cleanEmail } })).catch(() => null);
-            }
-            if (!existingAuthForProfile) existingAuthForProfile = localStore.getUserByEmail(cleanEmail);
-            if (existingAuthForProfile?.uid) {
-              let uDoc: any = null;
-              if (isPostgresAvailable) {
-                uDoc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: `users/${existingAuthForProfile.uid}` } })).catch(() => null);
-              }
-              if (!uDoc) uDoc = localStore.getDoc(`users/${existingAuthForProfile.uid}`);
-              const baseU = uDoc?.data
-                ? JSON.parse(uDoc.data)
-                : { uid: existingAuthForProfile.uid, id: existingAuthForProfile.uid, email: cleanEmail, role: "admin", companyId: matchedDocId };
-              resolvedUserProfile = applyUserProfilePriority(baseU, {
-                b24Name: cleanB24Name,
-                b24Photo: cleanB24Photo,
-                b24UserId,
-              });
-              localStore.setDoc(`users/${existingAuthForProfile.uid}`, "users", existingAuthForProfile.uid, JSON.stringify(resolvedUserProfile), false, !isPostgresAvailable);
-              if (isPostgresAvailable) {
-                dbQueryWithRetry(() => prisma.dbDocument.upsert({
-                  where: { path: `users/${existingAuthForProfile.uid}` },
-                  create: { path: `users/${existingAuthForProfile.uid}`, collection: "users", docId: existingAuthForProfile.uid, data: JSON.stringify(resolvedUserProfile) },
-                  update: { data: JSON.stringify(resolvedUserProfile) },
-                })).catch(() => {});
-              }
-            }
-          } catch (_) {}
-        }
+        const resolvedUserProfile = await resolveEmployeeProfileForCompany(matchedDocId);
 
         if (isPostgresAvailable) {
           await dbQueryWithRetry(() => prisma.dbDocument.upsert({
@@ -6126,9 +6284,11 @@ function transliterate(str: string): string {
       });
 
       if (cleanEmail && !cleanEmail.includes("bitrix24.ru")) {
-        mergedCompanyData.ownerEmail = cleanEmail;
-        mergedCompanyData.contactEmail = cleanEmail;
-        mergedCompanyData.adminEmail = cleanEmail;
+        if (!mergedCompanyData.ownerEmail || mergedCompanyData.ownerEmail.includes("bitrix24.ru")) {
+          mergedCompanyData.ownerEmail = cleanEmail;
+          mergedCompanyData.contactEmail = cleanEmail;
+          mergedCompanyData.adminEmail = cleanEmail;
+        }
 
         if (!mergedCompanyData.welcomeEmailSent) {
           let existingAuth: any = null;
@@ -6210,39 +6370,7 @@ function transliterate(str: string): string {
           }
         }
 
-        let resolvedUserProfile: any = null;
-        if (cleanEmail && !cleanEmail.includes("bitrix24.ru")) {
-          try {
-            let existingAuthForProfile: any = null;
-            if (isPostgresAvailable) {
-              existingAuthForProfile = await dbQueryWithRetry(() => prisma.authUser.findUnique({ where: { email: cleanEmail } })).catch(() => null);
-            }
-            if (!existingAuthForProfile) existingAuthForProfile = localStore.getUserByEmail(cleanEmail);
-            if (existingAuthForProfile?.uid) {
-              let uDoc: any = null;
-              if (isPostgresAvailable) {
-                uDoc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: `users/${existingAuthForProfile.uid}` } })).catch(() => null);
-              }
-              if (!uDoc) uDoc = localStore.getDoc(`users/${existingAuthForProfile.uid}`);
-              const baseU = uDoc?.data
-                ? JSON.parse(uDoc.data)
-                : { uid: existingAuthForProfile.uid, id: existingAuthForProfile.uid, email: cleanEmail, role: "admin", companyId: b24CompanyId };
-              resolvedUserProfile = applyUserProfilePriority(baseU, {
-                b24Name: cleanB24Name,
-                b24Photo: cleanB24Photo,
-                b24UserId,
-              });
-              localStore.setDoc(`users/${existingAuthForProfile.uid}`, "users", existingAuthForProfile.uid, JSON.stringify(resolvedUserProfile), false, !isPostgresAvailable);
-              if (isPostgresAvailable) {
-                dbQueryWithRetry(() => prisma.dbDocument.upsert({
-                  where: { path: `users/${existingAuthForProfile.uid}` },
-                  create: { path: `users/${existingAuthForProfile.uid}`, collection: "users", docId: existingAuthForProfile.uid, data: JSON.stringify(resolvedUserProfile) },
-                  update: { data: JSON.stringify(resolvedUserProfile) },
-                })).catch(() => {});
-              }
-            }
-          } catch (_) {}
-        }
+        const resolvedUserProfile = await resolveEmployeeProfileForCompany(b24CompanyId);
 
         if (isPostgresAvailable) {
           await dbQueryWithRetry(() => prisma.dbDocument.upsert({
@@ -6778,7 +6906,7 @@ function transliterate(str: string): string {
 
       let orders: any[] = [];
 
-      if (orderSource === 'bitrix24' && webhookUrl && process.env.ERP_EDGE_MODE !== '1') {
+      if (orderSource === 'bitrix24' && webhookUrl) {
         const categoryId = (erpConfig.bitrix24CategoryId !== undefined && erpConfig.bitrix24CategoryId !== "")
           ? String(erpConfig.bitrix24CategoryId)
           : (companyData.bitrix24?.categoryId !== undefined && companyData.bitrix24?.categoryId !== null
@@ -6894,6 +7022,7 @@ function transliterate(str: string): string {
         }
 
         let rawDeals: any[] = isFreshCache ? cachedB24.rawDeals : [];
+        let b24FetchSuccess = Boolean(isFreshCache);
         if (!isFreshCache) {
           try {
             const dealsRes = await fetch(`${webhookUrl}/crm.deal.list`, {
@@ -6913,6 +7042,7 @@ function transliterate(str: string): string {
               try {
                 const dealsData = JSON.parse(dealsText);
                 rawDeals = dealsData.result || [];
+                b24FetchSuccess = true;
                 if (!(global as any).__b24DealsCache) (global as any).__b24DealsCache = {};
                 (global as any).__b24DealsCache[cacheKey] = {
                   timestamp: Date.now(),
@@ -6922,7 +7052,7 @@ function transliterate(str: string): string {
               } catch (_) {}
             }
           } catch (dealErr) {
-            console.warn("Could not fetch Bitrix24 deals list:", dealErr);
+            console.warn("Could not fetch Bitrix24 deals list (falling back to local offline cache):", dealErr);
           }
         }
 
@@ -7149,7 +7279,7 @@ function transliterate(str: string): string {
             ? local.orderNumber
             : (parsedNumber || deal.ID || `Сделка #${deal.ID}`);
 
-          orders.push({
+          const orderObj = {
             ...local,
             id: orderId,
             orderNumber: finalOrderNumber,
@@ -7204,8 +7334,49 @@ function transliterate(str: string): string {
             plannedAt: local.plannedAt,
             stageProgress: local.stageProgress || {
               queue: { status: 'in_progress' }
+            },
+            isB24ActiveStage: true,
+            lastB24SyncAt: new Date().toISOString()
+          };
+
+          orders.push(orderObj);
+        }
+
+        // Persist synced Bitrix24 deals into localStore for offline EXE/LAN mode
+        if (b24FetchSuccess) {
+          const activeOrderIds = new Set(orders.map((o: any) => o.id));
+          if (!isFreshCache) {
+            for (const o of orders) {
+              try {
+                const docPath = `companies/${realCompanyId}/erp_orders/${o.id}`;
+                localStore.setDoc(docPath, `companies/${realCompanyId}/erp_orders`, o.id, o, true, !isPostgresAvailable);
+              } catch (_) {}
             }
-          });
+            for (const [cachedId, cachedOrder] of Object.entries(localErpOrdersMap)) {
+              if (cachedId.startsWith('b24_') && !activeOrderIds.has(cachedId) && cachedOrder?.isB24ActiveStage !== false) {
+                try {
+                  const docPath = `companies/${realCompanyId}/erp_orders/${cachedId}`;
+                  localStore.setDoc(docPath, `companies/${realCompanyId}/erp_orders`, cachedId, { ...cachedOrder, isB24ActiveStage: false }, true, !isPostgresAvailable);
+                } catch (_) {}
+              }
+            }
+          }
+        } else {
+          // Offline fallback: load previously synced Bitrix24 deals from localStore / localErpOrdersMap
+          for (const [cachedId, cachedOrder] of Object.entries(localErpOrdersMap)) {
+            if (!cachedId.startsWith('b24_') || !cachedOrder) continue;
+            if (cachedOrder.isB24ActiveStage === false) continue;
+            if (cachedOrder.isDeleted && cachedOrder.deletedAt) {
+              const deletedTime = new Date(cachedOrder.deletedAt).getTime();
+              if (!isNaN(deletedTime) && (Date.now() - deletedTime) > 30 * 24 * 60 * 60 * 1000) {
+                continue;
+              }
+            }
+            orders.push({
+              ...cachedOrder,
+              id: cachedId
+            });
+          }
         }
       } else {
         // Internal Projects source
@@ -9569,6 +9740,779 @@ function transliterate(str: string): string {
     }
   });
 
+  // ============================================================================
+  // --- SUPPLIER XML / YML CATALOG FEED PARSER & AUTO-SYNC ENGINE ---
+  // ============================================================================
+  const decodeXmlEntities = (str: string): string => {
+    if (!str) return "";
+    return str
+      .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, "$1")
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&amp;/g, "&")
+      .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(Number(code)))
+      .trim();
+  };
+
+  const suggestCalculatorCategory = (rawCategoryPath: string, sampleOfferName: string = ""): string => {
+    const combined = `${rawCategoryPath} ${sampleOfferName}`.toLowerCase();
+    if (combined.includes("петл")) return "Петли";
+    if (combined.includes("направляющ") || combined.includes("выдвиж") || combined.includes("ящик") || combined.includes("тандем") || combined.includes("бокс")) return "Системы выдвижения";
+    if (combined.includes("подъемн") || combined.includes("газлифт") || combined.includes("авентос") || combined.includes("aventos")) return "Подъемные механизмы";
+    if (combined.includes("ручк") || combined.includes("кнопк") || combined.includes("рейлинг") || combined.includes("профиль-ручк")) return "Ручки";
+    if (combined.includes("сушил") || combined.includes("посудосуш")) return "Посудосушители";
+    if (combined.includes("мойк")) return "Кухонные мойки";
+    if (combined.includes("смесител")) return "Смесители";
+    if (combined.includes("опор") || combined.includes("ножк") || combined.includes("колес") || combined.includes("ролик")) return "Опоры и ножки";
+    if (combined.includes("цокол")) return "Цокольные системы";
+    if (combined.includes("бортик") || combined.includes("плинтус")) return "Пристеночные бортики";
+    if (combined.includes("кромк")) return "Кромочные материалы";
+    if (combined.includes("столешниц") || combined.includes("стенов") || combined.includes("фартук")) return "Столешницы и стеновые";
+    if (combined.includes("лдсп") || combined.includes("дсп")) return "ЛДСП";
+    if (combined.includes("мдф") || combined.includes("фасад")) return "МДФ";
+    if (
+      combined.includes("винт") ||
+      combined.includes("шуруп") ||
+      combined.includes("саморез") ||
+      combined.includes("стяжк") ||
+      combined.includes("шкант") ||
+      combined.includes("конфирмат") ||
+      combined.includes("евровинт") ||
+      combined.includes("полкодержател") ||
+      combined.includes("уголок") ||
+      combined.includes("навес") ||
+      combined.includes("менсоло") ||
+      combined.includes("заглушк") ||
+      combined.includes("демпфер") ||
+      combined.includes("толкател") ||
+      combined.includes("магнит") ||
+      combined.includes("крепеж") ||
+      combined.includes("метиз") ||
+      combined.includes("шайб") ||
+      combined.includes("гайк") ||
+      combined.includes("дюбел") ||
+      combined.includes("футорк") ||
+      combined.includes("муфт")
+    ) {
+      return "Крепеж и метизы";
+    }
+    return "Крепеж и метизы";
+  };
+
+  const extractCharacteristicsFromOffer = (description: string, params: Record<string, string>) => {
+    const chars: Record<string, string> = {};
+    const desc = description || "";
+
+    const matchNum = (regex: RegExp): string | null => {
+      const m = desc.match(regex);
+      return m && m[1] ? m[1].replace(",", ".").trim() : null;
+    };
+
+    const len = matchNum(/длина[^:]*:\s*(\d+(?:[.,]\d+)?)/i) || params["Длина, мм"] || params["Длина"];
+    if (len) chars.length = String(len).replace(/[^\d.]/g, "");
+
+    const wid = matchNum(/ширина[^:]*:\s*(\d+(?:[.,]\d+)?)/i) || params["Ширина, мм"] || params["Ширина"];
+    if (wid) chars.width = String(wid).replace(/[^\d.]/g, "");
+
+    const dep = matchNum(/глубина[^:]*:\s*(\d+(?:[.,]\d+)?)/i) || params["Глубина, мм"] || params["Глубина"];
+    if (dep) chars.depth = String(dep).replace(/[^\d.]/g, "");
+
+    const hei = matchNum(/высота[^:]*:\s*(\d+(?:[.,]\d+)?)/i) || params["Высота, мм"] || params["Высота"];
+    if (hei) chars.height = String(hei).replace(/[^\d.]/g, "");
+
+    const thk =
+      matchNum(/(?:толщина|диаметр(?:\s+резьбы)?)[^:]*:\s*(\d+(?:[.,]\d+)?)/i) ||
+      params["Толщина, мм"] ||
+      params["Диаметр, мм"];
+    if (thk) chars.thickness = String(thk).replace(/[^\d.]/g, "");
+
+    const colMatch = desc.match(/цвет(?:\s+товара)?[^:]*:\s*([^,;.\n]+)/i);
+    const col = (colMatch && colMatch[1] ? colMatch[1].trim() : "") || params["Цвет"] || params["Покрытие"];
+    if (col) chars.color = col;
+
+    const matMatch = desc.match(/материал[^:]*:\s*([^,;.\n]+)/i);
+    const mat = (matMatch && matMatch[1] ? matMatch[1].trim() : "") || params["Материал"];
+    if (mat) chars.material = mat;
+
+    const loadMatch = desc.match(/нагрузка[^:]*:\s*(\d+(?:[.,]\d+)?)/i);
+    const load = (loadMatch && loadMatch[1] ? loadMatch[1].trim() : "") || params["Нагрузка, кг"] || params["Грузоподъемность"];
+    if (load) chars.loadCapacity = String(load).replace(/[^\d.]/g, "");
+
+    return chars;
+  };
+
+  const fetchAndDecodeXmlText = async (xmlUrl?: string, rawXml?: string): Promise<string> => {
+    if (rawXml && typeof rawXml === "string" && rawXml.trim().length > 0) {
+      return rawXml.trim();
+    }
+    if (!xmlUrl || typeof xmlUrl !== "string") {
+      throw new Error("Не указана ссылка на XML-выгрузку");
+    }
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 45000);
+    try {
+      const response = await fetch(xmlUrl.trim(), {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": "Mozilla/5.0 (compatible; MebelPlanCatalogSync/1.0)",
+          "Accept": "application/xml,text/xml,*/*;q=0.8",
+        },
+      });
+      if (!response.ok) {
+        throw new Error(`Сервер поставщика вернул статус ${response.status}`);
+      }
+      const buffer = await response.arrayBuffer();
+      const firstBytes = new TextDecoder("ascii").decode(buffer.slice(0, 250));
+      const isWin1251 = /encoding=["'](?:windows-1251|cp1251)["']/i.test(firstBytes);
+      const decoder = new TextDecoder(isWin1251 ? "windows-1251" : "utf-8");
+      return decoder.decode(buffer);
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+
+  interface ParsedXmlOffer {
+    offerId: string;
+    available: boolean;
+    url: string;
+    retailPrice: number;
+    currencyId: string;
+    categoryId: string;
+    name: string;
+    model: string;
+    vendor: string;
+    cleanBrand: string;
+    vendorCode: string;
+    description: string;
+    unit: string;
+    pictures: string[];
+    params: Record<string, string>;
+    priceParams: Record<string, number>;
+    stockParams: Record<string, string>;
+    characteristics: Record<string, string>;
+  }
+
+  const parseSupplierXmlCatalog = (xmlText: string) => {
+    // 1. Parse <category id="..." parentId="...">Name</category>
+    const rawCategories = new Map<string, { id: string; parentId?: string; name: string }>();
+    const catRegex = /<category\b([^>]*)>([\s\S]*?)<\/category>/gi;
+    let catMatch: RegExpExecArray | null;
+    while ((catMatch = catRegex.exec(xmlText)) !== null) {
+      const attrs = catMatch[1] || "";
+      const name = decodeXmlEntities(catMatch[2] || "");
+      const idM = attrs.match(/\bid=["']([^"']+)["']/i);
+      const parentM = attrs.match(/\bparentId=["']([^"']+)["']/i);
+      if (idM && idM[1]) {
+        rawCategories.set(idM[1], {
+          id: idM[1],
+          parentId: parentM?.[1],
+          name: name || `Раздел #${idM[1]}`,
+        });
+      }
+    }
+
+    const buildCategoryPath = (catId: string): string => {
+      const parts: string[] = [];
+      let currId: string | undefined = catId;
+      const visited = new Set<string>();
+      while (currId && rawCategories.has(currId) && !visited.has(currId)) {
+        visited.add(currId);
+        const c = rawCategories.get(currId)!;
+        parts.unshift(c.name);
+        currId = c.parentId;
+      }
+      return parts.length > 0 ? parts.join(" / ") : (catId ? `Категория #${catId}` : "Общий раздел");
+    };
+
+    // 2. Parse <offer ...>...</offer>
+    const offers: ParsedXmlOffer[] = [];
+    const priceParamNames = new Set<string>();
+    const stockParamNames = new Set<string>();
+    const categoryOfferCounts = new Map<string, number>();
+    const categorySampleOfferName = new Map<string, string>();
+
+    const offerRegex = /<offer\b([^>]*)>([\s\S]*?)<\/offer>/gi;
+    let offerMatch: RegExpExecArray | null;
+
+    const getTagValue = (block: string, tag: string): string => {
+      const m = block.match(new RegExp(`<${tag}\\b[^>]*>([\\s\\S]*?)<\\/${tag}>`, "i"));
+      return m && m[1] ? decodeXmlEntities(m[1]) : "";
+    };
+
+    while ((offerMatch = offerRegex.exec(xmlText)) !== null) {
+      const attrs = offerMatch[1] || "";
+      const body = offerMatch[2] || "";
+      const idM = attrs.match(/\bid=["']([^"']+)["']/i);
+      const availM = attrs.match(/\bavailable=["']([^"']+)["']/i);
+      const offerId = idM?.[1] ? String(idM[1]).trim() : `${offers.length + 1}`;
+      const available = availM ? availM[1].toLowerCase() !== "false" : true;
+
+      const url = getTagValue(body, "url");
+      const rawPrice = parseFloat(getTagValue(body, "price").replace(",", "."));
+      const retailPrice = !isNaN(rawPrice) ? rawPrice : 0;
+      const currencyId = getTagValue(body, "currencyId") || "RUR";
+      const categoryId = getTagValue(body, "categoryId") || "default";
+      const name = getTagValue(body, "name");
+      const model = getTagValue(body, "model");
+      const vendor = getTagValue(body, "vendor");
+      const cleanBrand = vendor ? vendor.replace(/\s*\([^)]*\)\s*$/, "").trim() : "";
+      const vendorCode = getTagValue(body, "vendorCode");
+      const description = getTagValue(body, "description");
+
+      const pictures: string[] = [];
+      const picRegex = /<picture\b[^>]*>([\s\S]*?)<\/picture>/gi;
+      let picM: RegExpExecArray | null;
+      while ((picM = picRegex.exec(body)) !== null) {
+        const picUrl = decodeXmlEntities(picM[1] || "");
+        if (picUrl) pictures.push(picUrl);
+      }
+
+      const params: Record<string, string> = {};
+      const priceParams: Record<string, number> = {};
+      const stockParams: Record<string, string> = {};
+      const paramRegex = /<param\b([^>]*)>([\s\S]*?)<\/param>/gi;
+      let paramM: RegExpExecArray | null;
+      while ((paramM = paramRegex.exec(body)) !== null) {
+        const pAttrs = paramM[1] || "";
+        const nameAttrM = pAttrs.match(/\bname=["']([^"']+)["']/i);
+        if (!nameAttrM || !nameAttrM[1]) continue;
+        const pName = decodeXmlEntities(nameAttrM[1]);
+        const pVal = decodeXmlEntities(paramM[2] || "");
+        params[pName] = pVal;
+
+        const lowerPName = pName.toLowerCase();
+        if (lowerPName.includes("цена") || lowerPName.includes("опт") || lowerPName.includes("price")) {
+          const numVal = parseFloat(pVal.replace(/\s+/g, "").replace(",", "."));
+          if (!isNaN(numVal) && numVal > 0) {
+            priceParams[pName] = numVal;
+            priceParamNames.add(pName);
+          }
+        }
+        if (lowerPName.includes("склад") || lowerPName.includes("наличи") || lowerPName.includes("остат")) {
+          stockParams[pName] = pVal;
+          stockParamNames.add(pName);
+        }
+      }
+
+      const unit = params["Единица измерения"] || params["Ед. изм."] || getTagValue(body, "unit") || "шт";
+      const characteristics = extractCharacteristicsFromOffer(description, params);
+
+      categoryOfferCounts.set(categoryId, (categoryOfferCounts.get(categoryId) || 0) + 1);
+      if (!categorySampleOfferName.has(categoryId) && (name || model)) {
+        categorySampleOfferName.set(categoryId, name || model);
+      }
+
+      offers.push({
+        offerId,
+        available,
+        url,
+        retailPrice,
+        currencyId,
+        categoryId,
+        name: name || model || `Товар #${offerId}`,
+        model: model || name || "",
+        vendor,
+        cleanBrand,
+        vendorCode,
+        description,
+        unit,
+        pictures,
+        params,
+        priceParams,
+        stockParams,
+        characteristics,
+      });
+    }
+
+    // Build categories summary list
+    const allCatIds = new Set<string>([
+      ...Array.from(rawCategories.keys()),
+      ...Array.from(categoryOfferCounts.keys()),
+    ]);
+    const categoriesList = Array.from(allCatIds)
+      .map((cid) => {
+        const count = categoryOfferCounts.get(cid) || 0;
+        const pathName = buildCategoryPath(cid);
+        const sampleName = categorySampleOfferName.get(cid) || "";
+        return {
+          id: cid,
+          name: rawCategories.get(cid)?.name || pathName,
+          fullPath: pathName,
+          offersCount: count,
+          suggestedCategory: suggestCalculatorCategory(pathName, sampleName),
+        };
+      })
+      .filter((c) => c.offersCount > 0)
+      .sort((a, b) => b.offersCount - a.offersCount);
+
+    return {
+      totalOffers: offers.length,
+      categories: categoriesList,
+      priceParamNames: Array.from(priceParamNames),
+      stockParamNames: Array.from(stockParamNames),
+      offers,
+    };
+  };
+
+  // Endpoint 1: Preview XML Feed (Categories, Price params, Sample offers)
+  app.post("/api/suppliers/xml-preview", async (req, res) => {
+    try {
+      const { xmlUrl, rawXml } = req.body || {};
+      const xmlText = await fetchAndDecodeXmlText(xmlUrl, rawXml);
+      const parsed = parseSupplierXmlCatalog(xmlText);
+
+      if (parsed.totalOffers === 0) {
+        return res.status(400).json({
+          success: false,
+          error: "В XML-файле не найдено ни одного тега <offer>. Проверьте ссылку или формат YML/XML.",
+        });
+      }
+
+      res.json({
+        success: true,
+        totalOffers: parsed.totalOffers,
+        categories: parsed.categories,
+        priceParamNames: parsed.priceParamNames,
+        stockParamNames: parsed.stockParamNames,
+        sampleOffers: parsed.offers.slice(0, 8),
+      });
+    } catch (e: any) {
+      console.error("[XML PREVIEW ERROR]:", e);
+      res.status(500).json({
+        success: false,
+        error: e?.message || "Не удалось загрузить или разобрать XML-выгрузку",
+      });
+    }
+  });
+
+  // Core synchronization worker for a company supplier
+  const executeSupplierXmlSync = async (
+    companyId: string,
+    supplierId: string,
+    overrideConfig?: any,
+    rawXmlOverride?: string
+  ) => {
+    const cleanCompanyId = normalizeCompanyPath(companyId);
+    const supplierPath = `companies/${cleanCompanyId}/suppliers/${supplierId}`;
+    let supplierObj: any = null;
+
+    const localSup = localStore.getDoc(supplierPath);
+    if (localSup) {
+      try {
+        supplierObj = typeof localSup.data === "string" ? JSON.parse(localSup.data) : localSup.data;
+      } catch (_) {}
+    }
+    if (!supplierObj && isPostgresAvailable) {
+      try {
+        const dbSup = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: supplierPath } }));
+        if (dbSup) supplierObj = JSON.parse(dbSup.data);
+      } catch (_) {}
+    }
+
+    const feedConfig = {
+      ...(supplierObj?.xmlFeedConfig || {}),
+      ...(overrideConfig || {}),
+    };
+
+    const xmlText = await fetchAndDecodeXmlText(feedConfig.xmlUrl, rawXmlOverride || feedConfig.rawXml);
+    const parsed = parseSupplierXmlCatalog(xmlText);
+    if (parsed.totalOffers === 0) {
+      throw new Error("В XML-выгрузке не найдено товаров (<offer>)");
+    }
+
+    const categoryMapping: Record<string, string> = feedConfig.categoryMapping || {};
+    const enabledCategoryIds: string[] | null = Array.isArray(feedConfig.enabledCategoryIds) && feedConfig.enabledCategoryIds.length > 0
+      ? feedConfig.enabledCategoryIds.map(String)
+      : null;
+    const enabledCatSet = enabledCategoryIds ? new Set(enabledCategoryIds) : null;
+
+    const purchasePriceSource: string = feedConfig.purchasePriceSource || (parsed.priceParamNames.includes("Цена ОПТ, RUR") ? "param:Цена ОПТ, RUR" : "price_tag");
+    const purchaseDiscountPercent = Number(feedConfig.purchaseDiscountPercent || 0);
+    const sellingPriceMode: "company_coefficients" | "supplier_rrc" =
+      feedConfig.sellingPriceMode === "supplier_rrc" ? "supplier_rrc" : "company_coefficients";
+    const nameSource: "name" | "model" = feedConfig.nameSource === "model" ? "model" : "name";
+    const onlyUpdatePricesOnSync = feedConfig.onlyUpdatePricesOnSync !== false;
+    const cleanBrandCountry = feedConfig.cleanBrandCountry !== false;
+
+    // Load existing products for this company to match by xmlOfferId, vendorCode, or id
+    const prodCollectionPath = `companies/${cleanCompanyId}/products`;
+    const existingById = new Map<string, any>();
+    const existingByOfferId = new Map<string, any>();
+    const existingByArticle = new Map<string, any>();
+
+    const localProds = localStore.getCollection(prodCollectionPath);
+    for (const d of localProds) {
+      try {
+        const p = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
+        if (p && p.id) {
+          existingById.set(String(p.id), p);
+          if (p.xmlOfferId && String(p.supplierId || "") === String(supplierId)) {
+            existingByOfferId.set(String(p.xmlOfferId), p);
+          }
+          if (p.article) existingByArticle.set(String(p.article).trim().toLowerCase(), p);
+          if (p.manufacturerArticle) existingByArticle.set(String(p.manufacturerArticle).trim().toLowerCase(), p);
+        }
+      } catch (_) {}
+    }
+
+    if (isPostgresAvailable && existingById.size === 0) {
+      try {
+        const pgProds = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findMany({ where: { collection: prodCollectionPath } })
+        );
+        for (const d of pgProds) {
+          try {
+            const p = JSON.parse(d.data);
+            if (p && p.id) {
+              existingById.set(String(p.id), p);
+              if (p.xmlOfferId && String(p.supplierId || "") === String(supplierId)) {
+                existingByOfferId.set(String(p.xmlOfferId), p);
+              }
+              if (p.article) existingByArticle.set(String(p.article).trim().toLowerCase(), p);
+              if (p.manufacturerArticle) existingByArticle.set(String(p.manufacturerArticle).trim().toLowerCase(), p);
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+
+    // Build category auto-suggestion map for unmapped categories
+    const suggestedByCatId = new Map<string, string>();
+    for (const c of parsed.categories) {
+      suggestedByCatId.set(String(c.id), c.suggestedCategory);
+    }
+
+    let createdCount = 0;
+    let updatedCount = 0;
+    let skippedCount = 0;
+    const docsToPersist: Array<{ path: string; docId: string; dataStr: string; obj: any }> = [];
+    const nowIso = new Date().toISOString();
+
+    for (const offer of parsed.offers) {
+      if (enabledCatSet && !enabledCatSet.has(String(offer.categoryId))) {
+        skippedCount++;
+        continue;
+      }
+
+      const targetCategory =
+        categoryMapping[String(offer.categoryId)] ||
+        suggestedByCatId.get(String(offer.categoryId)) ||
+        feedConfig.defaultCategory ||
+        suggestCalculatorCategory("", offer.name);
+
+      // Compute purchasePrice
+      let rawPurchasePrice = offer.retailPrice;
+      if (purchasePriceSource.startsWith("param:")) {
+        const paramKey = purchasePriceSource.slice("param:".length);
+        if (offer.priceParams[paramKey] !== undefined && offer.priceParams[paramKey] > 0) {
+          rawPurchasePrice = offer.priceParams[paramKey];
+        }
+      }
+      if (purchaseDiscountPercent > 0 && purchaseDiscountPercent < 100) {
+        rawPurchasePrice = Number((rawPurchasePrice * (1 - purchaseDiscountPercent / 100)).toFixed(2));
+      } else {
+        rawPurchasePrice = Number(rawPurchasePrice.toFixed(2));
+      }
+
+      const baseSellingPrice =
+        sellingPriceMode === "supplier_rrc" && offer.retailPrice > 0
+          ? Number(offer.retailPrice.toFixed(2))
+          : rawPurchasePrice;
+
+      const deterministicId = `xml_${supplierId}_${offer.offerId}`;
+      const existing =
+        existingById.get(deterministicId) ||
+        existingByOfferId.get(offer.offerId) ||
+        (offer.vendorCode ? existingByArticle.get(offer.vendorCode.trim().toLowerCase()) : undefined);
+
+      const skusSet = new Set<string>();
+      if (offer.vendorCode) skusSet.add(offer.vendorCode.trim());
+      if (offer.offerId) skusSet.add(offer.offerId.trim());
+      if (existing?.accountingSkus && Array.isArray(existing.accountingSkus)) {
+        existing.accountingSkus.forEach((s: string) => s && skusSet.add(String(s).trim()));
+      }
+      const accountingSkus = Array.from(skusSet);
+      const matchingArticles = accountingSkus.join(", ");
+
+      const chosenName = nameSource === "model" && offer.model ? offer.model : offer.name;
+      const chosenBrand = cleanBrandCountry ? (offer.cleanBrand || offer.vendor) : (offer.vendor || offer.cleanBrand);
+
+      let finalProduct: any;
+      if (existing) {
+        if (onlyUpdatePricesOnSync) {
+          finalProduct = {
+            ...existing,
+            purchasePrice: rawPurchasePrice,
+            price: existing.useCustomCoeffs ? existing.price : baseSellingPrice,
+            supplierRetailPrice: offer.retailPrice,
+            available: offer.available,
+            stockByWarehouse: offer.stockParams,
+            stockStatus: offer.params["Наличие"] || (offer.available ? "есть" : "нет"),
+            supplierId,
+            supplierName: supplierObj?.name || feedConfig.supplierName || "Поставщик XML",
+            xmlOfferId: offer.offerId,
+            updatedAt: nowIso,
+            lastXmlSyncAt: nowIso,
+          };
+          if (!finalProduct.image && offer.pictures[0]) {
+            finalProduct.image = offer.pictures[0];
+            finalProduct.images = offer.pictures;
+            finalProduct.hasImage = true;
+          }
+          if (!finalProduct.matchingArticles && matchingArticles) {
+            finalProduct.matchingArticles = matchingArticles;
+            finalProduct.accountingSkus = accountingSkus;
+          }
+        } else {
+          finalProduct = {
+            ...existing,
+            name: chosenName,
+            category: targetCategory,
+            brand: chosenBrand,
+            manufacturer: offer.vendor || chosenBrand,
+            article: offer.vendorCode || offer.offerId,
+            manufacturerArticle: offer.vendorCode || offer.offerId,
+            matchingArticles,
+            accountingSkus,
+            purchasePrice: rawPurchasePrice,
+            price: baseSellingPrice,
+            supplierRetailPrice: offer.retailPrice,
+            unit: offer.unit || existing.unit || "шт",
+            description: offer.description || existing.description || "",
+            image: offer.pictures[0] || existing.image || "",
+            images: offer.pictures.length > 0 ? offer.pictures : (existing.images || []),
+            hasImage: Boolean(offer.pictures.length > 0 || existing.image),
+            supplierUrl: offer.url || existing.supplierUrl || "",
+            available: offer.available,
+            stockByWarehouse: offer.stockParams,
+            stockStatus: offer.params["Наличие"] || (offer.available ? "есть" : "нет"),
+            ...offer.characteristics,
+            supplierId,
+            supplierName: supplierObj?.name || feedConfig.supplierName || "Поставщик XML",
+            xmlOfferId: offer.offerId,
+            updatedAt: nowIso,
+            lastXmlSyncAt: nowIso,
+          };
+        }
+
+        if (sellingPriceMode === "supplier_rrc" && offer.retailPrice > 0 && rawPurchasePrice > 0) {
+          finalProduct.useCustomCoeffs = true;
+          finalProduct.customCoeffRetail = Number((offer.retailPrice / rawPurchasePrice).toFixed(4));
+        }
+
+        updatedCount++;
+      } else {
+        finalProduct = {
+          id: deterministicId,
+          name: chosenName,
+          category: targetCategory,
+          brand: chosenBrand,
+          manufacturer: offer.vendor || chosenBrand,
+          article: offer.vendorCode || offer.offerId,
+          manufacturerArticle: offer.vendorCode || offer.offerId,
+          matchingArticles,
+          accountingSkus,
+          matchingNames: offer.model && offer.model !== offer.name ? offer.model : "",
+          synonyms: offer.model && offer.model !== offer.name ? [offer.model] : [],
+          purchasePrice: rawPurchasePrice,
+          price: baseSellingPrice,
+          supplierRetailPrice: offer.retailPrice,
+          unit: offer.unit || "шт",
+          description: offer.description || "",
+          image: offer.pictures[0] || "",
+          images: offer.pictures,
+          hasImage: offer.pictures.length > 0,
+          supplierUrl: offer.url || "",
+          available: offer.available,
+          stockByWarehouse: offer.stockParams,
+          stockStatus: offer.params["Наличие"] || (offer.available ? "есть" : "нет"),
+          ...offer.characteristics,
+          supplierId,
+          supplierName: supplierObj?.name || feedConfig.supplierName || "Поставщик XML",
+          xmlOfferId: offer.offerId,
+          status: "approved",
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          lastXmlSyncAt: nowIso,
+        };
+
+        if (sellingPriceMode === "supplier_rrc" && offer.retailPrice > 0 && rawPurchasePrice > 0) {
+          finalProduct.useCustomCoeffs = true;
+          finalProduct.customCoeffRetail = Number((offer.retailPrice / rawPurchasePrice).toFixed(4));
+        }
+
+        createdCount++;
+      }
+
+      const pId = String(finalProduct.id);
+      const docPath = `${prodCollectionPath}/${pId}`;
+      docsToPersist.push({
+        path: docPath,
+        docId: pId,
+        dataStr: JSON.stringify(finalProduct),
+        obj: finalProduct,
+      });
+    }
+
+    // Save all synced products to localStore immediately
+    for (const item of docsToPersist) {
+      localStore.setDoc(item.path, prodCollectionPath, item.docId, item.dataStr, false, false);
+    }
+
+    // Persist to PostgreSQL in chunks of 50 to avoid overwhelming connection pool
+    if (isPostgresAvailable && docsToPersist.length > 0) {
+      const chunkSize = 50;
+      for (let i = 0; i < docsToPersist.length; i += chunkSize) {
+        const chunk = docsToPersist.slice(i, i + chunkSize);
+        await Promise.all(
+          chunk.map((item) =>
+            dbQueryWithRetry(() =>
+              prisma.dbDocument.upsert({
+                where: { path: item.path },
+                create: {
+                  path: item.path,
+                  collection: prodCollectionPath,
+                  docId: item.docId,
+                  data: item.dataStr,
+                },
+                update: { data: item.dataStr },
+              })
+            ).catch(() => null)
+          )
+        );
+      }
+    }
+
+    // Update supplier document with latest xmlFeedConfig and sync stats
+    const updatedSupplier = {
+      ...(supplierObj || { id: supplierId, name: feedConfig.supplierName || "Поставщик XML", categories: [] }),
+      xmlFeedConfig: {
+        ...feedConfig,
+        rawXml: undefined, // Do not bloat supplier doc with full raw XML string
+        lastSyncAt: nowIso,
+        lastSyncStatus: "success",
+        lastSyncError: null,
+        lastSyncStats: {
+          createdCount,
+          updatedCount,
+          skippedCount,
+          totalOffers: parsed.totalOffers,
+        },
+      },
+    };
+
+    const supDataStr = JSON.stringify(updatedSupplier);
+    localStore.setDoc(supplierPath, `companies/${cleanCompanyId}/suppliers`, supplierId, supDataStr, false, false);
+    if (isPostgresAvailable) {
+      await dbQueryWithRetry(() =>
+        prisma.dbDocument.upsert({
+          where: { path: supplierPath },
+          create: {
+            path: supplierPath,
+            collection: `companies/${cleanCompanyId}/suppliers`,
+            docId: supplierId,
+            data: supDataStr,
+          },
+          update: { data: supDataStr },
+        })
+      ).catch(() => null);
+    }
+
+    return {
+      success: true,
+      createdCount,
+      updatedCount,
+      skippedCount,
+      totalOffers: parsed.totalOffers,
+      lastSyncAt: nowIso,
+      supplier: updatedSupplier,
+      sampleSynced: docsToPersist.slice(0, 5).map((d) => d.obj),
+    };
+  };
+
+  // Endpoint 2: Trigger XML Sync for a Supplier
+  app.post("/api/companies/:companyId/suppliers/:supplierId/xml-sync", async (req, res) => {
+    try {
+      const { companyId, supplierId } = req.params;
+      const { xmlFeedConfig, rawXml } = req.body || {};
+      const result = await executeSupplierXmlSync(companyId, supplierId, xmlFeedConfig, rawXml);
+      res.json(result);
+    } catch (e: any) {
+      console.error("[XML SYNC ERROR]:", e);
+      res.status(500).json({
+        success: false,
+        error: e?.message || "Ошибка синхронизации XML-каталога",
+      });
+    }
+  });
+
+  // Endpoint 3: Delete all XML-synced products of a specific supplier
+  app.delete("/api/companies/:companyId/suppliers/:supplierId/xml-products", async (req, res) => {
+    try {
+      const cleanCompanyId = normalizeCompanyPath(req.params.companyId || "");
+      const { supplierId } = req.params;
+      const prodCollectionPath = `companies/${cleanCompanyId}/products`;
+      const localProds = localStore.getCollection(prodCollectionPath);
+      const pathsToDelete: string[] = [];
+
+      for (const d of localProds) {
+        try {
+          const p = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
+          if (p && (String(p.supplierId) === String(supplierId) || String(p.id || "").startsWith(`xml_${supplierId}_`))) {
+            pathsToDelete.push(d.path);
+          }
+        } catch (_) {}
+      }
+
+      for (const p of pathsToDelete) {
+        localStore.deleteDoc(p);
+      }
+
+      if (isPostgresAvailable && pathsToDelete.length > 0) {
+        await dbQueryWithRetry(() =>
+          prisma.dbDocument.deleteMany({
+            where: { path: { in: pathsToDelete } },
+          })
+        ).catch(() => null);
+      }
+
+      res.json({ success: true, deletedCount: pathsToDelete.length });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || String(e) });
+    }
+  });
+
+  // Automatic Background Scheduler: Check suppliers with autoSync enabled every 5 minutes
+  setInterval(async () => {
+    try {
+      for (const [, d] of localStore.entries()) {
+        if (!d.collection || !d.collection.endsWith("/suppliers")) continue;
+        let sup: any = null;
+        try {
+          sup = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
+        } catch (_) {}
+        const cfg = sup?.xmlFeedConfig;
+        if (!cfg || !cfg.enabled || !cfg.autoSync || !cfg.xmlUrl) continue;
+
+        const intervalMs = Math.max(15, Number(cfg.intervalMinutes || 30)) * 60 * 1000;
+        const lastSyncMs = cfg.lastSyncAt ? new Date(cfg.lastSyncAt).getTime() : 0;
+        if (Date.now() - lastSyncMs >= intervalMs) {
+          const parts = d.collection.split("/");
+          const compId = parts[1];
+          if (compId && sup.id) {
+            console.log(`[XML AUTO-SYNC] Running scheduled sync for supplier ${sup.name} (${sup.id}) in company ${compId}`);
+            await executeSupplierXmlSync(compId, sup.id).catch((err) => {
+              console.warn(`[XML AUTO-SYNC] Failed for supplier ${sup.id}:`, err?.message || err);
+            });
+          }
+        }
+      }
+    } catch (_) {}
+  }, 5 * 60 * 1000);
+
+
   // --- Dedicated ERP Settings Persistence Endpoints ---
   app.get("/api/erp/:companyId/settings", async (req, res) => {
     try {
@@ -11354,7 +12298,653 @@ function transliterate(str: string): string {
     }
   });
 
-  // --- Межпортальный B2B Чат между Салоном и Производством (Cross-Portal Order Chat) ---
+  // --- Межпортальный B2B Чат между Салоном и Производством (Cross-Portal Order Chat + Real-Time SSE) ---
+  const b2bChatSseClients = new Map<string, Set<any>>();
+
+  const broadcastB2BChatEvent = (companyIds: Array<string | null | undefined>, eventName: string, payload: any) => {
+    const uniqueIds = new Set(
+      companyIds
+        .map((id) => (id ? String(id).trim() : ""))
+        .filter(Boolean)
+    );
+    const frame = `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`;
+    for (const cid of uniqueIds) {
+      const clients = b2bChatSseClients.get(cid);
+      if (!clients) continue;
+      for (const clientRes of clients) {
+        try {
+          clientRes.write(frame);
+        } catch (_) {
+          clients.delete(clientRes);
+        }
+      }
+      if (clients.size === 0) {
+        b2bChatSseClients.delete(cid);
+      }
+    }
+  };
+
+  const resolveB2BCompanyDoc = async (companyId?: string | null): Promise<any | null> => {
+    if (!companyId || companyId === "partner_default" || companyId === "default") return null;
+    const cleanId = String(companyId).trim();
+    if (!cleanId) return null;
+
+    const localDoc = localStore.getDoc(`companies/${cleanId}`);
+    if (localDoc?.data) {
+      try {
+        return typeof localDoc.data === "string" ? JSON.parse(localDoc.data) : localDoc.data;
+      } catch (_) {}
+    }
+
+    if (isPostgresAvailable) {
+      try {
+        const compDoc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({
+          where: { path: `companies/${cleanId}` }
+        }));
+        if (compDoc?.data) {
+          return typeof compDoc.data === "string" ? JSON.parse(compDoc.data) : compDoc.data;
+        }
+      } catch (_) {}
+    }
+    return null;
+  };
+
+  const loadAllB2BChatThreads = async (): Promise<Map<string, any>> => {
+    const threadMap = new Map<string, any>();
+    const localList = localStore.getCollection("b2b_chat_threads");
+    for (const d of localList) {
+      try {
+        const t = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
+        if (t && t.id) threadMap.set(String(t.id), t);
+      } catch (_) {}
+    }
+    if (isPostgresAvailable) {
+      try {
+        const dbThreads = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
+          where: { collection: "b2b_chat_threads" }
+        }));
+        for (const d of dbThreads) {
+          try {
+            const t = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
+            if (t && t.id) {
+              const existing = threadMap.get(String(t.id));
+              if (!existing || new Date(t.lastMessageAt || 0).getTime() > new Date(existing.lastMessageAt || 0).getTime()) {
+                threadMap.set(String(t.id), t);
+              }
+            }
+          } catch (_) {}
+        }
+      } catch (_) {}
+    }
+    return threadMap;
+  };
+
+  const saveB2BChatThread = async (threadDoc: any) => {
+    const threadId = String(threadDoc.id);
+    const coll = "b2b_chat_threads";
+    const itemPath = `${coll}/${threadId}`;
+    const jsonStr = JSON.stringify(threadDoc);
+    localStore.setDoc(itemPath, coll, threadId, jsonStr, true, false);
+    if (isPostgresAvailable) {
+      dbQueryWithRetry(() => prisma.dbDocument.upsert({
+        where: { path: itemPath },
+        create: {
+          path: itemPath,
+          collection: coll,
+          docId: threadId,
+          data: jsonStr
+        },
+        update: {
+          data: jsonStr
+        }
+      })).catch(() => {});
+    }
+  };
+
+  app.get("/api/bitrix24/b2b-chat/stream", (req, res) => {
+    const companyId = String(req.query.companyId || "").trim();
+    if (!companyId) {
+      return res.status(400).json({ error: "companyId is required" });
+    }
+
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+    if (typeof (res as any).flushHeaders === "function") {
+      (res as any).flushHeaders();
+    }
+
+    if (!b2bChatSseClients.has(companyId)) {
+      b2bChatSseClients.set(companyId, new Set());
+    }
+    b2bChatSseClients.get(companyId)!.add(res);
+
+    res.write(`event: connected\ndata: ${JSON.stringify({ companyId, ts: Date.now() })}\n\n`);
+
+    const heartbeat = setInterval(() => {
+      try {
+        res.write(`: ping ${Date.now()}\n\n`);
+      } catch (_) {
+        clearInterval(heartbeat);
+      }
+    }, 25000);
+
+    req.on("close", () => {
+      clearInterval(heartbeat);
+      const set = b2bChatSseClients.get(companyId);
+      if (set) {
+        set.delete(res);
+        if (set.size === 0) b2bChatSseClients.delete(companyId);
+      }
+    });
+  });
+
+  const parseDocSafe = (raw: any): any => {
+    if (!raw) return null;
+    if (typeof raw === "string") {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return null;
+      }
+    }
+    return raw;
+  };
+
+  const resolveB2BCompanyVisualMeta = async (targetId: string) => {
+    const cid = String(targetId || "").trim();
+    if (!cid) return null;
+
+    const compDoc = await resolveB2BCompanyDoc(cid);
+    const loadSubDoc = async (subPath: string) => {
+      const local = localStore.getDoc(subPath);
+      if (local?.data) return parseDocSafe(local.data);
+      if (isPostgresAvailable) {
+        try {
+          const dbDoc = await dbQueryWithRetry(() =>
+            prisma.dbDocument.findUnique({ where: { path: subPath } })
+          );
+          if (dbDoc?.data) return parseDocSafe(dbDoc.data);
+        } catch (_) {}
+      }
+      return null;
+    };
+
+    const pickLogo = (obj: any): string => {
+      if (!obj || typeof obj !== "object") return "";
+      const cands = [
+        obj.logoUrl,
+        obj.companyLogo,
+        obj.logo,
+        obj.specificationConfig?.companyLogo,
+        obj.companyInfo?.logo,
+        obj.companyInfo?.logoUrl,
+        obj.landingPage?.logoUrl,
+        obj.landingPage?.logo,
+        obj.settings?.logoUrl,
+        obj.settings?.companyLogo
+      ];
+      for (const c of cands) {
+        if (typeof c === "string" && c.trim()) return c.trim();
+      }
+      return "";
+    };
+
+    let logoUrl = pickLogo(compDoc);
+    let city = String(
+      compDoc?.city ||
+        compDoc?.companyInfo?.city ||
+        compDoc?.settings?.production?.city ||
+        ""
+    ).trim();
+
+    if (!logoUrl || !city) {
+      const generalDoc = await loadSubDoc(`companies/${cid}/settings/general`);
+      if (!logoUrl) logoUrl = pickLogo(generalDoc);
+      if (!city) {
+        city = String(generalDoc?.companyInfo?.city || generalDoc?.city || "").trim();
+      }
+    }
+
+    if (!logoUrl) {
+      const specDoc = await loadSubDoc(`companies/${cid}/settings/specification`);
+      logoUrl = pickLogo(specDoc);
+    }
+
+    if (!city) {
+      const prodDoc = await loadSubDoc(`companies/${cid}/settings/production`);
+      city = String(prodDoc?.city || "").trim();
+    }
+
+    const rawType = String(compDoc?.type || compDoc?.companyType || "").toLowerCase();
+    const isProduction =
+      rawType.includes("производ") ||
+      rawType.includes("фабрик") ||
+      rawType === "production" ||
+      rawType === "manufacturer" ||
+      compDoc?.isProduction === true;
+
+    return {
+      id: cid,
+      name: String(compDoc?.name || compDoc?.companyName || compDoc?.companyInfo?.name || "").trim(),
+      city,
+      role: isProduction ? ("Производство" as const) : ("Салон" as const),
+      isProduction,
+      logoUrl: logoUrl || ""
+    };
+  };
+
+  app.get("/api/bitrix24/b2b-chat/partners", async (req, res) => {
+    try {
+      const companyId = String(req.query.companyId || "").trim();
+      if (!companyId) {
+        return res.status(400).json({ success: false, error: "companyId is required" });
+      }
+
+      // Load all companies from localStore + Postgres
+      const companiesById = new Map<string, any>();
+      for (const [docPath, doc] of localStore.entries()) {
+        if (docPath.startsWith("companies/") && docPath.split("/").length === 2) {
+          const id = docPath.split("/")[1];
+          const parsed = parseDocSafe(doc.data);
+          if (parsed) companiesById.set(id, { id, ...parsed });
+        }
+      }
+      if (isPostgresAvailable) {
+        try {
+          const dbComps = await dbQueryWithRetry(() =>
+            prisma.dbDocument.findMany({ where: { collection: "companies" } })
+          );
+          for (const d of dbComps) {
+            if (!companiesById.has(d.docId)) {
+              const parsed = parseDocSafe(d.data);
+              if (parsed) companiesById.set(d.docId, { id: d.docId, ...parsed });
+            }
+          }
+        } catch (_) {}
+      }
+
+      const selfComp = companiesById.get(companyId) || (await resolveB2BCompanyDoc(companyId)) || {};
+      const selfRawType = String(selfComp?.type || selfComp?.companyType || "").toLowerCase();
+      const selfIsProduction =
+        selfRawType.includes("производ") ||
+        selfRawType.includes("фабрик") ||
+        selfRawType === "production" ||
+        selfRawType === "manufacturer" ||
+        selfComp?.isProduction === true;
+
+      const partnerIds = new Set<string>();
+      const fallbackPartnerNames = new Map<string, string>();
+      const addPartnerId = (rawId: any, fallbackName?: string) => {
+        const clean = String(rawId || "").trim();
+        if (!clean || clean === companyId || clean === "system" || clean === "default" || clean === "partner_default") return;
+        partnerIds.add(clean);
+        if (fallbackName && !fallbackPartnerNames.has(clean)) {
+          fallbackPartnerNames.set(clean, String(fallbackName).trim());
+        }
+      };
+
+      // 1. Discover connected partners from company links
+      if (selfIsProduction) {
+        for (const [cid, c] of companiesById.entries()) {
+          if (cid === companyId || c.isBlocked) continue;
+          if (
+            String(c.manufacturerId || "") === companyId ||
+            String(c.contractConfig?.productionId || "") === companyId
+          ) {
+            addPartnerId(cid, c.name);
+          }
+        }
+      } else {
+        addPartnerId(selfComp?.manufacturerId, selfComp?.manufacturerName);
+        addPartnerId(selfComp?.contractConfig?.productionId);
+        // Also check settings/production for salon's selected productionId
+        const prodSettingsLocal = localStore.getDoc(`companies/${companyId}/settings/production`);
+        const prodSettings = parseDocSafe(prodSettingsLocal?.data);
+        if (prodSettings?.productionId) {
+          addPartnerId(prodSettings.productionId);
+        }
+      }
+
+      // 2. Discover partners & unread/thread counts from existing chat threads
+      const threadMap = await loadAllB2BChatThreads();
+      const partnerThreadStats = new Map<string, { threadCount: number; unreadCount: number; lastMessageAt: string }>();
+
+      for (const thread of threadMap.values()) {
+        const participants: string[] = Array.isArray(thread.participants) ? thread.participants.map(String) : [];
+        const isMember =
+          participants.includes(companyId) ||
+          String(thread.salonCompanyId || "") === companyId ||
+          String(thread.productionCompanyId || "") === companyId ||
+          String(thread.lastSenderCompanyId || "") === companyId;
+        if (!isMember) continue;
+
+        const isMeProd =
+          selfIsProduction ||
+          (thread.productionCompanyId === companyId && thread.salonCompanyId !== companyId);
+        const pid = String(isMeProd ? thread.salonCompanyId || "" : thread.productionCompanyId || "").trim();
+        const pname = String(isMeProd ? thread.salonCompanyName || "" : thread.productionCompanyName || "").trim();
+        if (!pid || pid === companyId) continue;
+
+        addPartnerId(pid, pname);
+        const cur = partnerThreadStats.get(pid) || { threadCount: 0, unreadCount: 0, lastMessageAt: "" };
+        cur.threadCount += 1;
+        cur.unreadCount += Number(thread.unreadByCompany?.[companyId] || 0);
+        if (thread.lastMessageAt && (!cur.lastMessageAt || thread.lastMessageAt > cur.lastMessageAt)) {
+          cur.lastMessageAt = thread.lastMessageAt;
+        }
+        partnerThreadStats.set(pid, cur);
+      }
+
+      // 3. Scan orders (sets, partner_sets, projects, partner_projects) to discover partners & compute live order stats
+      type OrderStatBucket = {
+        seenKeys: Set<string>;
+        totalOrders: number;
+        inWorkOrders: number;
+        completedOrders: number;
+        totalRevenue: number;
+        lastOrderAt: string;
+      };
+      const orderStatsByPartner = new Map<string, OrderStatBucket>();
+      const getBucket = (pid: string): OrderStatBucket => {
+        let b = orderStatsByPartner.get(pid);
+        if (!b) {
+          b = { seenKeys: new Set(), totalOrders: 0, inWorkOrders: 0, completedOrders: 0, totalRevenue: 0, lastOrderAt: "" };
+          orderStatsByPartner.set(pid, b);
+        }
+        return b;
+      };
+
+      const isCompletedStatus = (st: string) =>
+        /(сдан|заверш|выполн|отгруж|готов|архив|closed|done|completed|won|delivered|shipped)/i.test(st);
+      const isCancelledStatus = (st: string) =>
+        /(отмен|отказ|удален|cancel|reject|lose|lost)/i.test(st);
+
+      const recordOrderForPartner = (pid: string, docId: string, item: any) => {
+        if (!pid || pid === companyId) return;
+        const bucket = getBucket(pid);
+        const dedupeKey = String(item.sourceSetId || item.sourceProjectId || item.setId || item.id || docId);
+        if (bucket.seenKeys.has(dedupeKey)) return;
+        bucket.seenKeys.add(dedupeKey);
+
+        const rawStatus = String(
+          item.partnerStatus || item.productionStatus || item.status || item.stage || item.data?.status || ""
+        ).trim();
+        if (isCancelledStatus(rawStatus)) return;
+
+        bucket.totalOrders += 1;
+        if (isCompletedStatus(rawStatus)) {
+          bucket.completedOrders += 1;
+        } else {
+          bucket.inWorkOrders += 1;
+        }
+
+        const price = Number(
+          item.productionPrice ||
+            item.partnerPrice ||
+            item.totalPrice ||
+            item.price ||
+            item.totalCost ||
+            item.data?.totalPrice ||
+            0
+        );
+        if (Number.isFinite(price) && price > 0) {
+          bucket.totalRevenue += price;
+        }
+
+        const ts = String(item.updatedAt || item.createdAt || item.date || "");
+        if (ts && (!bucket.lastOrderAt || ts > bucket.lastOrderAt)) {
+          bucket.lastOrderAt = ts;
+        }
+      };
+
+      const scanPrefix = `companies/${companyId}/`;
+      for (const [docPath, doc] of localStore.entries()) {
+        if (!docPath.startsWith(scanPrefix)) continue;
+        const parts = docPath.split("/");
+        if (parts.length !== 4) continue;
+        const colName = parts[2];
+        const docId = parts[3];
+        if (!["partner_sets", "partner_projects", "sets", "projects"].includes(colName)) continue;
+
+        const item = parseDocSafe(doc.data);
+        if (!item || typeof item !== "object") continue;
+
+        if (selfIsProduction) {
+          if (colName === "partner_sets" || colName === "partner_projects" || item.originalSalonId || item.sourceCompanyId) {
+            const pid = String(item.originalSalonId || item.sourceCompanyId || item.salonCompanyId || "").trim();
+            if (pid && pid !== companyId) {
+              addPartnerId(pid, item.originalSalonName || item.salonCompanyName);
+              recordOrderForPartner(pid, docId, item);
+            }
+          }
+        } else {
+          const pid = String(
+            item.targetManufacturerId ||
+              item.manufacturerId ||
+              item.productionCompanyId ||
+              (item.sentToProduction ? selfComp?.manufacturerId : "") ||
+              ""
+          ).trim();
+          if (pid && pid !== companyId) {
+            addPartnerId(pid, item.targetManufacturerName || item.manufacturerName);
+            recordOrderForPartner(pid, docId, item);
+          }
+        }
+      }
+
+      // Build final partner list with logos & stats
+      const partners = await Promise.all(
+        Array.from(partnerIds).map(async (pid) => {
+          const meta = await resolveB2BCompanyVisualMeta(pid);
+          const tStats = partnerThreadStats.get(pid) || { threadCount: 0, unreadCount: 0, lastMessageAt: "" };
+          const oStats = orderStatsByPartner.get(pid);
+          const pair = [companyId, pid].sort();
+          const generalThreadId = `general__${pair[0]}__${pair[1]}`;
+
+          return {
+            id: pid,
+            name: meta?.name || fallbackPartnerNames.get(pid) || `Компания ${pid.slice(0, 6)}`,
+            city: meta?.city || "",
+            role: meta?.role || (selfIsProduction ? "Салон" : "Производство"),
+            logoUrl: meta?.logoUrl || "",
+            threadCount: tStats.threadCount,
+            unreadCount: tStats.unreadCount,
+            lastMessageAt: tStats.lastMessageAt,
+            generalThreadId,
+            stats: {
+              totalOrders: oStats?.totalOrders || 0,
+              inWorkOrders: oStats?.inWorkOrders || 0,
+              completedOrders: oStats?.completedOrders || 0,
+              totalRevenue: Math.round(oStats?.totalRevenue || 0),
+              lastOrderAt: oStats?.lastOrderAt || ""
+            }
+          };
+        })
+      );
+
+      partners.sort((a, b) => {
+        if (b.unreadCount !== a.unreadCount) return b.unreadCount - a.unreadCount;
+        if (b.lastMessageAt !== a.lastMessageAt) return (b.lastMessageAt || "").localeCompare(a.lastMessageAt || "");
+        if (b.stats.totalOrders !== a.stats.totalOrders) return b.stats.totalOrders - a.stats.totalOrders;
+        return a.name.localeCompare(b.name, "ru");
+      });
+
+      res.json({ success: true, partners });
+    } catch (e: any) {
+      console.error("Error fetching b2b chat partners:", e);
+      res.status(500).json({ success: false, error: e.message || String(e) });
+    }
+  });
+
+  app.get("/api/bitrix24/b2b-chat/threads", async (req, res) => {
+    try {
+      const companyId = String(req.query.companyId || "").trim();
+      const dealIdParam = String(req.query.dealId || "").trim().replace(/^b24_deal_/, "");
+      if (!companyId) {
+        return res.status(400).json({ success: false, error: "companyId is required" });
+      }
+
+      const threadMap = await loadAllB2BChatThreads();
+      const companyThreads: any[] = [];
+      let totalUnread = 0;
+      let dealUnreadCount = 0;
+
+      const metaCache = new Map<string, Awaited<ReturnType<typeof resolveB2BCompanyVisualMeta>>>();
+      const getMetaCached = async (cid?: string) => {
+        const clean = String(cid || "").trim();
+        if (!clean) return null;
+        if (!metaCache.has(clean)) {
+          metaCache.set(clean, await resolveB2BCompanyVisualMeta(clean));
+        }
+        return metaCache.get(clean) || null;
+      };
+
+      for (const thread of threadMap.values()) {
+        const participants: string[] = Array.isArray(thread.participants) ? thread.participants.map(String) : [];
+        const isMember =
+          participants.includes(companyId) ||
+          String(thread.salonCompanyId || "") === companyId ||
+          String(thread.productionCompanyId || "") === companyId ||
+          String(thread.lastSenderCompanyId || "") === companyId;
+
+        if (!isMember) continue;
+
+        const unread = Number(thread.unreadByCompany?.[companyId] || 0);
+        totalUnread += unread;
+
+        if (dealIdParam) {
+          const dealIds: string[] = Array.isArray(thread.dealIds) ? thread.dealIds.map(String) : [];
+          const aliases: string[] = Array.isArray(thread.aliases) ? thread.aliases.map(String) : [];
+          const matchesDeal =
+            dealIds.includes(dealIdParam) ||
+            aliases.includes(dealIdParam) ||
+            aliases.includes(`b24_deal_${dealIdParam}`) ||
+            String(thread.salonDealId || "") === dealIdParam ||
+            String(thread.productionDealId || "") === dealIdParam ||
+            String(thread.orderId || "") === dealIdParam ||
+            String(thread.orderId || "") === `b24_deal_${dealIdParam}`;
+          if (matchesDeal) {
+            dealUnreadCount += unread;
+          }
+        }
+
+        const [salonMeta, prodMeta] = await Promise.all([
+          getMetaCached(thread.salonCompanyId),
+          getMetaCached(thread.productionCompanyId)
+        ]);
+
+        const isGeneral = Boolean(thread.isGeneral || String(thread.orderId || "").startsWith("general__"));
+
+        companyThreads.push({
+          ...thread,
+          isGeneral,
+          salonCompanyName: salonMeta?.name || thread.salonCompanyName,
+          productionCompanyName: prodMeta?.name || thread.productionCompanyName,
+          salonCompanyLogo: salonMeta?.logoUrl || thread.salonCompanyLogo || "",
+          productionCompanyLogo: prodMeta?.logoUrl || thread.productionCompanyLogo || "",
+          unreadCount: unread
+        });
+      }
+
+      companyThreads.sort(
+        (a, b) => new Date(b.lastMessageAt || 0).getTime() - new Date(a.lastMessageAt || 0).getTime()
+      );
+
+      res.json({
+        success: true,
+        threads: companyThreads,
+        totalUnread,
+        dealUnreadCount
+      });
+    } catch (e: any) {
+      console.error("Error fetching b2b chat threads:", e);
+      res.status(500).json({ success: false, error: e.message || String(e) });
+    }
+  });
+
+  app.post("/api/bitrix24/b2b-chat/mark-read", async (req, res) => {
+    try {
+      const { companyId, threadId, orderId, dealId } = req.body || {};
+      const cleanCompanyId = String(companyId || "").trim();
+      if (!cleanCompanyId) {
+        return res.status(400).json({ success: false, error: "companyId is required" });
+      }
+
+      const matchKeys = new Set<string>();
+      if (threadId) matchKeys.add(String(threadId).trim());
+      if (orderId) {
+        const s = String(orderId).trim();
+        matchKeys.add(s);
+        if (s.startsWith("b24_deal_")) matchKeys.add(s.replace(/^b24_deal_/, ""));
+        else if (/^\d+$/.test(s)) matchKeys.add(`b24_deal_${s}`);
+      }
+      if (dealId) {
+        const d = String(dealId).trim().replace(/^b24_deal_/, "");
+        if (d) {
+          matchKeys.add(d);
+          matchKeys.add(`b24_deal_${d}`);
+        }
+      }
+
+      const threadMap = await loadAllB2BChatThreads();
+      const updatedThreadIds: string[] = [];
+      const notifyCompanies = new Set<string>([cleanCompanyId]);
+      const nowIso = new Date().toISOString();
+
+      for (const thread of threadMap.values()) {
+        const aliases: string[] = Array.isArray(thread.aliases) ? thread.aliases.map(String) : [];
+        const dealIds: string[] = Array.isArray(thread.dealIds) ? thread.dealIds.map(String) : [];
+        const isTarget =
+          matchKeys.has(String(thread.id)) ||
+          matchKeys.has(String(thread.orderId || "")) ||
+          aliases.some((a) => matchKeys.has(a)) ||
+          dealIds.some((d) => matchKeys.has(d));
+
+        if (!isTarget) continue;
+
+        const prevUnread = Number(thread.unreadByCompany?.[cleanCompanyId] || 0);
+        const prevReadAt = thread.lastReadAtByCompany?.[cleanCompanyId] || "";
+        const lastMsgAt = thread.lastMessageAt || "";
+        const needsReadTimestampUpdate = !prevReadAt || (lastMsgAt && new Date(lastMsgAt).getTime() > new Date(prevReadAt).getTime());
+
+        if (prevUnread > 0 || needsReadTimestampUpdate) {
+          const updated = {
+            ...thread,
+            unreadByCompany: {
+              ...(thread.unreadByCompany || {}),
+              [cleanCompanyId]: 0
+            },
+            lastReadAtByCompany: {
+              ...(thread.lastReadAtByCompany || {}),
+              [cleanCompanyId]: nowIso
+            },
+            updatedAt: nowIso
+          };
+          await saveB2BChatThread(updated);
+          updatedThreadIds.push(String(thread.id));
+          if (Array.isArray(thread.participants)) {
+            thread.participants.forEach((p: string) => p && notifyCompanies.add(String(p)));
+          }
+        }
+      }
+
+      if (updatedThreadIds.length > 0) {
+        broadcastB2BChatEvent(Array.from(notifyCompanies), "chat:read", {
+          companyId: cleanCompanyId,
+          threadIds: updatedThreadIds,
+          readAt: nowIso
+        });
+      }
+
+      res.json({ success: true, updatedThreadIds, readAt: nowIso });
+    } catch (e: any) {
+      console.error("Error marking b2b chat as read:", e);
+      res.status(500).json({ success: false, error: e.message || String(e) });
+    }
+  });
+
   app.get("/api/bitrix24/b2b-chat/messages", async (req, res) => {
     try {
       const { orderId, dealId } = req.query;
@@ -11380,15 +12970,13 @@ function transliterate(str: string): string {
       // Check all related docs in localStore and Postgres (sets, partner_sets, projects, partner_projects)
       const inspectDocs = async (key: string) => {
         const foundData: any[] = [];
-        // 1. Check localStore
         for (const [path, doc] of localStore.entries()) {
           if (path.endsWith(`/${key}`) || path.includes(`/${key}/`)) {
             try {
-              foundData.push(typeof doc.data === 'string' ? JSON.parse(doc.data) : doc.data);
+              foundData.push(typeof doc.data === "string" ? JSON.parse(doc.data) : doc.data);
             } catch (_) {}
           }
         }
-        // 2. Check Postgres if available
         if (isPostgresAvailable) {
           try {
             const dbDocs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
@@ -11401,7 +12989,7 @@ function transliterate(str: string): string {
             }));
             for (const d of dbDocs) {
               try {
-                foundData.push(typeof d.data === 'string' ? JSON.parse(d.data) : d.data);
+                foundData.push(typeof d.data === "string" ? JSON.parse(d.data) : d.data);
               } catch (_) {}
             }
           } catch (_) {}
@@ -11422,36 +13010,30 @@ function transliterate(str: string): string {
             idVariants.add(String(item.b24DealId));
             idVariants.add(`b24_deal_${item.b24DealId}`);
           }
-          if (item.setId) {
-            idVariants.add(String(item.setId));
-          }
-          if (item.data?.setId) {
-            idVariants.add(String(item.data.setId));
-          }
-          if (item.sourceProjectId) {
-            idVariants.add(String(item.sourceProjectId));
-          }
+          if (item.setId) idVariants.add(String(item.setId));
+          if (item.data?.setId) idVariants.add(String(item.data.setId));
+          if (item.sourceProjectId) idVariants.add(String(item.sourceProjectId));
           if (Array.isArray(item.projectIds)) {
             item.projectIds.forEach((pid: string) => idVariants.add(String(pid)));
           }
           if (Array.isArray(item.subProjects)) {
             item.subProjects.forEach((sp: any) => sp.id && idVariants.add(String(sp.id)));
           }
-          if (item.contractNumber) {
-            idVariants.add(String(item.contractNumber));
+          if (item.contractNumber) idVariants.add(String(item.contractNumber));
+          if (Array.isArray(item.aliases)) {
+            item.aliases.forEach((a: string) => a && idVariants.add(String(a)));
           }
         }
       }
 
-      const collections = Array.from(idVariants).map(v => `b2b_order_chats/${v}/messages`);
+      const collections = Array.from(idVariants).map((v) => `b2b_order_chats/${v}/messages`);
       const messageMap = new Map<string, any>();
 
-      // 1. Read from localStore
       for (const coll of collections) {
         const localList = localStore.getCollection(coll);
         for (const d of localList) {
           try {
-            const msg = typeof d.data === 'string' ? JSON.parse(d.data) : d.data;
+            const msg = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
             if (msg && msg.id && !messageMap.has(msg.id)) {
               messageMap.set(msg.id, msg);
             }
@@ -11459,7 +13041,6 @@ function transliterate(str: string): string {
         }
       }
 
-      // 2. Read from Prisma
       if (isPostgresAvailable) {
         try {
           const messagesDocs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
@@ -11477,11 +13058,208 @@ function transliterate(str: string): string {
       }
 
       const messages = Array.from(messageMap.values())
+        .filter((m) => !m.deleted)
         .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
 
-      res.json({ success: true, messages });
+      // Look up matching thread for read receipts (lastReadAtByCompany)
+      let lastReadAtByCompany: Record<string, string> = {};
+      try {
+        const threadMap = await loadAllB2BChatThreads();
+        for (const t of threadMap.values()) {
+          const tAliases: string[] = Array.isArray(t.aliases) ? t.aliases.map(String) : [];
+          if (
+            idVariants.has(String(t.id)) ||
+            idVariants.has(String(t.orderId || "")) ||
+            tAliases.some((a) => idVariants.has(a))
+          ) {
+            lastReadAtByCompany = t.lastReadAtByCompany || {};
+            break;
+          }
+        }
+      } catch (_) {}
+
+      res.json({ success: true, messages, lastReadAtByCompany });
     } catch (e: any) {
       console.error("Error fetching b2b chat messages:", e);
+      res.status(500).json({ success: false, error: e.message || String(e) });
+    }
+  });
+
+  app.patch("/api/bitrix24/b2b-chat/messages/:messageId", async (req, res) => {
+    try {
+      const { messageId } = req.params;
+      const { senderCompanyId, text } = req.body || {};
+      const cleanText = String(text || "").trim();
+      const cleanSenderId = String(senderCompanyId || "").trim();
+
+      if (!messageId || !cleanText || !cleanSenderId) {
+        return res.status(400).json({ success: false, error: "messageId, senderCompanyId, and text are required" });
+      }
+
+      const nowIso = new Date().toISOString();
+      let updatedMessage: any = null;
+      const touchedAliases = new Set<string>();
+
+      for (const [path, doc] of localStore.entries()) {
+        if (!path.startsWith("b2b_order_chats/") || !path.endsWith(`/messages/${messageId}`)) continue;
+        try {
+          const msg = typeof doc.data === "string" ? JSON.parse(doc.data) : doc.data;
+          if (!msg || String(msg.senderCompanyId) !== cleanSenderId) continue;
+          const nextMsg = { ...msg, text: cleanText, editedAt: nowIso };
+          const nextJson = JSON.stringify(nextMsg);
+          const coll = path.substring(0, path.lastIndexOf("/"));
+          localStore.setDoc(path, coll, messageId, nextJson, true, false);
+          updatedMessage = nextMsg;
+          const parts = path.split("/");
+          if (parts[1]) touchedAliases.add(parts[1]);
+
+          if (isPostgresAvailable) {
+            dbQueryWithRetry(() => prisma.dbDocument.upsert({
+              where: { path },
+              create: { path, collection: coll, docId: messageId, data: nextJson },
+              update: { data: nextJson }
+            })).catch(() => {});
+          }
+        } catch (_) {}
+      }
+
+      if (isPostgresAvailable && !updatedMessage) {
+        try {
+          const dbDocs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
+            where: { docId: messageId, collection: { startsWith: "b2b_order_chats/" } }
+          }));
+          for (const d of dbDocs) {
+            try {
+              const msg = JSON.parse(d.data);
+              if (!msg || String(msg.senderCompanyId) !== cleanSenderId) continue;
+              const nextMsg = { ...msg, text: cleanText, editedAt: nowIso };
+              const nextJson = JSON.stringify(nextMsg);
+              localStore.setDoc(d.path, d.collection, messageId, nextJson, true, false);
+              updatedMessage = nextMsg;
+              const parts = d.path.split("/");
+              if (parts[1]) touchedAliases.add(parts[1]);
+              await dbQueryWithRetry(() => prisma.dbDocument.update({
+                where: { path: d.path },
+                data: { data: nextJson }
+              }));
+            } catch (_) {}
+          }
+        } catch (_) {}
+      }
+
+      if (!updatedMessage) {
+        return res.status(404).json({ success: false, error: "Message not found or permission denied" });
+      }
+
+      const notifyCompanies = new Set<string>([cleanSenderId]);
+      const threadMap = await loadAllB2BChatThreads();
+      for (const t of threadMap.values()) {
+        const tAliases: string[] = Array.isArray(t.aliases) ? t.aliases.map(String) : [];
+        const matches =
+          touchedAliases.has(String(t.id)) ||
+          touchedAliases.has(String(t.orderId || "")) ||
+          tAliases.some((a) => touchedAliases.has(a));
+        if (!matches) continue;
+        if (Array.isArray(t.participants)) {
+          t.participants.forEach((p: string) => p && notifyCompanies.add(String(p)));
+        }
+        if (t.lastMessageAt === updatedMessage.createdAt) {
+          await saveB2BChatThread({
+            ...t,
+            lastMessage: cleanText.length > 160 ? cleanText.substring(0, 157) + "..." : cleanText,
+            updatedAt: nowIso
+          });
+        }
+      }
+
+      broadcastB2BChatEvent(Array.from(notifyCompanies), "chat:edit", {
+        message: updatedMessage,
+        aliases: Array.from(touchedAliases)
+      });
+
+      res.json({ success: true, message: updatedMessage });
+    } catch (e: any) {
+      console.error("Error editing b2b chat message:", e);
+      res.status(500).json({ success: false, error: e.message || String(e) });
+    }
+  });
+
+  app.delete("/api/bitrix24/b2b-chat/messages/:messageId", async (req, res) => {
+    try {
+      const { messageId } = req.params;
+      const cleanSenderId = String(req.query.senderCompanyId || req.body?.senderCompanyId || "").trim();
+
+      if (!messageId || !cleanSenderId) {
+        return res.status(400).json({ success: false, error: "messageId and senderCompanyId are required" });
+      }
+
+      let deletedAny = false;
+      const touchedAliases = new Set<string>();
+      const pathsToRemove: string[] = [];
+
+      for (const [path, doc] of localStore.entries()) {
+        if (!path.startsWith("b2b_order_chats/") || !path.endsWith(`/messages/${messageId}`)) continue;
+        try {
+          const msg = typeof doc.data === "string" ? JSON.parse(doc.data) : doc.data;
+          if (!msg || String(msg.senderCompanyId) !== cleanSenderId) continue;
+          pathsToRemove.push(path);
+          const parts = path.split("/");
+          if (parts[1]) touchedAliases.add(parts[1]);
+          deletedAny = true;
+        } catch (_) {}
+      }
+
+      for (const path of pathsToRemove) {
+        const coll = path.substring(0, path.lastIndexOf("/"));
+        localStore.setDoc(path, coll, messageId, JSON.stringify({ id: messageId, deleted: true }), true, false);
+        if (isPostgresAvailable) {
+          dbQueryWithRetry(() => prisma.dbDocument.deleteMany({ where: { path } })).catch(() => {});
+        }
+      }
+
+      if (isPostgresAvailable && !deletedAny) {
+        try {
+          const dbDocs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
+            where: { docId: messageId, collection: { startsWith: "b2b_order_chats/" } }
+          }));
+          for (const d of dbDocs) {
+            try {
+              const msg = JSON.parse(d.data);
+              if (!msg || String(msg.senderCompanyId) !== cleanSenderId) continue;
+              const parts = d.path.split("/");
+              if (parts[1]) touchedAliases.add(parts[1]);
+              deletedAny = true;
+              await dbQueryWithRetry(() => prisma.dbDocument.delete({ where: { path: d.path } }));
+            } catch (_) {}
+          }
+        } catch (_) {}
+      }
+
+      if (!deletedAny) {
+        return res.status(404).json({ success: false, error: "Message not found or permission denied" });
+      }
+
+      const notifyCompanies = new Set<string>([cleanSenderId]);
+      const threadMap = await loadAllB2BChatThreads();
+      for (const t of threadMap.values()) {
+        const tAliases: string[] = Array.isArray(t.aliases) ? t.aliases.map(String) : [];
+        const matches =
+          touchedAliases.has(String(t.id)) ||
+          touchedAliases.has(String(t.orderId || "")) ||
+          tAliases.some((a) => touchedAliases.has(a));
+        if (matches && Array.isArray(t.participants)) {
+          t.participants.forEach((p: string) => p && notifyCompanies.add(String(p)));
+        }
+      }
+
+      broadcastB2BChatEvent(Array.from(notifyCompanies), "chat:delete", {
+        messageId,
+        aliases: Array.from(touchedAliases)
+      });
+
+      res.json({ success: true, messageId });
+    } catch (e: any) {
+      console.error("Error deleting b2b chat message:", e);
       res.status(500).json({ success: false, error: e.message || String(e) });
     }
   });
@@ -11496,67 +13274,155 @@ function transliterate(str: string): string {
         senderType = "salon", // 'salon' | 'production'
         senderUserName = "Сотрудник",
         senderUserPhone,
-        text,
+        text = "",
         attachments = [],
+        replyTo = null,
         targetCompanyId,
+        targetCompanyName,
         targetDealId,
         currentDealId,
         dealId
       } = req.body;
 
-      if (!orderId || !text) {
-        return res.status(400).json({ success: false, error: "orderId and text are required" });
+      const cleanText = String(text || "").trim();
+      const safeAttachments = Array.isArray(attachments) ? attachments : [];
+      const safeReplyTo =
+        replyTo && typeof replyTo === "object" && replyTo.id
+          ? {
+              id: String(replyTo.id),
+              senderUserName: String(replyTo.senderUserName || "Сотрудник"),
+              senderCompanyName: String(replyTo.senderCompanyName || ""),
+              text: String(replyTo.text || "").slice(0, 140)
+            }
+          : null;
+
+      if (!orderId || (!cleanText && safeAttachments.length === 0)) {
+        return res.status(400).json({ success: false, error: "orderId and text or attachments are required" });
       }
 
+      const cleanSenderCompanyId = String(senderCompanyId || "").trim();
       const messageId = `msg_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const nowIso = new Date().toISOString();
       const messageDoc = {
         id: messageId,
-        orderId,
-        senderCompanyId,
+        orderId: String(orderId).trim(),
+        senderCompanyId: cleanSenderCompanyId,
         senderCompanyName,
         senderType,
         senderUserName,
         senderUserPhone,
-        text,
-        attachments,
-        createdAt: new Date().toISOString()
+        text: cleanText,
+        attachments: safeAttachments,
+        replyTo: safeReplyTo,
+        createdAt: nowIso
       };
 
-      // Collect all alias identifiers in the cluster so both sides see every message
+      // Collect all alias identifiers & discover partner metadata from linked documents
       const idVariants = new Set<string>();
+      const dealIdsSet = new Set<string>();
       const s = String(orderId).trim();
       idVariants.add(s);
       if (s.startsWith("b24_deal_")) {
-        idVariants.add(s.replace(/^b24_deal_/, ""));
+        const bare = s.replace(/^b24_deal_/, "");
+        idVariants.add(bare);
+        if (/^\d+$/.test(bare)) dealIdsSet.add(bare);
       } else if (/^\d+$/.test(s)) {
         idVariants.add(`b24_deal_${s}`);
-      }
-      const linkedDeal = dealId || currentDealId || targetDealId;
-      if (linkedDeal) {
-        const d = String(linkedDeal).trim();
-        idVariants.add(d);
-        idVariants.add(`b24_deal_${d}`);
-        idVariants.add(d.replace(/^b24_deal_/, ""));
+        dealIdsSet.add(s);
       }
 
-      // Also inspect related docs from localStore and DB
-      for (const [path, doc] of localStore.entries()) {
-        if (path.endsWith(`/${s}`) || path.includes(`/${s}/`)) {
-          try {
-            const item = typeof doc.data === 'string' ? JSON.parse(doc.data) : doc.data;
-            if (item) {
-              if (item.bitrix24DealId) idVariants.add(String(item.bitrix24DealId));
-              if (item.b24DealId) idVariants.add(String(item.b24DealId));
-              if (item.setId) idVariants.add(String(item.setId));
-              if (item.data?.setId) idVariants.add(String(item.data.setId));
-              if (item.sourceProjectId) idVariants.add(String(item.sourceProjectId));
-              if (Array.isArray(item.projectIds)) item.projectIds.forEach((pid: string) => idVariants.add(String(pid)));
+      const registerDealId = (val: any) => {
+        if (val === null || val === undefined) return;
+        const d = String(val).trim().replace(/^b24_deal_/, "");
+        if (!d) return;
+        idVariants.add(d);
+        idVariants.add(`b24_deal_${d}`);
+        if (/^\d+$/.test(d)) dealIdsSet.add(d);
+      };
+      registerDealId(dealId);
+      registerDealId(currentDealId);
+      registerDealId(targetDealId);
+
+      let resolvedTargetCompanyId =
+        targetCompanyId && targetCompanyId !== "partner_default" && targetCompanyId !== "default"
+          ? String(targetCompanyId).trim()
+          : "";
+      let resolvedTargetCompanyName = targetCompanyName ? String(targetCompanyName).trim() : "";
+      let resolvedTargetDealId = targetDealId ? String(targetDealId).trim().replace(/^b24_deal_/, "") : "";
+      let resolvedOrderName = orderName ? String(orderName).trim() : "";
+
+      const inspectItemForLinks = (item: any) => {
+        if (!item || typeof item !== "object") return;
+        if (item.bitrix24DealId) registerDealId(item.bitrix24DealId);
+        if (item.b24DealId) registerDealId(item.b24DealId);
+        if (item.productionDealId) registerDealId(item.productionDealId);
+        if (item.salonDealId) registerDealId(item.salonDealId);
+        if (item.setId) idVariants.add(String(item.setId));
+        if (item.data?.setId) idVariants.add(String(item.data.setId));
+        if (item.sourceProjectId) idVariants.add(String(item.sourceProjectId));
+        if (Array.isArray(item.projectIds)) item.projectIds.forEach((pid: string) => pid && idVariants.add(String(pid)));
+        if (!resolvedOrderName && item.name) resolvedOrderName = String(item.name);
+
+        if (!resolvedTargetCompanyId) {
+          if (senderType === "production") {
+            const candidate = item.originalSalonId || item.sourceCompanyId || item.salonCompanyId || item.partnerCompanyId;
+            if (candidate && String(candidate) !== cleanSenderCompanyId) {
+              resolvedTargetCompanyId = String(candidate).trim();
             }
+          } else {
+            const candidate = item.targetManufacturerId || item.manufacturerId || item.productionCompanyId || item.partnerCompanyId;
+            if (candidate && String(candidate) !== cleanSenderCompanyId && candidate !== "partner_default") {
+              resolvedTargetCompanyId = String(candidate).trim();
+            }
+          }
+        }
+        if (!resolvedTargetCompanyName) {
+          if (senderType === "production") {
+            resolvedTargetCompanyName = item.originalSalonName || item.salonCompanyName || item.partnerCompanyName || "";
+          } else {
+            resolvedTargetCompanyName = item.targetManufacturerName || item.manufacturerName || item.productionCompanyName || item.partnerCompanyName || "";
+          }
+        }
+        if (!resolvedTargetDealId) {
+          const candidateDeal =
+            senderType === "production"
+              ? (item.salonDealId || item.originalDealId || item.bitrix24DealId || item.b24DealId)
+              : (item.productionDealId || item.partnerDealId || item.bitrix24DealId || item.b24DealId);
+          if (candidateDeal) {
+            resolvedTargetDealId = String(candidateDeal).trim().replace(/^b24_deal_/, "");
+          }
+        }
+      };
+
+      // Inspect related docs from localStore
+      for (const [path, doc] of localStore.entries()) {
+        if (path.endsWith(`/${s}`) || path.includes(`/${s}/`) || (currentDealId && path.includes(`b24_deal_${currentDealId}`))) {
+          try {
+            const item = typeof doc.data === "string" ? JSON.parse(doc.data) : doc.data;
+            inspectItemForLinks(item);
           } catch (_) {}
         }
       }
 
-      // Save to all alias collections in both localStore and DB
+      // If still no targetCompanyId and sender is a salon, check sender's linked manufacturerId in company profile
+      if (!resolvedTargetCompanyId && senderType !== "production" && cleanSenderCompanyId) {
+        const senderComp = await resolveB2BCompanyDoc(cleanSenderCompanyId);
+        const linkedMfg =
+          senderComp?.manufacturerId ||
+          senderComp?.contractConfig?.productionId ||
+          senderComp?.linkedManufacturerId;
+        if (linkedMfg && String(linkedMfg) !== cleanSenderCompanyId) {
+          resolvedTargetCompanyId = String(linkedMfg).trim();
+        }
+      }
+
+      // Resolve partner company profile for name and Bitrix24 webhook/domain
+      const targetCompData = resolvedTargetCompanyId ? await resolveB2BCompanyDoc(resolvedTargetCompanyId) : null;
+      if (targetCompData?.name && (!resolvedTargetCompanyName || resolvedTargetCompanyName === "Партнер" || resolvedTargetCompanyName === "Мебельная Фабрика")) {
+        resolvedTargetCompanyName = targetCompData.name;
+      }
+
+      // Save message to all alias collections in both localStore and Postgres
       const msgJson = JSON.stringify(messageDoc);
       for (const v of idVariants) {
         const coll = `b2b_order_chats/${v}/messages`;
@@ -11579,33 +13445,149 @@ function transliterate(str: string): string {
         }
       }
 
-      // 2. Dispatch cross-portal notification to the other party's Bitrix24 portal
-      let notificationSent = false;
-      let targetWebhookUrl: string | null = null;
-      let targetManagerId: any = null;
-
-      if (targetCompanyId) {
-        try {
-          const compDoc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({
-            where: { path: `companies/${targetCompanyId}` }
-          }));
-          if (compDoc) {
-            const compData = JSON.parse(compDoc.data);
-            targetWebhookUrl = compData.bitrix24?.webhookUrl || null;
-          }
-        } catch (_) {}
+      // Update or create unified persistent thread metadata in b2b_chat_threads
+      const existingThreads = await loadAllB2BChatThreads();
+      let matchedThread: any = null;
+      for (const t of existingThreads.values()) {
+        const tAliases: string[] = Array.isArray(t.aliases) ? t.aliases.map(String) : [];
+        if (
+          idVariants.has(String(t.id)) ||
+          idVariants.has(String(t.orderId || "")) ||
+          tAliases.some((a) => idVariants.has(a))
+        ) {
+          matchedThread = t;
+          break;
+        }
       }
+
+      const canonicalThreadId = matchedThread?.id || s;
+      const mergedAliases = Array.from(new Set([...(matchedThread?.aliases || []), ...Array.from(idVariants)]));
+      const mergedDealIds = Array.from(new Set([...(matchedThread?.dealIds || []), ...Array.from(dealIdsSet)]));
+      const mergedParticipants = Array.from(
+        new Set(
+          [
+            ...(matchedThread?.participants || []),
+            cleanSenderCompanyId,
+            resolvedTargetCompanyId
+          ].filter(Boolean)
+        )
+      );
+
+      const prevUnreadMap = { ...(matchedThread?.unreadByCompany || {}) };
+      if (cleanSenderCompanyId) {
+        prevUnreadMap[cleanSenderCompanyId] = 0;
+      }
+      if (resolvedTargetCompanyId && resolvedTargetCompanyId !== cleanSenderCompanyId) {
+        prevUnreadMap[resolvedTargetCompanyId] = Number(prevUnreadMap[resolvedTargetCompanyId] || 0) + 1;
+      }
+
+      const salonCompanyId =
+        senderType === "salon"
+          ? cleanSenderCompanyId
+          : (resolvedTargetCompanyId || matchedThread?.salonCompanyId || "");
+      const salonCompanyName =
+        senderType === "salon"
+          ? senderCompanyName
+          : (resolvedTargetCompanyName || matchedThread?.salonCompanyName || "Салон");
+      const productionCompanyId =
+        senderType === "production"
+          ? cleanSenderCompanyId
+          : (resolvedTargetCompanyId || matchedThread?.productionCompanyId || "");
+      const productionCompanyName =
+        senderType === "production"
+          ? senderCompanyName
+          : (resolvedTargetCompanyName || matchedThread?.productionCompanyName || "Производство");
+
+      const cleanCurrentDealId = currentDealId ? String(currentDealId).trim().replace(/^b24_deal_/, "") : "";
+      const salonDealId =
+        senderType === "salon"
+          ? (cleanCurrentDealId || matchedThread?.salonDealId || "")
+          : (resolvedTargetDealId || matchedThread?.salonDealId || "");
+      const productionDealId =
+        senderType === "production"
+          ? (cleanCurrentDealId || matchedThread?.productionDealId || "")
+          : (resolvedTargetDealId || matchedThread?.productionDealId || "");
+
+      const isGeneralChat = Boolean(req.body?.isGeneral || s.startsWith("general__"));
+      const [salonVisualMeta, prodVisualMeta] = await Promise.all([
+        salonCompanyId ? resolveB2BCompanyVisualMeta(salonCompanyId) : Promise.resolve(null),
+        productionCompanyId ? resolveB2BCompanyVisualMeta(productionCompanyId) : Promise.resolve(null)
+      ]);
+
+      const previewText = cleanText || (safeAttachments.length > 0 ? `📎 Вложение (${safeAttachments.length})` : "");
+      const updatedThread = {
+        id: canonicalThreadId,
+        orderId: matchedThread?.orderId || s,
+        orderName:
+          resolvedOrderName ||
+          matchedThread?.orderName ||
+          (isGeneralChat ? "Общий чат с партнером" : mergedDealIds[0] ? `Сделка #${mergedDealIds[0]}` : `Заказ #${s.slice(0, 8)}`),
+        isGeneral: isGeneralChat,
+        aliases: mergedAliases,
+        dealIds: mergedDealIds,
+        participants: mergedParticipants,
+        salonCompanyId,
+        salonCompanyName: salonVisualMeta?.name || salonCompanyName,
+        salonCompanyLogo: salonVisualMeta?.logoUrl || matchedThread?.salonCompanyLogo || "",
+        productionCompanyId,
+        productionCompanyName: prodVisualMeta?.name || productionCompanyName,
+        productionCompanyLogo: prodVisualMeta?.logoUrl || matchedThread?.productionCompanyLogo || "",
+        salonDealId,
+        productionDealId,
+        lastMessage: previewText.length > 160 ? previewText.substring(0, 157) + "..." : previewText,
+        lastSenderCompanyId: cleanSenderCompanyId,
+        lastSenderCompanyName: senderCompanyName,
+        lastSenderUserName: senderUserName,
+        lastSenderType: senderType,
+        lastMessageAt: nowIso,
+        unreadByCompany: prevUnreadMap,
+        lastReadAtByCompany: matchedThread?.lastReadAtByCompany || {},
+        messageCount: Number(matchedThread?.messageCount || 0) + 1,
+        updatedAt: nowIso
+      };
+
+      await saveB2BChatThread(updatedThread);
+
+      // Push instant real-time SSE event to both sender & recipient companies
+      broadcastB2BChatEvent(
+        [cleanSenderCompanyId, resolvedTargetCompanyId],
+        "chat:message",
+        {
+          message: messageDoc,
+          thread: updatedThread,
+          aliases: mergedAliases
+        }
+      );
+
+      // Dispatch cross-portal Bitrix24 system notification with clickable Deal link
+      let notificationSent = false;
+      const targetWebhookUrl: string | null = targetCompData?.bitrix24?.webhookUrl || null;
+      const targetDomain: string | null = targetCompData?.bitrix24?.domain || targetCompData?.bitrix24Domain || null;
+      let targetManagerId: any = null;
 
       if (targetWebhookUrl) {
         const cleanWebhook = targetWebhookUrl.replace(/\/$/, "");
+        const notifyDealId =
+          resolvedTargetDealId ||
+          (senderType === "production" ? salonDealId : productionDealId) ||
+          mergedDealIds[0] ||
+          "";
 
-        // Find responsible manager on the target portal
-        if (targetDealId) {
+        let portalOrigin = "";
+        try {
+          portalOrigin = new URL(cleanWebhook).origin;
+        } catch (_) {}
+        if (!portalOrigin && targetDomain) {
+          const cleanDom = String(targetDomain).replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+          if (cleanDom) portalOrigin = `https://${cleanDom}`;
+        }
+
+        if (notifyDealId && /^\d+$/.test(String(notifyDealId))) {
           try {
             const dealRes = await fetch(`${cleanWebhook}/crm.deal.get`, {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ id: targetDealId })
+              body: JSON.stringify({ id: notifyDealId })
             });
             if (dealRes.ok) {
               const dealJson = await dealRes.json();
@@ -11629,10 +13611,22 @@ function transliterate(str: string): string {
 
         if (targetManagerId) {
           try {
-            const orderLabel = orderName || `Заказ #${orderId}`;
-            const shortSnippet = text.length > 120 ? text.substring(0, 117) + "..." : text;
-            const partnerBadge = senderType === "production" ? "🏭 Производство" : "🏬 Салон";
-            const bellMessage = `💬 [b]${partnerBadge} ${senderCompanyName}[/b] (${senderUserName}):\n"${shortSnippet}"\n[b]По заказу:[/b] ${orderLabel}${targetDealId ? ` (Сделка #${targetDealId})` : ""}\nОткройте чат по заказу в приложении для ответа.`;
+            const orderLabel = updatedThread.orderName;
+            const shortSnippet = previewText.length > 140 ? previewText.substring(0, 137) + "..." : previewText;
+            const partnerRoleLabel = senderType === "production" ? "Производство" : "Партнер (Салон)";
+            const dealLinkLine =
+              portalOrigin && notifyDealId && /^\d+$/.test(String(notifyDealId))
+                ? `\n[URL=${portalOrigin}/crm/deal/details/${notifyDealId}/]Открыть сделку #${notifyDealId} → вкладка «Мебель План»[/URL]`
+                : portalOrigin
+                ? `\n[URL=${portalOrigin}/crm/deal/list/]Открыть CRM и приложение «Мебель План»[/URL]`
+                : "\nОткройте сделку и вкладку «Мебель План» — окно чата откроется автоматически.";
+
+            const bellMessage =
+              `[b]Мебель План — новое сообщение от партнера[/b]\n` +
+              `${partnerRoleLabel}: [b]${senderCompanyName}[/b] (${senderUserName})\n` +
+              `Заказ: [b]${orderLabel}[/b]${notifyDealId ? ` (Сделка #${notifyDealId})` : ""}\n` +
+              `«${shortSnippet}»` +
+              dealLinkLine;
 
             await fetch(`${cleanWebhook}/im.notify.system.add`, {
               method: "POST",
@@ -11640,7 +13634,7 @@ function transliterate(str: string): string {
               body: JSON.stringify({
                 USER_ID: targetManagerId,
                 MESSAGE: bellMessage,
-                TAG: `MEBEL_PLAN_B2B_CHAT_${orderId}`
+                TAG: `MEBEL_PLAN_B2B_CHAT_${canonicalThreadId}_${messageId}`
               })
             });
             notificationSent = true;
@@ -11653,6 +13647,7 @@ function transliterate(str: string): string {
       res.json({
         success: true,
         message: messageDoc,
+        thread: updatedThread,
         notificationSent
       });
     } catch (e: any) {
@@ -12465,6 +14460,43 @@ function transliterate(str: string): string {
       server: { middlewareMode: true, hmr: false },
       appType: "spa",
     });
+
+    // Pre-warm main entry modules so /src/App.tsx is already transformed in memory
+    setImmediate(() => {
+      vite.transformRequest('/src/main.tsx').catch(() => {});
+      vite.transformRequest('/src/RootApp.tsx').catch(() => {});
+      vite.transformRequest('/src/App.tsx').catch(() => {});
+    });
+
+    // Normalize ?t=... retry query strings on /src/ modules and prevent 504 Outdated Optimize Dep on /node_modules/.vite/deps/
+    let cachedViteBrowserHash = "";
+    let lastHashCheck = 0;
+    const getViteBrowserHash = () => {
+      const now = Date.now();
+      if (cachedViteBrowserHash && now - lastHashCheck < 3000) return cachedViteBrowserHash;
+      lastHashCheck = now;
+      try {
+        const metaPath = path.join(process.cwd(), "node_modules", ".vite", "deps", "_metadata.json");
+        if (fs.existsSync(metaPath)) {
+          const meta = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+          if (meta && meta.browserHash) cachedViteBrowserHash = meta.browserHash;
+        }
+      } catch (_) {}
+      return cachedViteBrowserHash;
+    };
+
+    app.use((req, _res, next) => {
+      if (req.url && req.url.startsWith('/src/') && /[?&]t=\d+/.test(req.url)) {
+        req.url = req.url.replace(/([?&])t=\d+&?/, '$1').replace(/[?&]$/, '');
+      } else if (req.url && req.url.startsWith('/node_modules/.vite/deps/') && /[?&]v=[a-f0-9]+/.test(req.url)) {
+        const currentHash = getViteBrowserHash();
+        if (currentHash) {
+          req.url = req.url.replace(/([?&]v=)[a-f0-9]+/, `$1${currentHash}`);
+        }
+      }
+      next();
+    });
+
     app.use(vite.middlewares);
 
     app.all('*', async (req, res, next) => {

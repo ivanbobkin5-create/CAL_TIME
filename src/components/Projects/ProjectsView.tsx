@@ -41,9 +41,9 @@ function doc(db: any, ...pathParts: string[]) {
 }
 async function setDoc(docRef: any, data: any, options?: any) {
   await fetch(`/api/db/doc/${docRef.path}`, {
-    method: options?.merge ? 'PATCH' : 'PUT',
+    method: options?.merge ? 'PATCH' : 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ data })
+    body: JSON.stringify({ data, merge: Boolean(options?.merge) })
   });
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("meb_sync_completed"));
@@ -198,6 +198,7 @@ export const ProjectsView = ({
   onDeleteProject,
   currentCoefficients,
   currentUser,
+  onCheckoutProjects,
 }: {
   companyId?: string;
   userId?: string;
@@ -219,6 +220,7 @@ export const ProjectsView = ({
   onDeleteProject?: (projectId: string) => void;
   currentCoefficients?: any;
   currentUser?: any;
+  onCheckoutProjects?: (projects: Project[]) => void;
 }) => {
   console.log("DEBUG: companyData in ProjectsView:", companyData);
   const companySettings = companyData;
@@ -266,12 +268,133 @@ export const ProjectsView = ({
   const [localSets, setLocalSets] = useState<any[]>(sets);
 
   useEffect(() => {
-    setLocalProjects(projects);
+    setLocalProjects((prev) => {
+      if (!Array.isArray(projects) || projects.length === 0) return prev;
+      if (prev.length === 0) return projects;
+      const byId = new Map<string, Project>();
+      for (const p of prev) {
+        if (p?.id) byId.set(String(p.id), p);
+      }
+      for (const p of projects) {
+        if (p?.id) byId.set(String(p.id), { ...(byId.get(String(p.id)) || {}), ...p });
+      }
+      return Array.from(byId.values());
+    });
   }, [projects]);
 
   useEffect(() => {
-    setLocalSets(sets);
+    setLocalSets((prev) => {
+      if (!Array.isArray(sets) || sets.length === 0) return prev;
+      if (prev.length === 0) return sets;
+      const byId = new Map<string, any>();
+      for (const s of prev) {
+        if (s?.id) byId.set(String(s.id), s);
+      }
+      for (const s of sets) {
+        if (s?.id) byId.set(String(s.id), { ...(byId.get(String(s.id)) || {}), ...s });
+      }
+      return Array.from(byId.values());
+    });
   }, [sets]);
+
+  useEffect(() => {
+    if (!companyId) return;
+    let isMounted = true;
+
+    const normalizeProjectDoc = (d: any): Project => {
+      const base = { id: d.id, ...(d.data || d) };
+      const idMatch = typeof base.id === "string" ? base.id.match(/^b24_(?:deal_)?(\d+)/) : null;
+      const explicitlyUnlinked = base.bitrix24DealId === null && base.b24DealId === null && !idMatch;
+      let extractedDealId = explicitlyUnlinked
+        ? null
+        : (base.bitrix24DealId || base.b24DealId || base.dealId || base.data?.bitrix24DealId || base.data?.b24DealId || base.data?.dealId);
+      if (!extractedDealId && idMatch) {
+        extractedDealId = idMatch[1];
+      }
+      if (!extractedDealId && !explicitlyUnlinked && typeof base.setId === "string" && base.setId.startsWith("b24_deal_")) {
+        extractedDealId = base.setId.replace("b24_deal_", "");
+      }
+      return { ...base, ...(extractedDealId ? { bitrix24DealId: String(extractedDealId) } : { bitrix24DealId: undefined }) } as Project;
+    };
+
+    const normalizeSetDoc = (d: any): any => ({
+      id: d.id,
+      ...(d.data || d),
+    });
+
+    const syncProjectsAndSetsFromServer = async () => {
+      try {
+        const [projRes, setsRes] = await Promise.all([
+          fetch(`/api/db/col/companies/${companyId}/projects`, { cache: "no-store" }).catch(() => null),
+          fetch(`/api/db/col/companies/${companyId}/sets`, { cache: "no-store" }).catch(() => null),
+        ]);
+
+        if (!isMounted) return;
+
+        if (projRes && projRes.ok) {
+          const rawProjs = await projRes.json().catch(() => null);
+          if (Array.isArray(rawProjs) && isMounted) {
+            const normalizedProjs = rawProjs.map(normalizeProjectDoc);
+            setLocalProjects((prev) => {
+              const byId = new Map<string, Project>();
+              for (const p of prev) {
+                if (p?.id) byId.set(String(p.id), p);
+              }
+              for (const p of normalizedProjs) {
+                if (p?.id) byId.set(String(p.id), { ...(byId.get(String(p.id)) || {}), ...p });
+              }
+              return Array.from(byId.values());
+            });
+            setLoading(false);
+            try {
+              localStorage.setItem(`meb_cache:/api/db/col/companies/${companyId}/projects`, JSON.stringify(rawProjs));
+            } catch (_) {}
+          }
+        }
+
+        if (setsRes && setsRes.ok) {
+          const rawSets = await setsRes.json().catch(() => null);
+          if (Array.isArray(rawSets) && isMounted) {
+            const normalizedSets = rawSets.map(normalizeSetDoc);
+            setLocalSets((prev) => {
+              const byId = new Map<string, any>();
+              for (const s of prev) {
+                if (s?.id) byId.set(String(s.id), s);
+              }
+              for (const s of normalizedSets) {
+                if (s?.id) byId.set(String(s.id), { ...(byId.get(String(s.id)) || {}), ...s });
+              }
+              return Array.from(byId.values());
+            });
+            setLoadingSets(false);
+            try {
+              localStorage.setItem(`meb_cache:/api/db/col/companies/${companyId}/sets`, JSON.stringify(rawSets));
+            } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    };
+
+    syncProjectsAndSetsFromServer();
+
+    const intervalId = setInterval(syncProjectsAndSetsFromServer, 10000);
+    const handleFocusOrSync = () => {
+      if (document.visibilityState === "visible") {
+        syncProjectsAndSetsFromServer();
+      }
+    };
+    window.addEventListener("focus", handleFocusOrSync);
+    window.addEventListener("meb_sync_completed", syncProjectsAndSetsFromServer);
+    document.addEventListener("visibilitychange", handleFocusOrSync);
+
+    return () => {
+      isMounted = false;
+      clearInterval(intervalId);
+      window.removeEventListener("focus", handleFocusOrSync);
+      window.removeEventListener("meb_sync_completed", syncProjectsAndSetsFromServer);
+      document.removeEventListener("visibilitychange", handleFocusOrSync);
+    };
+  }, [companyId]);
 
   const [isSetsGroupCollapsed, setIsSetsGroupCollapsed] = useState(false);
   const [isStandaloneGroupCollapsed, setIsStandaloneGroupCollapsed] = useState(false);
@@ -279,6 +402,8 @@ export const ProjectsView = ({
   const [sortBy, setSortBy] = useState<"date-desc" | "date-asc" | "price-desc" | "price-asc">("date-desc");
   const [isCreatingSet, setIsCreatingSet] = useState(false);
   const [selectedOrderForChat, setSelectedOrderForChat] = useState<any | null>(null);
+  const [activeVariantByGroup, setActiveVariantByGroup] = useState<Record<string, string>>({});
+  const [checkedVariantsByGroup, setCheckedVariantsByGroup] = useState<Record<string, string[]>>({});
 
   const handleTransfer = async (e: React.MouseEvent, project: Project) => {
     e.stopPropagation();
@@ -938,84 +1063,135 @@ export const ProjectsView = ({
       return;
     }
 
+    if (targetManufacturerId === companyId) {
+      if (showAlert) showAlert("Ошибка", "Невозможно передать заказ самому себе. Укажите ID производства-партнера в настройках компании.");
+      return;
+    }
+
     try {
       const batch = writeBatch(db);
       const timestamp = new Date().toISOString();
 
-      // 1. Update status in Salon's database
-      batch.update(doc(db, "companies", companyId, "sets", set.id), {
-        status: "production_transferred",
-        transferredToProductionAt: timestamp,
-      });
+      const isActualSet = Boolean(
+        localSets.some(s => s.id === set.id) ||
+        (Array.isArray(set.projectIds) && set.projectIds.length > 0)
+      );
 
-      for (const sp of subProjs) {
-        batch.update(doc(db, "companies", companyId, "projects", sp.id), {
+      const effectiveSubProjs: any[] = (subProjs && subProjs.length > 0)
+        ? subProjs
+        : (set.projects?.length ? set.projects : (set.subProjects?.length ? set.subProjects : (setSubProjectsMap[set.id]?.length ? setSubProjectsMap[set.id] : [set])));
+
+      const salonDisplayName =
+        companyData?.companyInfo?.name ||
+        companyData?.name ||
+        (set as any)?.companyName ||
+        "Салон-партнер";
+
+      // 1. Update status in Salon's database (ONLY update sets collection if it is an actual set!)
+      if (isActualSet) {
+        batch.update(doc(db, "companies", companyId, "sets", set.id), {
           status: "production_transferred",
           transferredToProductionAt: timestamp,
+          targetManufacturerId,
         });
       }
 
-      // 2. Create the exact copies in the partner manufacturer's space (both partner collections and main sets/projects)
-      const partnerSetRef = doc(db, "companies", targetManufacturerId, "partner_sets", set.id);
-      const mfgSetRef = doc(db, "companies", targetManufacturerId, "sets", set.id);
+      for (const sp of effectiveSubProjs) {
+        batch.update(doc(db, "companies", companyId, "projects", sp.id), {
+          status: "production_transferred",
+          transferredToProductionAt: timestamp,
+          targetManufacturerId,
+        });
+      }
+
+      // 2. Create the partner order in the partner manufacturer's partner_sets and partner_projects
+      const partnerSetId = isActualSet ? set.id : (set.setId || set.data?.setId || `set_${set.id}`);
+      const firstProj = effectiveSubProjs[0] || set;
+      const computedTotalPrice =
+        Number(set.totalPrice) ||
+        effectiveSubProjs.reduce((sum: number, p: any) => {
+          const pPrice = Number(
+            p.totalPrice ||
+            (p.data?.results
+              ? Object.values(p.data.results).reduce((acc: number, r: any) => acc + Number((r as any).totalPrice || 0), 0)
+              : 0)
+          );
+          return sum + pPrice;
+        }, 0);
+
+      const partnerSetRef = doc(db, "companies", targetManufacturerId, "partner_sets", partnerSetId);
       const partnerSetData = {
-        ...set,
+        ...(isActualSet ? set : {}),
+        id: partnerSetId,
+        name: set.name || firstProj?.name || `Заказ от ${salonDisplayName}`,
+        contractNumber: set.contractNumber || set.data?.contractNumber || firstProj?.contractNumber || firstProj?.data?.contractNumber || String(set.id).slice(0, 6),
+        contractDate: set.contractDate || set.data?.contractDate || firstProj?.contractDate || firstProj?.data?.contractDate || timestamp,
+        readyDate: set.readyDate || set.data?.readyDate || firstProj?.readyDate || firstProj?.data?.readyDate || null,
+        leadTimeDays: set.leadTimeDays || set.data?.leadTimeDays || firstProj?.leadTimeDays || firstProj?.data?.leadTimeDays || null,
+        projectIds: effectiveSubProjs.map((p: any) => p.id),
+        totalPrice: computedTotalPrice,
         status: "pending",
+        isPartnerOrder: true,
+        sourceSetId: set.id,
         originalSalonId: companyId,
-        originalSalonName: companyData?.name || "Салон-партнер",
+        originalSalonName: salonDisplayName,
         targetManufacturerId,
         createdAt: timestamp,
       };
       batch.set(partnerSetRef, partnerSetData);
-      batch.set(mfgSetRef, { ...partnerSetData, isPartnerOrder: true });
 
-      for (const sp of subProjs) {
+      for (const sp of effectiveSubProjs) {
         const partnerProjRef = doc(db, "companies", targetManufacturerId, "partner_projects", sp.id);
-        const mfgProjRef = doc(db, "companies", targetManufacturerId, "projects", sp.id);
         const partnerProjData = {
           ...sp,
+          setId: partnerSetId,
           status: "pending",
+          isPartnerOrder: true,
           originalSalonId: companyId,
-          originalSalonName: companyData?.name || "Салон-партнер",
+          originalSalonName: salonDisplayName,
           targetManufacturerId,
           createdAt: timestamp,
+          data: {
+            ...(sp.data || {}),
+            setId: partnerSetId,
+          },
         };
         batch.set(partnerProjRef, partnerProjData);
-        batch.set(mfgProjRef, { ...partnerProjData, isPartnerOrder: true });
       }
 
       await batch.commit();
 
       // 3. Automatically register into target manufacturer's ERP orders queue
       try {
-        const erpOrderId = `set_${set.id}`;
+        const erpOrderId = partnerSetId.startsWith("set_") ? partnerSetId : `set_${partnerSetId}`;
         await fetch(`/api/companies/${targetManufacturerId}/erp_orders/${erpOrderId}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             id: erpOrderId,
-            orderNumber: set.contractNumber || set.id.slice(0, 6),
-            clientName: set.clientName || companyData?.name || "Салон-партнер",
-            projectName: set.name || `Заказ от ${companyData?.name || "партнера"}`,
-            salonName: companyData?.name || "Салон-партнер",
+            orderNumber: partnerSetData.contractNumber,
+            clientName: set.clientName || salonDisplayName,
+            projectName: partnerSetData.name,
+            salonName: salonDisplayName,
             originalSalonId: companyId,
-            sourceSetId: set.id,
+            sourceSetId: partnerSetId,
             createdAt: timestamp.substring(0, 10),
             deadlineDate: set.deadlineDate || new Date(Date.now() + 10 * 86400000).toISOString().substring(0, 10),
             currentStage: 'queue',
             priority: 'high',
             status: 'in_progress',
-            priceTotal: set.totalPrice || 0,
-            subProjectsCount: subProjs.length
+            priceTotal: computedTotalPrice || 0,
+            subProjectsCount: effectiveSubProjs.length
           })
         });
       } catch (_) {}
 
       // Optimistic local state updates
-      setLocalSets(prev => prev.map(s => s.id === set.id ? { ...s, status: "production_transferred", targetManufacturerId } : s));
-      const subProjIds = new Set(subProjs.map(p => p.id));
+      if (isActualSet) {
+        setLocalSets(prev => prev.map(s => s.id === set.id ? { ...s, status: "production_transferred", targetManufacturerId } : s));
+      }
+      const subProjIds = new Set(effectiveSubProjs.map((p: any) => p.id));
       setLocalProjects(prev => prev.map(p => subProjIds.has(p.id) ? { ...p, status: "production_transferred", targetManufacturerId } : p));
-      setLocalProjects(prev => prev.map(p => subProjIds.has(p.id) ? { ...p, status: "production_transferred" } : p));
 
       if (showAlert) showAlert("Успешно", "Заказ успешно передан в производство партнера!");
       setSelectedSetForDealAnalysis(null);
@@ -1122,40 +1298,177 @@ export const ProjectsView = ({
     }
   };
 
-  const userProjects = useMemo(() => {
-    const isAdminOrSupervisor = 
-      userRole === "admin" || 
-      userRole === "supervisor" || 
+  const currentEmployeeIdsAndNames = useMemo(() => {
+    const ids = new Set<string>();
+    const emails = new Set<string>();
+    const names = new Set<string>();
+
+    if (userId) ids.add(String(userId));
+    if (currentUser?.uid) ids.add(String(currentUser.uid));
+    if (currentUser?.id) ids.add(String(currentUser.id));
+    if (currentUser?.email) emails.add(String(currentUser.email).toLowerCase().trim());
+    if (currentUser?.displayName) names.add(String(currentUser.displayName).toLowerCase().trim());
+    if (currentUser?.name) names.add(String(currentUser.name).toLowerCase().trim());
+
+    let hasElevatedEmployeeRole = false;
+    for (const emp of companyEmployees) {
+      const empEmail = String(emp.email || "").toLowerCase().trim();
+      const empId = String(emp.id || "");
+      const empUid = String(emp.uid || "");
+      const isCurrentEmp =
+        (empId && ids.has(empId)) ||
+        (empUid && ids.has(empUid)) ||
+        (empEmail && emails.has(empEmail));
+      if (isCurrentEmp) {
+        if (empId) ids.add(empId);
+        if (empUid) ids.add(empUid);
+        if (empEmail) emails.add(empEmail);
+        if (emp.name) names.add(String(emp.name).toLowerCase().trim());
+        if (emp.displayName) names.add(String(emp.displayName).toLowerCase().trim());
+        const empRole = String(emp.role || emp.accessLevel || "").toLowerCase().trim();
+        if (
+          empRole === "admin" ||
+          empRole === "supervisor" ||
+          empRole === "owner" ||
+          empRole === "director" ||
+          empRole === "rop" ||
+          empRole === "technologist" ||
+          empRole === "procurement" ||
+          empRole === "supply"
+        ) {
+          hasElevatedEmployeeRole = true;
+        }
+      }
+    }
+
+    const normalizedUserRole = String(userRole || currentUser?.role || currentUser?.accessLevel || "").toLowerCase().trim();
+    const isAdminOrSupervisor =
+      !normalizedUserRole ||
+      normalizedUserRole === "admin" ||
+      normalizedUserRole === "supervisor" ||
+      normalizedUserRole === "owner" ||
+      normalizedUserRole === "director" ||
+      normalizedUserRole === "rop" ||
+      normalizedUserRole === "technologist" ||
+      normalizedUserRole === "procurement" ||
+      normalizedUserRole === "supply" ||
+      hasElevatedEmployeeRole ||
       Boolean(currentUser?.isOwner) ||
-      Boolean(userId && companyData?.ownerUid === userId);
+      Boolean(userId && companyData?.ownerUid === userId) ||
+      Boolean(
+        currentUser?.email &&
+          companyData?.ownerEmail &&
+          String(currentUser.email).toLowerCase().trim() === String(companyData.ownerEmail).toLowerCase().trim(),
+      );
+
+    const matchesEmployee = (item: any) => {
+      if (!item) return false;
+      const candidateIds = [
+        item.createdBy,
+        item.data?.createdBy,
+        item.assignedTo,
+        item.data?.assignedTo,
+        item.managerId,
+        item.data?.managerId,
+        item.responsibleId,
+        item.responsibleEmployeeId,
+        item.userId,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v));
+
+      if (candidateIds.some((cid) => ids.has(cid))) return true;
+
+      const candidateEmails = [
+        item.createdByEmail,
+        item.data?.createdByEmail,
+        item.managerEmail,
+        item.data?.managerEmail,
+        item.assignedToEmail,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).toLowerCase().trim());
+
+      if (candidateEmails.some((em) => emails.has(em))) return true;
+
+      const candidateNames = [
+        item.createdByName,
+        item.data?.createdByName,
+        item.managerName,
+        item.data?.managerName,
+        item.manager,
+        item.data?.manager,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).toLowerCase().trim());
+
+      if (candidateNames.some((nm) => names.has(nm))) return true;
+
+      // Include unassigned projects or Bitrix24-synced projects without explicit creator ID
+      if (!item.createdBy && !item.data?.createdBy && !item.assignedTo && !item.managerId) return true;
+
+      return false;
+    };
+
+    return { isAdminOrSupervisor, matchesEmployee };
+  }, [userId, userRole, currentUser, companyEmployees, companyData?.ownerUid, companyData?.ownerEmail]);
+
+  const userSets = useMemo(() => {
+    const { isAdminOrSupervisor, matchesEmployee } = currentEmployeeIdsAndNames;
+
+    const baseSets = isAdminOrSupervisor
+      ? localSets
+      : localSets.filter((s) => {
+          if (matchesEmployee(s)) return true;
+          // Also include a set if any of its sub-projects belong to this employee
+          const hasMySubProject = localProjects.some(
+            (p) =>
+              (p.setId === s.id || p.data?.setId === s.id || (Array.isArray(s.projectIds) && s.projectIds.includes(p.id))) &&
+              matchesEmployee(p),
+          );
+          return hasMySubProject;
+        });
+
+    return baseSets.filter((s: any) => {
+      if (s.isDeleted || s.status === "deleted") return false;
+      // Exclude ghost sets or Bitrix24 procurement deals that are not actual project bundles
+      const hasProjectIds = Array.isArray(s.projectIds) && s.projectIds.length > 0;
+      const hasLinkedProjects = localProjects.some((p) => p.setId === s.id || p.data?.setId === s.id);
+      if (!s.name && !hasProjectIds && !hasLinkedProjects) return false;
+      if ((s.b24DealStageId || s.procurementStatus) && !hasProjectIds && !hasLinkedProjects) return false;
+      // Partner orders from other salons belong in PartnerOrdersView
+      if (s.isPartnerOrder && s.originalSalonId && s.originalSalonId !== companyId) return false;
+      return true;
+    });
+  }, [localSets, localProjects, currentEmployeeIdsAndNames, companyId]);
+
+  const userProjects = useMemo(() => {
+    const { isAdminOrSupervisor, matchesEmployee } = currentEmployeeIdsAndNames;
+    const accessibleSetIds = new Set(userSets.map((s) => String(s.id)));
+    const accessibleSetProjectIds = new Set<string>();
+    for (const s of userSets) {
+      if (Array.isArray(s.projectIds)) {
+        for (const pid of s.projectIds) accessibleSetProjectIds.add(String(pid));
+      }
+    }
 
     const baseProjects = isAdminOrSupervisor
       ? localProjects
       : localProjects.filter((p) => {
-          const isCreatedByMe = p.createdBy === userId || (p as any).assignedTo === userId;
-          const isEmailMatch = currentUser?.email && String((p as any).createdByEmail || p.data?.createdByEmail || "").toLowerCase() === String(currentUser.email).toLowerCase();
-          return isCreatedByMe || isEmailMatch;
+          if (matchesEmployee(p)) return true;
+          const pSetId = p.setId || p.data?.setId;
+          if (pSetId && accessibleSetIds.has(String(pSetId))) return true;
+          if (p.id && accessibleSetProjectIds.has(String(p.id))) return true;
+          return false;
         });
 
-    return baseProjects.filter(p => !deletedProjects.has(p.id) && !p.isDeleted && p.status !== "deleted");
-  }, [localProjects, userRole, userId, deletedProjects, companyData?.ownerUid, currentUser]);
-
-  const userSets = useMemo(() => {
-    const isAdminOrSupervisor = 
-      userRole === "admin" || 
-      userRole === "supervisor" || 
-      Boolean(currentUser?.isOwner) ||
-      Boolean(userId && companyData?.ownerUid === userId);
-
-    if (isAdminOrSupervisor) {
-      return localSets;
-    }
-    return localSets.filter((s) => {
-      const isCreatedByMe = s.createdBy === userId || (s as any).assignedTo === userId;
-      const isEmailMatch = currentUser?.email && String((s as any).createdByEmail || s.data?.createdByEmail || "").toLowerCase() === String(currentUser.email).toLowerCase();
-      return isCreatedByMe || isEmailMatch;
+    return baseProjects.filter((p) => {
+      if (deletedProjects.has(p.id) || p.isDeleted || p.status === "deleted") return false;
+      // Partner orders from other salons belong in PartnerOrdersView, not own retail projects
+      if ((p as any).isPartnerOrder && (p as any).originalSalonId && (p as any).originalSalonId !== companyId) return false;
+      return true;
     });
-  }, [localSets, userRole, userId, companyData?.ownerUid, currentUser]);
+  }, [localProjects, userSets, currentEmployeeIdsAndNames, deletedProjects, companyId]);
 
   // Map set.id -> subProjects
   const setSubProjectsMap = useMemo(() => {
@@ -1390,7 +1703,99 @@ export const ProjectsView = ({
     return result;
   }, [filteredStandaloneProjects, sortBy]);
 
-  const totalItemsCount = sortedDisplaySets.length + sortedStandaloneProjects.length;
+  const computeProjectPrice = (p: any): number => {
+    if (!p) return 0;
+    const direct = Number(p.totalPrice || p.data?.totalPrice || 0);
+    if (direct > 0) return direct;
+    if (p.data?.results && typeof p.data.results === "object") {
+      return Number(
+        (Object.values(p.data.results) as any[]).reduce(
+          (acc: number, r: any) => acc + Number(r?.totalPrice || 0),
+          0
+        )
+      );
+    }
+    return 0;
+  };
+
+  const extractProjectDealId = (p: any): string | null => {
+    if (!p) return null;
+    const idMatch = typeof p.id === "string" ? p.id.match(/^b24_(?:deal_)?(\d+)/) : null;
+    const explicitlyUnlinked = p.bitrix24DealId === null && p.b24DealId === null && !idMatch;
+    if (explicitlyUnlinked) return null;
+    const raw =
+      p.bitrix24DealId ||
+      p.b24DealId ||
+      p.dealId ||
+      p.data?.bitrix24DealId ||
+      p.data?.b24DealId ||
+      p.data?.dealId ||
+      (idMatch ? idMatch[1] : null) ||
+      (typeof p.setId === "string" && p.setId.startsWith("b24_deal_") ? p.setId.replace("b24_deal_", "") : null);
+    return raw ? String(raw).trim() : null;
+  };
+
+  const groupedStandaloneCards = useMemo(() => {
+    const groupsMap = new Map<string, { groupKey: string; dealId: string | null; variants: Project[] }>();
+
+    for (const p of sortedStandaloneProjects) {
+      const dealId = extractProjectDealId(p);
+      const variantGroupId = (p as any).variantGroupId || p.data?.variantGroupId;
+      const groupKey = dealId
+        ? `deal_${dealId}`
+        : variantGroupId
+        ? `vgroup_${variantGroupId}`
+        : `single_${p.id}`;
+
+      if (!groupsMap.has(groupKey)) {
+        groupsMap.set(groupKey, { groupKey, dealId, variants: [] });
+      }
+      groupsMap.get(groupKey)!.variants.push(p);
+    }
+
+    const result: Array<{ groupKey: string; dealId: string | null; variants: Project[] }> = [];
+
+    for (const group of groupsMap.values()) {
+      let cleanedVariants = group.variants;
+
+      if (group.dealId && cleanedVariants.length > 1) {
+        const hasRealVariant = cleanedVariants.some((v: any) => {
+          const price = computeProjectPrice(v);
+          const hasRes = Boolean(v.data?.results && Object.keys(v.data.results).length > 0);
+          const hasScene = Boolean(v.constructorScene || v.data?.constructorScene);
+          return (price > 0 || hasRes || hasScene) && String(v.id) !== `b24_deal_${group.dealId}`;
+        });
+
+        if (hasRealVariant) {
+          cleanedVariants = cleanedVariants.filter((v: any) => {
+            const isDefaultPlaceholder = String(v.id) === `b24_deal_${group.dealId}`;
+            const price = computeProjectPrice(v);
+            const hasRes = Boolean(v.data?.results && Object.keys(v.data.results).length > 0);
+            const hasScene = Boolean(v.constructorScene || v.data?.constructorScene);
+            if (isDefaultPlaceholder && price === 0 && !hasRes && !hasScene) {
+              return false;
+            }
+            return true;
+          });
+        }
+      }
+
+      if (cleanedVariants.length > 1) {
+        cleanedVariants = [...cleanedVariants].sort((a, b) => getProjectTimestamp(a) - getProjectTimestamp(b));
+      }
+
+      if (cleanedVariants.length > 0) {
+        result.push({
+          ...group,
+          variants: cleanedVariants,
+        });
+      }
+    }
+
+    return result;
+  }, [sortedStandaloneProjects]);
+
+  const totalItemsCount = sortedDisplaySets.length + groupedStandaloneCards.length;
 
   return (
     <div className="p-4 md:p-8" onClick={() => setOpenMenuId(null)}>
@@ -1727,7 +2132,11 @@ export const ProjectsView = ({
                                     {(() => {
                                       const isCurrentUser = set.createdBy === userId || (currentUser && (set.createdBy === currentUser.uid || set.createdBy === currentUser.id));
                                       const setAvatarLetter = (displayManagerName?.charAt(0) || "U").toUpperCase();
-                                      const setAvatarUrl = (isCurrentUser ? (currentUser?.photoURL || currentUser?.avatarUrl || currentUser?.photoUrl || currentUser?.photo) : null) || employee?.avatarUrl || employee?.photoURL || employee?.photoUrl || employee?.avatar || employee?.photo || set.data?.createdByPhoto || set.createdByPhoto;
+                                      const employeeAvatar = employee?.avatarUrl || employee?.photoURL || employee?.photoUrl || employee?.avatar || employee?.photo;
+                                      const rawSetPhoto = set.data?.createdByPhoto || set.createdByPhoto;
+                                      const isStaleOwnerPhoto = rawSetPhoto && String(rawSetPhoto).includes("5a5a9e3f1a7d2d03790ce321d13c2591") && !String(displayManagerName || "").toLowerCase().includes("бобкин");
+                                      const safeSetPhoto = (!employee || employeeAvatar) && !isStaleOwnerPhoto ? rawSetPhoto : null;
+                                      const setAvatarUrl = (isCurrentUser ? (currentUser?.photoURL || currentUser?.avatarUrl || currentUser?.photoUrl || currentUser?.photo) : null) || employeeAvatar || safeSetPhoto;
                                       return (
                                         <span className="flex items-center gap-1.5">
                                           <div className="w-4.5 h-4.5 rounded-full overflow-hidden bg-gray-200 flex items-center justify-center text-[9px] font-bold text-gray-600 shrink-0 ring-1 ring-gray-300/60">
@@ -2077,7 +2486,7 @@ export const ProjectsView = ({
             )}
 
             {/* 2. STANDALONE PROJECTS LIST */}
-            {sortedStandaloneProjects.length > 0 && (
+            {groupedStandaloneCards.length > 0 && (
               <div className="space-y-6">
                 <div 
                   onClick={() => setIsStandaloneGroupCollapsed(!isStandaloneGroupCollapsed)}
@@ -2085,7 +2494,7 @@ export const ProjectsView = ({
                 >
                   <h2 className="text-sm font-bold text-gray-700 uppercase tracking-wider flex items-center gap-2 select-none">
                     <FileText className="w-4 h-4 text-blue-600" />
-                    Отдельные проекты ({sortedStandaloneProjects.length})
+                    Отдельные проекты ({groupedStandaloneCards.length})
                   </h2>
                   <div className="flex items-center gap-1.5 text-xs text-gray-500 font-bold">
                     <span>{isStandaloneGroupCollapsed ? "Развернуть группу" : "Свернуть группу"}</span>
@@ -2095,9 +2504,51 @@ export const ProjectsView = ({
 
                 {!isStandaloneGroupCollapsed && (
                   <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6 animate-in fade-in duration-200">
-                    {sortedStandaloneProjects.map((project) => (
+                    {groupedStandaloneCards.map((cardGroup) => {
+                      const { groupKey, dealId, variants } = cardGroup;
+                      const hasMultipleVariants = variants.length > 1;
+                      const savedActiveId = activeVariantByGroup[groupKey];
+                      const defaultActiveVariant =
+                        variants.find((v) => computeProjectPrice(v) > 0) || variants[0];
+                      const project =
+                        (savedActiveId && variants.find((v) => v.id === savedActiveId)) ||
+                        defaultActiveVariant;
+
+                      const checkedIds = (checkedVariantsByGroup[groupKey] || []).filter((id) =>
+                        variants.some((v) => v.id === id)
+                      );
+                      const checkedVariants = variants.filter((v) => checkedIds.includes(v.id));
+                      const checkedTotalPrice = checkedVariants.reduce(
+                        (sum, v) => sum + computeProjectPrice(v),
+                        0
+                      );
+
+                      const toggleVariantCheck = (e: React.MouseEvent, variantId: string) => {
+                        e.stopPropagation();
+                        setCheckedVariantsByGroup((prev) => {
+                          const curr = prev[groupKey] || [];
+                          const next = curr.includes(variantId)
+                            ? curr.filter((id) => id !== variantId)
+                            : [...curr, variantId];
+                          return { ...prev, [groupKey]: next };
+                        });
+                      };
+
+                      const toggleAllVariantsInCard = (e: React.MouseEvent) => {
+                        e.stopPropagation();
+                        setCheckedVariantsByGroup((prev) => {
+                          const curr = (prev[groupKey] || []).filter((id) =>
+                            variants.some((v) => v.id === id)
+                          );
+                          const next =
+                            curr.length === variants.length ? [] : variants.map((v) => v.id);
+                          return { ...prev, [groupKey]: next };
+                        });
+                      };
+
+                      return (
                     <div
-                      key={project.id}
+                      key={groupKey}
                       onClick={() =>
                         isSelectionMode
                           ? toggleProjectSelection({} as any, project.id)
@@ -2107,6 +2558,8 @@ export const ProjectsView = ({
                         "group bg-white p-3 sm:p-3.5 rounded-2xl border transition-all cursor-pointer relative flex flex-col justify-between",
                         selectedProjectIds.has(project.id)
                           ? "border-indigo-500 ring-2 ring-indigo-500/20 shadow-md"
+                          : hasMultipleVariants
+                          ? "border-blue-200/90 shadow-xs hover:shadow-lg hover:border-blue-400"
                           : "border-gray-200/80 shadow-xs hover:shadow-lg hover:border-blue-300",
                       )}
                     >
@@ -2117,11 +2570,15 @@ export const ProjectsView = ({
                             "w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0 transition-all",
                             project.status === "sent" ? "bg-orange-50 text-orange-600" : project.status === "transferred" ? "bg-blue-50 text-blue-600" : "bg-blue-50 text-blue-600"
                           )}>
-                            <FileText className="w-5 h-5" />
+                            {hasMultipleVariants ? <Layers className="w-5 h-5" /> : <FileText className="w-5 h-5" />}
                           </div>
                           <div className="flex-1 min-w-0">
-                            <h3 className="font-bold text-gray-900 truncate text-sm mb-0.5">{project.name}</h3>
-                            <div className="flex items-center gap-1.5 text-[11px] text-gray-400">
+                            <div className="flex items-center gap-1.5">
+                              <h3 className="font-bold text-gray-900 truncate text-sm mb-0.5" title={project.name}>
+                                {project.name}
+                              </h3>
+                            </div>
+                            <div className="flex items-center gap-1.5 text-[11px] text-gray-400 flex-wrap">
                               <Calendar className="w-3 h-3" />
                               {(() => {
                                 const raw = project.createdAt || (project as any).updatedAt || (project as any).savedAt;
@@ -2134,6 +2591,11 @@ export const ProjectsView = ({
                                 }
                                 return d.toLocaleDateString("ru-RU", { day: "numeric", month: "short", year: "numeric" });
                               })()}
+                              {dealId && (
+                                <span className="px-1.5 py-0.5 rounded-md bg-blue-50 text-blue-700 font-extrabold text-[10px] border border-blue-200/60">
+                                  Сделка #{dealId}
+                                </span>
+                              )}
                             </div>
                             {((project as any).contractNumber || project.data?.contractNumber) && (
                               <div className="mt-1 flex items-center gap-1 text-[10px] font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded-md w-fit">
@@ -2165,6 +2627,109 @@ export const ProjectsView = ({
                             </div>
                           </div>
                         </div>
+
+                        {/* Variants Panel on the Project Card when multiple calculations belong to the same project/deal */}
+                        {hasMultipleVariants && (
+                          <div
+                            className="mt-2.5 mb-2 p-2.5 rounded-xl bg-slate-50/90 border border-slate-200/80 space-y-1.5"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <div className="flex items-center justify-between gap-2 pb-1 border-b border-slate-200/60">
+                              <span className="text-[10px] font-extrabold text-slate-600 uppercase tracking-wider flex items-center gap-1">
+                                <Layers className="w-3 h-3 text-blue-600" />
+                                Варианты расчёта ({variants.length})
+                              </span>
+                              <button
+                                type="button"
+                                onClick={toggleAllVariantsInCard}
+                                className="text-[10px] font-bold text-blue-600 hover:text-blue-800 transition-colors cursor-pointer"
+                              >
+                                {checkedIds.length === variants.length ? "Снять все" : "В комплект все"}
+                              </button>
+                            </div>
+                            <div className="space-y-1 max-h-40 overflow-y-auto pr-0.5">
+                              {variants.map((v, vIdx) => {
+                                const isActiveVariant = v.id === project.id;
+                                const isChecked = checkedIds.includes(v.id);
+                                const vPrice = computeProjectPrice(v);
+                                const isFormalizedVariant =
+                                  v.status === "sent" ||
+                                  v.status === "formalized" ||
+                                  (v as any).isFormalized ||
+                                  v.data?.isFormalized;
+
+                                return (
+                                  <div
+                                    key={v.id}
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setActiveVariantByGroup((prev) => ({
+                                        ...prev,
+                                        [groupKey]: v.id,
+                                      }));
+                                    }}
+                                    className={cn(
+                                      "flex items-center justify-between gap-2 px-2 py-1.5 rounded-lg border text-xs transition-all cursor-pointer",
+                                      isActiveVariant
+                                        ? "bg-blue-50/90 border-blue-400 text-blue-950 shadow-2xs ring-1 ring-blue-400/20"
+                                        : "bg-white hover:bg-gray-50 border-gray-200/80 text-gray-700"
+                                    )}
+                                  >
+                                    <div className="flex items-center gap-2 min-w-0 flex-1">
+                                      <input
+                                        type="checkbox"
+                                        checked={isChecked}
+                                        onChange={() => {}}
+                                        onClick={(e) => toggleVariantCheck(e, v.id)}
+                                        className="w-3.5 h-3.5 rounded border-gray-300 text-blue-600 focus:ring-blue-500 cursor-pointer shrink-0"
+                                        title="Отметить вариант для оформления комплекта"
+                                      />
+                                      <span
+                                        className={cn(
+                                          "truncate text-[11px]",
+                                          isActiveVariant ? "font-extrabold text-blue-950" : "font-semibold text-gray-800"
+                                        )}
+                                        title={v.name || `Вариант ${vIdx + 1}`}
+                                      >
+                                        {v.name || `Вариант ${vIdx + 1}`}
+                                      </span>
+                                      {isFormalizedVariant ? (
+                                        <span className="px-1.5 py-0.2 bg-emerald-100 text-emerald-800 text-[9px] font-black rounded uppercase shrink-0">
+                                          Оформлен
+                                        </span>
+                                      ) : isActiveVariant ? (
+                                        <span className="px-1.5 py-0.2 bg-blue-600 text-white text-[9px] font-black rounded uppercase shrink-0">
+                                          Активный
+                                        </span>
+                                      ) : null}
+                                    </div>
+                                    <div className="flex items-center gap-1.5 shrink-0">
+                                      <span
+                                        className={cn(
+                                          "text-[11px] font-extrabold whitespace-nowrap",
+                                          isActiveVariant ? "text-blue-700" : "text-slate-700"
+                                        )}
+                                      >
+                                        {vPrice.toLocaleString("ru-RU")} ₽
+                                      </span>
+                                      <button
+                                        type="button"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          onLoadProject(v);
+                                        }}
+                                        className="p-1 rounded-md hover:bg-blue-100 text-blue-600 transition-colors cursor-pointer"
+                                        title="Открыть этот вариант в калькуляторе"
+                                      >
+                                        <ArrowRight className="w-3 h-3" />
+                                      </button>
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
 
                         {/* Menu */}
                         {openMenuId === project.id && (
@@ -2211,7 +2776,7 @@ export const ProjectsView = ({
                                   name: project.name || `Проект #${project.id.slice(0, 6)}`,
                                   partnerCompanyId: (project as any).isPartnerOrder ? (project as any).originalSalonId : ((project as any).targetManufacturerId || (project as any).manufacturerId || ''),
                                   partnerCompanyName: (project as any).isPartnerOrder ? ((project as any).originalSalonName || "Салон-партнер") : "Производство",
-                                  partnerDealId: (project as any).bitrix24DealId || null
+                                  partnerDealId: dealId || (project as any).bitrix24DealId || null
                                 });
                               }} className="w-full text-left px-4 py-2 hover:bg-blue-50 text-xs font-semibold text-blue-600 flex items-center gap-2">
                                 <MessageSquare className="w-4 h-4 text-blue-500" /> Чат {(project as any).isPartnerOrder ? "с салоном" : "с производством"}
@@ -2257,7 +2822,16 @@ export const ProjectsView = ({
                           );
                           const displayManagerName = employee ? (employee.name || employee.displayName || employee.email) : isCurrentUser ? (currentUser?.displayName || currentUser?.name || currentUser?.email || project.createdByName || "Пользователь") : (project.createdByName || "Пользователь");
                           const avatarLetter = (displayManagerName?.charAt(0) || "U").toUpperCase();
-                          const avatarUrl = employee?.photoURL || employee?.avatarUrl || employee?.photoUrl || employee?.avatar || employee?.photo || (isCurrentUser ? (currentUser?.photoURL || currentUser?.avatarUrl || currentUser?.photoUrl || currentUser?.photo) : null) || project.data?.createdByPhoto || project.createdByPhoto;
+                          const employeePhoto = employee?.photoURL || employee?.avatarUrl || employee?.photoUrl || employee?.avatar || employee?.photo;
+                          const rawProjectPhoto = project.data?.createdByPhoto || project.createdByPhoto;
+                          const isStaleIvanPhoto =
+                            typeof rawProjectPhoto === "string" &&
+                            rawProjectPhoto.includes("5a5a9e3f1a7d2d03790ce321d13c2591") &&
+                            !String(displayManagerName || "").toLowerCase().includes("бобкин");
+                          const safeProjectPhoto = isStaleIvanPhoto ? null : rawProjectPhoto;
+                          const avatarUrl = employee
+                            ? (employeePhoto || safeProjectPhoto)
+                            : ((isCurrentUser ? (currentUser?.photoURL || currentUser?.avatarUrl || currentUser?.photoUrl || currentUser?.photo) : null) || safeProjectPhoto);
                           return (
                             <div className="flex items-center gap-1.5 min-w-0">
                               <div className="w-6.5 h-6.5 bg-gray-100 rounded-full flex-shrink-0 flex items-center justify-center text-[10px] font-bold text-gray-600 overflow-hidden ring-1 ring-gray-200 shadow-2xs">
@@ -2317,7 +2891,7 @@ export const ProjectsView = ({
                                  project.status === "draft" ? "Черновик" : project.status}
                               </span>
                             )}
-                            {project.bitrix24DealId && (
+                            {dealId && (
                               <div className="px-2 py-1 rounded-lg text-[10px] bg-blue-100 text-blue-700 font-black flex items-center gap-1">
                                 CRM
                               </div>
@@ -2334,7 +2908,7 @@ export const ProjectsView = ({
                             })()}
                           </div>
                           <span className="text-xl font-extrabold text-slate-800 tracking-tight">
-                            {(project.totalPrice || (project.data?.results ? Object.values(project.data.results).reduce((acc: number, r: any) => acc + (r.totalPrice || 0), 0) : 0)).toLocaleString()} ₽
+                            {computeProjectPrice(project).toLocaleString("ru-RU")} ₽
                           </span>
                         </div>
                       </div>
@@ -2352,22 +2926,57 @@ export const ProjectsView = ({
                       )}
 
                       {/* Action Buttons Row for Standalone Project Card */}
-                      {(project.status === "draft" || project.status === "returned" || project.status === "sent" || project.status === "formalized") && (userRole === "manager" || userRole === "admin") && (
-                        <div className="mt-5 pt-4 border-t border-gray-100 flex items-center justify-end gap-3" onClick={(e) => e.stopPropagation()}>
-                          <button
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              onOpenSpecification(project);
-                            }}
-                            className="h-10 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-md shadow-indigo-100 shrink-0"
-                          >
-                            <ClipboardList className="w-3.5 h-3.5 shrink-0" />
-                            <span>{(project.status === "sent" || project.status === "formalized") ? "Внести изменения" : "Оформить"}</span>
-                          </button>
+                      {(project.status === "draft" || project.status === "returned" || project.status === "sent" || project.status === "formalized" || !project.status) && (userRole === "manager" || userRole === "admin") && (
+                        <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-end gap-2 flex-wrap" onClick={(e) => e.stopPropagation()}>
+                          {checkedVariants.length >= 2 ? (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                if (onCheckoutProjects) {
+                                  onCheckoutProjects(checkedVariants);
+                                } else {
+                                  onOpenSpecification(checkedVariants[0]);
+                                }
+                              }}
+                              className="h-10 px-4 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-xl text-xs font-extrabold transition-all flex items-center gap-1.5 shadow-md shadow-emerald-100 shrink-0 cursor-pointer"
+                            >
+                              <Combine className="w-3.5 h-3.5 shrink-0" />
+                              <span>
+                                Собрать комплект ({checkedVariants.length}) • {checkedTotalPrice.toLocaleString("ru-RU")} ₽
+                              </span>
+                            </button>
+                          ) : (
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const targetProj = checkedVariants.length === 1 ? checkedVariants[0] : project;
+                                if (onCheckoutProjects) {
+                                  onCheckoutProjects([targetProj]);
+                                } else {
+                                  onOpenSpecification(targetProj);
+                                }
+                              }}
+                              className="h-10 px-4 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shadow-md shadow-indigo-100 shrink-0 cursor-pointer"
+                            >
+                              <ClipboardList className="w-3.5 h-3.5 shrink-0" />
+                              <span className="truncate max-w-[200px]">
+                                {(() => {
+                                  const targetProj = checkedVariants.length === 1 ? checkedVariants[0] : project;
+                                  if (targetProj.status === "sent" || targetProj.status === "formalized") {
+                                    return "Внести изменения";
+                                  }
+                                  return hasMultipleVariants
+                                    ? `Оформить «${targetProj.name}»`
+                                    : "Оформить";
+                                })()}
+                              </span>
+                            </button>
+                          )}
                         </div>
                       )}
                     </div>
-                  ))}
+                      );
+                    })}
                 </div>
                 )}
               </div>
@@ -2446,6 +3055,26 @@ export const ProjectsView = ({
           userId={userId}
           onClose={() => setSelectedBitrixProject(null)}
           showAlert={showAlert}
+          onDealUpdated={(projId, newDealId) => {
+            setLocalProjects((prev) =>
+              prev.map((p) =>
+                p.id === projId
+                  ? {
+                      ...p,
+                      bitrix24DealId: newDealId || undefined,
+                      b24DealId: newDealId ? (Number(newDealId) || newDealId) : null,
+                      data: p.data
+                        ? {
+                            ...p.data,
+                            bitrix24DealId: newDealId || null,
+                            b24DealId: newDealId ? (Number(newDealId) || newDealId) : null,
+                          }
+                        : p.data,
+                    }
+                  : p
+              )
+            );
+          }}
         />
       )}
       {selectedAnalyticsProject && (
@@ -2616,9 +3245,20 @@ export const ProjectsView = ({
         <DealAnalysisModal
           project={selectedSetForDealAnalysis}
           companyType={companyType}
-          manufacturerId={manufacturerId}
+          manufacturerId={manufacturerId || companyData?.manufacturerId || 'e5om9lzxh'}
           onClose={() => setSelectedSetForDealAnalysis(null)}
-          onConfirmTransfer={() => handleConfirmTransferToProduction(selectedSetForDealAnalysis, setSubProjectsMap[selectedSetForDealAnalysis.id] || [])}
+          onConfirmTransfer={() =>
+            handleConfirmTransferToProduction(
+              selectedSetForDealAnalysis,
+              selectedSetForDealAnalysis.projects?.length
+                ? selectedSetForDealAnalysis.projects
+                : selectedSetForDealAnalysis.subProjects?.length
+                ? selectedSetForDealAnalysis.subProjects
+                : setSubProjectsMap[selectedSetForDealAnalysis.id]?.length
+                ? setSubProjectsMap[selectedSetForDealAnalysis.id]
+                : [selectedSetForDealAnalysis]
+            )
+          }
         />
       )}
 

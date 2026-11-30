@@ -26,9 +26,9 @@ function doc(db: any, ...pathParts: string[]) {
 }
 async function setDoc(docRef: any, data: any, options?: any) {
   await fetch(`/api/db/doc/${docRef.path}`, {
-    method: options?.merge ? 'PATCH' : 'PUT',
+    method: options?.merge ? 'PATCH' : 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ data })
+    body: JSON.stringify({ data, merge: Boolean(options?.merge) })
   });
 }
 async function updateDoc(docRef: any, data: any) {
@@ -181,45 +181,52 @@ export const ProjectSpecificationModal = ({
         targetManufacturerId: manufacturerId
       });
 
+      const setId = (project as any).setId || project.data?.setId || `set_${project.id}`;
+      const salonDisplayName = (project as any).companyName || 'Салон-партнер';
+
       // 2. Create project in production company with exact same ID
       const transferredData = {
         ...project,
-        name: `${project.name} (от ${(project as any).companyName || 'Салона'})`,
+        setId,
+        name: project.name,
         createdAt: timestamp,
         createdBy: project.id,
         createdByName: 'Система (Перенос)',
-        data: project.data,
+        data: {
+          ...(project.data || {}),
+          setId
+        },
         status: 'pending',
         isPartnerOrder: true,
         sourceCompanyId: companyId,
         sourceProjectId: project.id,
         originalSalonId: companyId,
-        originalSalonName: (project as any).companyName || 'Салон-партнер',
+        originalSalonName: salonDisplayName,
         targetManufacturerId: manufacturerId,
         sketches: sketches,
         specification: project.data
       };
 
-      await setDoc(doc(db, 'companies', manufacturerId, 'projects', project.id), transferredData);
       await setDoc(doc(db, 'companies', manufacturerId, 'partner_projects', project.id), transferredData);
 
-      // Also create a partner set so it displays in "Заказы партнеров" and "Проекты"
-      const setId = project.data?.setId || `set_${project.id}`;
+      // Also create a partner set so it displays in "Заказы партнеров"
       const partnerSetData = {
         id: setId,
         name: project.name,
         contractNumber: (project as any).contractNumber || project.data?.contractNumber || project.id.slice(0, 6),
+        contractDate: (project as any).contractDate || project.data?.contractDate || timestamp,
+        readyDate: (project as any).readyDate || project.data?.readyDate || null,
+        leadTimeDays: (project as any).leadTimeDays || project.data?.leadTimeDays || null,
         projectIds: [project.id],
         status: 'pending',
         originalSalonId: companyId,
-        originalSalonName: (project as any).companyName || 'Салон-партнер',
+        originalSalonName: salonDisplayName,
         targetManufacturerId: manufacturerId,
         isPartnerOrder: true,
         createdAt: timestamp,
         totalPrice: (project as any).totalPrice || project.data?.totalPrice || 0
       };
       await setDoc(doc(db, 'companies', manufacturerId, 'partner_sets', setId), partnerSetData);
-      await setDoc(doc(db, 'companies', manufacturerId, 'sets', setId), partnerSetData);
 
       // 3. Register in manufacturer's ERP orders queue
       try {

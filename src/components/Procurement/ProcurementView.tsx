@@ -106,9 +106,70 @@ export const ProcurementView = ({
 
     const isStageClosed = (stageId?: string) => {
         if (!stageId) return false;
-        const sid = String(stageId).toUpperCase();
-        return sid === 'WON' || sid === 'LOSE' || sid === 'APOLOGY' || sid.endsWith(':WON') || sid.endsWith(':LOSE') || sid.endsWith(':APOLOGY');
+        const sid = String(stageId).trim().toUpperCase();
+        return (
+            sid === 'WON' ||
+            sid === 'LOSE' ||
+            sid === 'APOLOGY' ||
+            sid.endsWith(':WON') ||
+            sid.endsWith(':LOSE') ||
+            sid.endsWith(':APOLOGY') ||
+            sid.includes(':LOSE') ||
+            sid.includes(':APOLOGY')
+        );
     };
+
+    const isSameStage = (st1?: string, st2?: string, catId?: string) => {
+        if (!st1 || !st2) return false;
+        const s1 = String(st1).trim().toUpperCase();
+        const s2 = String(st2).trim().toUpperCase();
+        if (s1 === s2) return true;
+        const cId = String(catId || '0').trim();
+        if (cId !== '0' && (`C${cId}:${s1}` === s2 || s1 === `C${cId}:${s2}`)) return true;
+        const stripPrefix = (s: string) => {
+            const idx = s.indexOf(':');
+            return idx !== -1 ? s.slice(idx + 1) : s;
+        };
+        return stripPrefix(s1) === stripPrefix(s2);
+    };
+
+    const allOrdersRef = React.useRef<any[]>([]);
+    const [localStages, setLocalStages] = useState<{ id: string; name: string }[]>([]);
+    const autoSyncedCompanyRef = React.useRef<string>('');
+
+    useEffect(() => {
+        const url = companyData?.bitrix24?.webhookUrl;
+        if (!url) return;
+        if (stages && stages.length > 0) {
+            setLocalStages(stages);
+            return;
+        }
+        let cancelled = false;
+        const catId = companyData?.bitrix24?.procurementCategoryId || '0';
+        const entityId = !catId || catId === '0' ? 'DEAL_STAGE' : `DEAL_STAGE_${catId}`;
+        fetch('/api/bitrix24/query', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                webhookUrl: url.trim(),
+                method: 'crm.status.list',
+                params: {
+                    filter: { ENTITY_ID: entityId },
+                    order: { SORT: 'ASC' }
+                }
+            })
+        })
+            .then(res => (res.ok ? res.json() : null))
+            .then(data => {
+                if (cancelled || !data?.result || !Array.isArray(data.result)) return;
+                const sorted = [...data.result].sort((a: any, b: any) => (Number(a.SORT) || 0) - (Number(b.SORT) || 0));
+                setLocalStages(sorted.map((st: any) => ({ id: String(st.STATUS_ID), name: `${st.NAME} (${st.STATUS_ID})` })));
+            })
+            .catch(() => {});
+        return () => {
+            cancelled = true;
+        };
+    }, [companyData?.bitrix24?.webhookUrl, companyData?.bitrix24?.procurementCategoryId, stages]);
 
     const isOrderProcurementCompleted = (order: any) => {
         const status = order.procurementStatus || {};
@@ -168,8 +229,6 @@ export const ProcurementView = ({
                 setEditSupplierId('');
                 setEditInvoice('');
                 setEditArrivalDate('');
-                                                   setEditIsCredit(false);
-                                                   setEditIsCredit(false);
                 setEditIsCredit(false);
             }
         }
@@ -227,6 +286,10 @@ export const ProcurementView = ({
         };
     }, []);
 
+    const effectiveStages = useMemo(() => {
+        return stages && stages.length > 0 ? stages : localStages;
+    }, [stages, localStages]);
+
     useEffect(() => {
         if (!companyData?.id) return;
         
@@ -235,45 +298,49 @@ export const ProcurementView = ({
                 id: doc.id,
                 ...doc.data()
             }));
+            allOrdersRef.current = allOrders;
             
+            const catId = companyData.bitrix24?.procurementCategoryId || '0';
             const procurementStageId = companyData.bitrix24?.procurementStageId;
             const finalStageId = companyData.bitrix24?.procurementFinalStageId;
 
-            if (!procurementStageId) {
-                setOrders(allOrders);
-                return;
-            }
-
             // Determine valid stages strictly based on configuration
-            let validStageIds: string[] = [procurementStageId];
-            if (stages && stages.length > 0) {
-                const stageIndex = stages.findIndex(s => s.id === procurementStageId);
-                const finalStageIndex = finalStageId ? stages.findIndex(s => s.id === finalStageId) : -1;
+            let validStageIds: string[] = procurementStageId ? [procurementStageId] : [];
+            if (procurementStageId && effectiveStages && effectiveStages.length > 0) {
+                const stageIndex = effectiveStages.findIndex(s => isSameStage(s.id, procurementStageId, catId));
+                const finalStageIndex = finalStageId ? effectiveStages.findIndex(s => isSameStage(s.id, finalStageId, catId)) : -1;
                 
                 if (stageIndex !== -1 && finalStageIndex !== -1 && finalStageIndex > stageIndex) {
                     // Strict slice between start and strictly before final stage, excluding closed stages
-                    validStageIds = stages.slice(stageIndex, finalStageIndex)
+                    validStageIds = effectiveStages.slice(stageIndex, finalStageIndex)
                         .map(s => s.id)
                         .filter(id => !isStageClosed(id));
-                    if (validStageIds.length === 0) validStageIds = [procurementStageId];
+                    if (validStageIds.length === 0) validStageIds = [effectiveStages[stageIndex].id];
                 } else if (stageIndex !== -1) {
-                    // When only procurementStageId is set, take ONLY this single stage!
-                    validStageIds = [procurementStageId];
+                    // When only procurementStageId is set (or finalStageIndex <= stageIndex), take ONLY this single stage
+                    validStageIds = [effectiveStages[stageIndex].id];
                 }
             }
 
             const filtered = allOrders.filter((o: any) => {
-                const stageRaw = String(o.b24DealStageId || o.b24StageId || '').trim();
-                const stageUpper = stageRaw.toUpperCase();
+                const stageRaw = String(o.b24DealStageId || o.b24StageId || o.stageId || '').trim();
                 
-                if (o.b24Closed || o.isProcurementInactive) return false;
-                if (stageUpper && isStageClosed(stageUpper)) return false;
+                if (o.b24Closed === true || o.b24Closed === 'Y' || o.closed === true || o.isProcurementInactive === true) {
+                    return false;
+                }
+                if (stageRaw && isStageClosed(stageRaw)) return false;
 
-                // When stages range is configured, strictly filter deals by stage
+                if (finalStageId && (!procurementStageId || !isSameStage(finalStageId, procurementStageId, catId))) {
+                    if (stageRaw && isSameStage(stageRaw, finalStageId, catId)) {
+                        return false;
+                    }
+                }
+
+                // When procurement stage is configured, strictly filter deals by stage
                 if (procurementStageId) {
                     if (!stageRaw) return false;
-                    const normalizedValid = validStageIds.map(s => String(s).toUpperCase());
-                    if (!normalizedValid.includes(stageUpper)) return false;
+                    const matchesValid = validStageIds.some(validId => isSameStage(stageRaw, validId, catId));
+                    if (!matchesValid) return false;
                 }
                 return true;
             });
@@ -282,11 +349,13 @@ export const ProcurementView = ({
         });
         
         return unsub;
-    }, [companyData?.id, db, collection, onSnapshot, stages, companyData.bitrix24?.procurementStageId, companyData.bitrix24?.procurementFinalStageId]);
+    }, [companyData?.id, db, collection, onSnapshot, effectiveStages, companyData.bitrix24?.procurementCategoryId, companyData.bitrix24?.procurementStageId, companyData.bitrix24?.procurementFinalStageId]);
 
-    const syncDeals = async () => {
+    const syncDeals = async (silent = false) => {
         if (!companyData.bitrix24?.webhookUrl || !companyData.bitrix24?.procurementStageId) {
-            alert("Настройте Bitrix24 (webhook и стадию снабжения) в настройках компании.");
+            if (!silent) {
+                alert("Настройте Bitrix24 (webhook и стадию снабжения) в настройках компании.");
+            }
             return;
         }
         
@@ -322,8 +391,11 @@ export const ProcurementView = ({
 
             // Sort stages by SORT strictly
             const allStages = (stagesData.result || []).sort((a: any, b: any) => (Number(a.SORT) || 0) - (Number(b.SORT) || 0));
-            const startIdx = allStages.findIndex((s: any) => s.STATUS_ID === startStageId);
-            const finalIdx = finalStageId ? allStages.findIndex((s: any) => s.STATUS_ID === finalStageId) : -1;
+            if (allStages.length > 0) {
+                setLocalStages(allStages.map((st: any) => ({ id: String(st.STATUS_ID), name: `${st.NAME} (${st.STATUS_ID})` })));
+            }
+            const startIdx = allStages.findIndex((s: any) => isSameStage(s.STATUS_ID, startStageId, catId));
+            const finalIdx = finalStageId ? allStages.findIndex((s: any) => isSameStage(s.STATUS_ID, finalStageId, catId)) : -1;
             
             if (startIdx === -1) {
                  throw new Error("Стадия снабжения не найдена в списке стадий B24");
@@ -333,11 +405,11 @@ export const ProcurementView = ({
             if (finalIdx !== -1 && finalIdx > startIdx) {
                 validStageIds = allStages.slice(startIdx, finalIdx)
                     .filter((s: any) => !isStageClosed(s.STATUS_ID) && s.SEMANTICS !== 'S' && s.SEMANTICS !== 'F')
-                    .map((s: any) => s.STATUS_ID);
-                if (validStageIds.length === 0) validStageIds = [startStageId];
+                    .map((s: any) => String(s.STATUS_ID));
+                if (validStageIds.length === 0) validStageIds = [String(allStages[startIdx].STATUS_ID)];
             } else {
                 // Take strictly the single configured start stage!
-                validStageIds = [startStageId];
+                validStageIds = [String(allStages[startIdx].STATUS_ID)];
             }
             
             const dealsRes = await fetch("/api/bitrix24/query", {
@@ -370,7 +442,10 @@ export const ProcurementView = ({
             } catch (e) {
                 throw new Error("Bitrix24: Неверный ответ сервера при загрузке сделок.");
             }
-            const deals = dealsData.result || [];
+            const deals = (dealsData.result || []).filter((d: any) => {
+                if (d.CLOSED === 'Y' || isStageClosed(d.STAGE_ID)) return false;
+                return validStageIds.some(v => isSameStage(d.STAGE_ID, v, catId));
+            });
             const activeB24Ids = new Set(deals.map((d: any) => String(d.ID)));
             
             const mappings = companyData.bitrix24.fieldMappings || {};
@@ -404,7 +479,7 @@ export const ProcurementView = ({
                     "Столешницы и стеновые камень/компактплиты": mappings.expenseStoneCountertops,
                 };
 
-                const existingDoc = orders.find(o => o.id === orderId);
+                const existingDoc = allOrdersRef.current.find(o => o.id === orderId) || orders.find(o => o.id === orderId);
                 const currentStatus = existingDoc?.procurementStatus || {};
 
                 CATEGORIES.forEach(cat => {
@@ -459,37 +534,73 @@ export const ProcurementView = ({
                 }, { merge: true });
             }
 
-            // Cleanup/update previously synced deals that are no longer active in procurement
-            const staleOrders = orders.filter((o: any) => o.b24DealId && !activeB24Ids.has(String(o.b24DealId)));
+            // Cleanup/update ALL previously synced deals in projectSets that are no longer in the active stage range
+            const allStoredOrders = allOrdersRef.current.length > 0 ? allOrdersRef.current : orders;
+            const staleOrders = allStoredOrders.filter((o: any) => {
+                if (o.isProcurementInactive === true && o.b24Closed === true) return false;
+                const dealId = o.b24DealId ? String(o.b24DealId) : (String(o.id || '').startsWith('b24_') ? String(o.id).replace(/^b24_/, '') : '');
+                if (!dealId) return false;
+                return !activeB24Ids.has(dealId);
+            });
+
             if (staleOrders.length > 0) {
-                const staleIds = staleOrders.map((o: any) => String(o.b24DealId));
-                try {
-                    const checkRes = await fetch("/api/bitrix24/query", {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({
-                            webhookUrl: companyData.bitrix24.webhookUrl,
-                            method: "crm.deal.list",
-                            params: {
-                                filter: { ID: staleIds },
-                                select: ["ID", "STAGE_ID", "CLOSED"]
+                const staleIdToOrder = new Map<string, any>();
+                staleOrders.forEach((o: any) => {
+                    const dealId = o.b24DealId ? String(o.b24DealId) : String(o.id).replace(/^b24_/, '');
+                    if (dealId) staleIdToOrder.set(dealId, o);
+                });
+                const staleIds = Array.from(staleIdToOrder.keys());
+                const CHUNK_SIZE = 50;
+                for (let i = 0; i < staleIds.length; i += CHUNK_SIZE) {
+                    const chunkIds = staleIds.slice(i, i + CHUNK_SIZE);
+                    try {
+                        const checkRes = await fetch("/api/bitrix24/query", {
+                            method: "POST",
+                            headers: { "Content-Type": "application/json" },
+                            body: JSON.stringify({
+                                webhookUrl: companyData.bitrix24.webhookUrl,
+                                method: "crm.deal.list",
+                                params: {
+                                    filter: { ID: chunkIds },
+                                    select: ["ID", "STAGE_ID", "CLOSED", "CATEGORY_ID"]
+                                }
+                            })
+                        });
+                        if (checkRes.ok) {
+                            const checkData = await checkRes.json();
+                            const checkList = Array.isArray(checkData.result) ? checkData.result : [];
+                            const returnedIds = new Set<string>();
+                            for (const cd of checkList) {
+                                const cid = String(cd.ID);
+                                returnedIds.add(cid);
+                                const isWrongCategory = cd.CATEGORY_ID !== undefined && String(cd.CATEGORY_ID) !== String(catId);
+                                const isOutOfStage = !validStageIds.some(v => isSameStage(cd.STAGE_ID, v, catId));
+                                const isClosed = cd.CLOSED === 'Y' || isStageClosed(cd.STAGE_ID);
+                                if (isClosed || isOutOfStage || isWrongCategory) {
+                                    const targetOrder = staleIdToOrder.get(cid);
+                                    const targetDocId = targetOrder?.id || `b24_${cid}`;
+                                    await updateDoc(doc(db, 'companies', companyData.id, 'projectSets', targetDocId), {
+                                        b24DealStageId: cd.STAGE_ID,
+                                        b24Closed: isClosed,
+                                        isProcurementInactive: true
+                                    });
+                                }
                             }
-                        })
-                    });
-                    const checkData = await checkRes.json();
-                    const checkList = checkData.result || [];
-                    for (const cd of checkList) {
-                        const isInactive = cd.CLOSED === 'Y' || !validStageIds.includes(cd.STAGE_ID) || isStageClosed(cd.STAGE_ID);
-                        if (isInactive) {
-                            await updateDoc(doc(db, 'companies', companyData.id, 'projectSets', `b24_${cd.ID}`), {
-                                b24DealStageId: cd.STAGE_ID,
-                                b24Closed: cd.CLOSED === 'Y',
-                                isProcurementInactive: true
-                            });
+                            // Any deal in chunkIds that was not returned by Bitrix24 (deleted or inaccessible) or still not in activeB24Ids
+                            for (const requestedId of chunkIds) {
+                                if (!returnedIds.has(requestedId)) {
+                                    const targetOrder = staleIdToOrder.get(requestedId);
+                                    if (targetOrder && !targetOrder.isProcurementInactive) {
+                                        await updateDoc(doc(db, 'companies', companyData.id, 'projectSets', targetOrder.id), {
+                                            isProcurementInactive: true
+                                        });
+                                    }
+                                }
+                            }
                         }
+                    } catch (err) {
+                        console.warn("Could not check stale deals chunk:", err);
                     }
-                } catch (err) {
-                    console.warn("Could not check stale deals:", err);
                 }
             }
         } catch (e: any) {
@@ -498,6 +609,18 @@ export const ProcurementView = ({
             setIsSyncing(false);
         }
     };
+
+    useEffect(() => {
+        if (
+            companyData?.id &&
+            companyData?.bitrix24?.webhookUrl &&
+            companyData?.bitrix24?.procurementStageId &&
+            autoSyncedCompanyRef.current !== `${companyData.id}_${companyData.bitrix24.procurementStageId}_${companyData.bitrix24.procurementFinalStageId || ''}`
+        ) {
+            autoSyncedCompanyRef.current = `${companyData.id}_${companyData.bitrix24.procurementStageId}_${companyData.bitrix24.procurementFinalStageId || ''}`;
+            syncDeals(true);
+        }
+    }, [companyData?.id, companyData?.bitrix24?.webhookUrl, companyData?.bitrix24?.procurementStageId, companyData?.bitrix24?.procurementFinalStageId]);
 
     const handleUpdateStatus = async () => {
         if (!editingCell) return;

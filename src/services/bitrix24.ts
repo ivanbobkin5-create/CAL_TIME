@@ -309,8 +309,8 @@ export const initBitrix24 = (): Promise<Bitrix24Context> => {
               if (foundEmail && !foundEmail.includes("bitrix24.ru")) {
                 bx24Context.userEmail = foundEmail;
                 finishResolve(bx24Context);
-              } else {
-                // If user.current did not return real email, query portal administrators via user.get
+              } else if (!foundUserId && !foundName) {
+                // Only fall back to portal administrators if user.current returned no user at all
                 try {
                   window.BX24.callMethod("user.get", { ADMIN: "Y" }, (admRes: any) => {
                     if (admRes && typeof admRes.data === "function") {
@@ -339,6 +339,8 @@ export const initBitrix24 = (): Promise<Bitrix24Context> => {
                 } catch (_) {
                   finishResolve(bx24Context);
                 }
+              } else {
+                finishResolve(bx24Context);
               }
             });
           } else {

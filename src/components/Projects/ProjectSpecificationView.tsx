@@ -50,6 +50,7 @@ const serverTimestamp = () => new Date().toISOString();
 import { cn } from '../../lib/utils';
 import { SketchAnnotator } from './SketchAnnotator';
 import { CoefficientDiffBanner, normalizeCoefficients } from './CoefficientDiffBanner';
+import { buildProjectsSummary } from '../../lib/projectSummary';
 
 
 interface Project {
@@ -289,45 +290,52 @@ export const ProjectSpecificationView = ({
         targetManufacturerId: manufacturerId
       });
 
-      // 2. Create project in production company with exact same ID
+      const setId = (project as any).setId || project.data?.setId || `set_${project.id}`;
+      const salonDisplayName = (project as any).companyName || (project as any).originalSalonName || 'Салон-партнер';
+
+      // 2. Create project in production company's partner_projects with exact same ID
       const transferredData = {
         ...project,
-        name: `${project.name} (от ${(project as any).companyName || 'Салона'})`,
+        setId,
+        name: project.name,
         createdAt: timestamp,
         createdBy: project.id,
         createdByName: 'Система (Перенос)',
-        data: project.data,
+        data: {
+          ...(project.data || {}),
+          setId
+        },
         status: 'pending',
         isPartnerOrder: true,
         sourceCompanyId: companyId,
         sourceProjectId: project.id,
         originalSalonId: companyId,
-        originalSalonName: (project as any).companyName || 'Салон-партнер',
+        originalSalonName: salonDisplayName,
         targetManufacturerId: manufacturerId,
         sketches: sketches,
         specification: project.data
       };
 
-      await setDoc(doc(db, 'companies', manufacturerId, 'projects', project.id), transferredData);
       await setDoc(doc(db, 'companies', manufacturerId, 'partner_projects', project.id), transferredData);
 
-      // Also create a partner set so it displays in "Заказы партнеров" and "Проекты"
-      const setId = project.data?.setId || `set_${project.id}`;
+      // Also create a partner set so it displays in "Заказы партнеров"
       const partnerSetData = {
         id: setId,
         name: project.name,
         contractNumber: (project as any).contractNumber || project.data?.contractNumber || project.id.slice(0, 6),
+        contractDate: (project as any).contractDate || project.data?.contractDate || timestamp,
+        readyDate: (project as any).readyDate || project.data?.readyDate || null,
+        leadTimeDays: (project as any).leadTimeDays || project.data?.leadTimeDays || null,
         projectIds: [project.id],
         status: 'pending',
         originalSalonId: companyId,
-        originalSalonName: (project as any).companyName || 'Салон-партнер',
+        originalSalonName: salonDisplayName,
         targetManufacturerId: manufacturerId,
         isPartnerOrder: true,
         createdAt: timestamp,
         totalPrice: (project as any).totalPrice || project.data?.totalPrice || 0
       };
       await setDoc(doc(db, 'companies', manufacturerId, 'partner_sets', setId), partnerSetData);
-      await setDoc(doc(db, 'companies', manufacturerId, 'sets', setId), partnerSetData);
 
       // 3. Register in manufacturer's ERP orders queue
       try {
@@ -427,16 +435,40 @@ export const ProjectSpecificationView = ({
 
             {/* Materials, Edges and Facades Section (New Styled Format) */}
             <section className="space-y-6">
+              {(() => {
+                const liveSummary = buildProjectsSummary([project]);
+                const totalProductionPrice = liveSummary.totalProductionPrice;
+                const totalHardwarePrice = liveSummary.totalHardwarePrice || 0;
+                const totalServicesPrice = (liveSummary.totalServicesPrice || 0) + (liveSummary.totalDeliveryPrice || 0) + (liveSummary.totalAssemblyPrice || 0);
+                const finalDisplayTotal = localTotalPrice || liveSummary.totalOverall || 0;
+
+                return (
               <div className="bg-[#f0f7ff] rounded-[1.5rem] border border-[#e0eefc] p-6 shadow-sm">
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex flex-wrap items-center justify-between gap-4 mb-4">
                   <div className="flex items-center gap-2">
                     <div className="w-1.5 h-4 bg-blue-600 rounded-full" />
                     <h3 className="text-sm font-bold text-[#003580]">Материалы, кромка и фасады</h3>
                   </div>
-                  {localTotalPrice > 0 && (
-                    <div className="text-right">
-                      <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest block mb-1">Итоговая сумма:</span>
-                      <span className="text-xl font-black text-blue-600">{localTotalPrice.toLocaleString()} ₽</span>
+                  {finalDisplayTotal > 0 && (
+                    <div className="flex flex-wrap items-center gap-4 sm:gap-6">
+                      <div className="text-right">
+                        <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Продукция:</span>
+                        <span className="text-sm font-black text-gray-800">{totalProductionPrice.toLocaleString()} ₽</span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Фурнитура и товары:</span>
+                        <span className="text-sm font-black text-gray-800">{totalHardwarePrice.toLocaleString()} ₽</span>
+                      </div>
+                      {totalServicesPrice > 0 && (
+                        <div className="text-right">
+                          <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Услуги:</span>
+                          <span className="text-sm font-black text-gray-800">{totalServicesPrice.toLocaleString()} ₽</span>
+                        </div>
+                      )}
+                      <div className="text-right pl-4 border-l border-blue-200">
+                        <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest block mb-0.5">Итоговая сумма:</span>
+                        <span className="text-xl font-black text-blue-600">{finalDisplayTotal.toLocaleString()} ₽</span>
+                      </div>
                     </div>
                   )}
                 </div>
@@ -447,18 +479,17 @@ export const ProjectSpecificationView = ({
                     const materials: any[] = [];
                     const data = project.data || {};
                     const summary = data.summary || {};
-                    
-                    // Если есть предобработанные данные из заказа (Set)
-                    if (summary.materials) {
-                      materials.push(...summary.materials.map((m: any) => ({ ...m, type: m.type || 'material' })));
-                    }
-                    if (summary.hardware) {
-                      materials.push(...summary.hardware.map((h: any) => ({ ...h, type: 'hardware' })));
-                    }
-                    
-                    // Если нет предобработанных, берем из summaryRows (для одиночного проекта)
-                    if (materials.length === 0 && data.summaryRows) {
+
+                    // Для проекта с актуальными summaryRows приоритетно используем их, чтобы устаревший summary не подменял состав
+                    if (Array.isArray(data.summaryRows) && data.summaryRows.length > 0) {
                       materials.push(...data.summaryRows);
+                    } else {
+                      if (summary.materials) {
+                        materials.push(...summary.materials.map((m: any) => ({ ...m, type: m.type || 'material' })));
+                      }
+                      if (summary.hardware) {
+                        materials.push(...summary.hardware.map((h: any) => ({ ...h, type: 'hardware' })));
+                      }
                     }
 
                     return materials.reduce((acc: any, row: any) => {
@@ -550,6 +581,8 @@ export const ProjectSpecificationView = ({
                   )}
                 </div>
               </div>
+                );
+              })()}
             </section>
 
             {/* Sketches Section */}

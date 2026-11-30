@@ -1,6 +1,7 @@
 import React, { useRef, useState, useMemo, useEffect } from "react";
 import { Phone, User, MessageSquare, Send, CheckCircle2, Image as ImageIcon, Briefcase, FileText, Printer, Download, Paperclip, Loader2 } from "lucide-react";
 import { attachDocumentPdfToBitrix24Deal } from "../../services/bitrix24";
+import { buildProjectsSummary } from "../../lib/projectSummary";
 
 export const CommercialProposalPrintView = ({
   projects,
@@ -17,7 +18,13 @@ export const CommercialProposalPrintView = ({
   catalogProducts?: any[];
   onClose: () => void;
 }) => {
-  const summary = setData?.summary || {};
+  const summary = useMemo(() => {
+    const hasRows = Array.isArray(projects) && projects.some((p) => Array.isArray(p?.data?.summaryRows) && p.data.summaryRows.length > 0);
+    if (hasRows) {
+      return buildProjectsSummary(projects, { useSeparateDelivery: Boolean(setData?.useSeparateDelivery) });
+    }
+    return setData?.summary || buildProjectsSummary(projects || []);
+  }, [projects, setData]);
   const contentRef = useRef<HTMLDivElement>(null);
   const [employees, setEmployees] = useState<any[]>(initialEmployees);
 
@@ -187,7 +194,10 @@ export const CommercialProposalPrintView = ({
 
   const getProjectItemPrice = (projectItem: any) => {
     const incl = config.includes;
-    const subSummary = projectItem.data?.summary || {};
+    const subSummary =
+      Array.isArray(projectItem?.data?.summaryRows) && projectItem.data.summaryRows.length > 0
+        ? buildProjectsSummary([projectItem])
+        : projectItem.data?.summary || {};
     const subServiceData = projectItem.data?.serviceData || {};
 
     const matPrice = (subSummary.totalMaterialsPrice || 0) + (subSummary.totalFacadePrice || 0) + (subSummary.totalCustomFacadePrice || 0);
@@ -382,32 +392,98 @@ export const CommercialProposalPrintView = ({
     window.print();
   };
 
-  // Dynamic helper for presenting hardware descriptions and types elegantly
+  const cleanDecorValue = (val: any) => {
+    const str = String(val || "").trim();
+    if (!str) return "";
+    const lower = str.toLowerCase();
+    if (
+      lower === "-" ||
+      lower === "—" ||
+      lower === "не указан" ||
+      lower === "не выбран" ||
+      lower === "нет" ||
+      lower === "по умолчанию" ||
+      lower.includes("входит в стоимость")
+    ) {
+      return "";
+    }
+    return str;
+  };
+
+  // Deduplicate repeated parenthetical names like "Ручка МОНТЕ (Ручка МОНТЕ 128/150)"
+  const cleanProductTitle = (raw: string) => {
+    const str = String(raw || "").trim();
+    const match = str.match(/^(.+?)\s*\(([^()]+)\)\s*$/);
+    if (match) {
+      const outer = match[1].trim();
+      const inner = match[2].trim();
+      const outerPrefix = outer.toLowerCase().slice(0, Math.min(18, outer.length));
+      if (outerPrefix.length >= 6 && inner.toLowerCase().startsWith(outerPrefix)) {
+        return inner.length >= outer.length ? inner : outer;
+      }
+    }
+    return str;
+  };
+
+  // Dynamic helper for presenting hardware descriptions cleanly without false positives
   const formatHardwareName = (h: any) => {
-    const nameLower = (h.name || "").toLowerCase();
+    const cleanedOriginal = cleanProductTitle(h.name || "");
+    const nameLower = cleanedOriginal.toLowerCase();
     const subLower = (h.sub || "").toLowerCase();
-    
-    let isHinge = nameLower.includes("петл") || subLower.includes("петл") || nameLower.includes("hinge");
-    let isRunner = nameLower.includes("направл") || subLower.includes("направл") || nameLower.includes("runner") || nameLower.includes("ящик") || nameLower.includes("box");
-    
-    let badge = "";
-    let enrichedName = h.name;
+
+    const isAccessoryNotHinge =
+      nameLower.includes("заглушк") ||
+      nameLower.includes("планк") ||
+      nameLower.includes("ответн") ||
+      nameLower.includes("адаптер") ||
+      nameLower.includes("накладк") ||
+      nameLower.includes("ограничител") ||
+      nameLower.includes("демпфер") ||
+      nameLower.includes("амортизатор");
+
+    const isHinge =
+      !isAccessoryNotHinge &&
+      (nameLower.includes("петл") || subLower.includes("петл") || nameLower.includes("hinge"));
+
+    const isRunner =
+      !isAccessoryNotHinge &&
+      (nameLower.includes("направл") ||
+        subLower.includes("направл") ||
+        nameLower.includes("runner") ||
+        nameLower.includes("ящик") ||
+        nameLower.includes("box"));
+
+    let detail = "";
+    let enrichedName = cleanedOriginal;
 
     if (isHinge) {
-      const withCloser = nameLower.includes("довод") || nameLower.includes("soft") || nameLower.includes("blum") || nameLower.includes("hettich") || nameLower.includes("sensys") || nameLower.includes("clip top") || nameLower.includes("плавн");
-      enrichedName = withCloser 
-        ? `Петли с доводчиком плавного закрывания` 
-        : `Петли мебельные стандартные (без доводчика)`;
-      badge = h.name; // Keep the original detailed product brand/code as badge
+      const withCloser =
+        nameLower.includes("довод") ||
+        nameLower.includes("soft") ||
+        nameLower.includes("blum") ||
+        nameLower.includes("hettich") ||
+        nameLower.includes("sensys") ||
+        nameLower.includes("clip top") ||
+        nameLower.includes("плавн");
+      enrichedName = withCloser
+        ? "Петли с доводчиком плавного закрывания"
+        : "Петли мебельные";
+      detail = cleanedOriginal;
     } else if (isRunner) {
-      const isUndermount = nameLower.includes("скрыт") || nameLower.includes("скрыт. монтажа") || nameLower.includes("tandem") || nameLower.includes("legrabox") || nameLower.includes("movento") || nameLower.includes("actro") || nameLower.includes("quadro") || nameLower.includes("скрытого");
-      enrichedName = isUndermount 
-        ? `Направляющие ящиков скрытого монтажа с доводчиком` 
-        : `Телескопические направляющие ящиков полного выдвижения`;
-      badge = h.name;
+      const isUndermount =
+        nameLower.includes("скрыт") ||
+        nameLower.includes("tandem") ||
+        nameLower.includes("legrabox") ||
+        nameLower.includes("movento") ||
+        nameLower.includes("actro") ||
+        nameLower.includes("quadro");
+      enrichedName = isUndermount
+        ? "Направляющие скрытого монтажа с доводчиком"
+        : "Направляющие ящиков полного выдвижения";
+      detail = cleanedOriginal;
     }
 
-    return { enrichedName, badge };
+    return { enrichedName, detail };
   };
 
   return (
@@ -747,99 +823,177 @@ export const CommercialProposalPrintView = ({
               </div>
 
               {projects.map((projectItem, pIdx) => {
-                const subSummary = projectItem.data?.summary || {};
+                const subSummary =
+                  Array.isArray(projectItem?.data?.summaryRows) && projectItem.data.summaryRows.length > 0
+                    ? buildProjectsSummary([projectItem])
+                    : projectItem.data?.summary || {};
                 const localMat = subSummary.materials || [];
                 const localHdw = subSummary.hardware || [];
 
+                const compactMaterials = (() => {
+                  const rows: Array<{
+                    name: string;
+                    meta: string[];
+                    qty: string;
+                    edges: string[];
+                  }> = [];
+
+                  localMat.forEach((m: any) => {
+                    const name = String(m.name || "").trim();
+                    if (!name) return;
+                    const nameLower = name.toLowerCase();
+                    const decor = cleanDecorValue(m.decor);
+                    const sub = cleanDecorValue(m.subType || m.subtype || m.partType || m.sub);
+                    const qty = String(m.qty || "").trim();
+                    const isEdge =
+                      m.type === "edge" ||
+                      m.type === "product_edge" ||
+                      nameLower.includes("кромка");
+
+                    if (isEdge && rows.length > 0) {
+                      const edgeDesc = [
+                        name,
+                        decor,
+                        sub,
+                        config.showQuantity && qty ? qty : "",
+                      ]
+                        .filter(Boolean)
+                        .join(" ");
+                      rows[rows.length - 1].edges.push(edgeDesc);
+                    } else {
+                      const meta = [decor, sub].filter(
+                        (v, idx, arr) => v && v.toLowerCase() !== nameLower && arr.indexOf(v) === idx
+                      );
+                      rows.push({
+                        name,
+                        meta,
+                        qty: config.showQuantity ? qty : "",
+                        edges: [],
+                      });
+                    }
+                  });
+
+                  return rows;
+                })();
+
+                const validHardware = localHdw.filter((h: any) => h?.name);
+
                 return (
-                  <div key={pIdx} className="bg-white rounded-2xl border border-gray-100 overflow-hidden shadow-sm p-5 space-y-4 break-inside-avoid">
-                    <div className="flex justify-between items-center bg-gray-50 p-3 rounded-xl">
+                  <div key={pIdx} className="bg-white rounded-2xl border border-slate-200/80 overflow-hidden p-5 space-y-4">
+                    <div className="flex justify-between items-center bg-slate-50 px-3.5 py-2.5 rounded-xl break-inside-avoid">
                       <div className="text-left">
-                        <h3 className="font-bold text-gray-900 text-sm">
+                        <h3 className="font-bold text-slate-900 text-sm">
                           Изделие: {projectItem.name}
                         </h3>
-                        <p className="text-[10px] text-gray-400 mt-0.5">Габариты и чертеж согласованы с заказчиком</p>
+                        <p className="text-[10px] text-slate-500 mt-0.5">Габариты и чертеж согласованы с заказчиком</p>
                       </div>
                       
                       {showItemPrices && (
                         <div className="text-right">
-                          <p className="text-[11px] text-gray-400 font-medium">Стоимость изделия</p>
-                          <span className="text-sm font-black text-indigo-700">
+                          <p className="text-[10px] text-slate-500 font-medium">Стоимость изделия</p>
+                          <span className="text-sm font-black text-indigo-700 tabular-nums whitespace-nowrap">
                             {(getProjectItemPrice(projectItem) || 0).toLocaleString()} ₽
                           </span>
                         </div>
                       )}
                     </div>
 
-                    {/* CONCISE AND BEAUTIFUL MATERIALS BOX */}
-                    {showDetailedMaterials && localMat.length > 0 && (
-                      <div className="space-y-2 pt-1 text-left">
-                        <span className="font-extrabold text-[10px] text-gray-400 uppercase tracking-widest block mb-1">
-                          📋 Используемые материалы
-                        </span>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pl-1">
-                          {localMat.map((m: any, mIdx: number) => {
-                            const decor = m.decor && m.decor !== "Не указан" && m.decor !== "-" ? m.decor : "";
-                            const sub = m.subType || m.subtype || m.partType || m.sub || "";
-                            const qty = m.qty || "";
-                            return (
-                              <div key={mIdx} className="flex justify-between items-start gap-3 text-gray-700 bg-white hover:bg-gray-50/50 p-2.5 rounded-xl text-xs transition-colors border border-gray-100 break-inside-avoid">
-                                <div className="flex items-start gap-2">
-                                  <div className="w-1.5 h-1.5 rounded-full bg-indigo-505 bg-indigo-500 mt-1.5 flex-shrink-0" />
-                                  <div className="flex flex-col gap-0.5">
-                                    <span className="font-bold text-gray-800 leading-tight">
-                                      {m.name}
-                                    </span>
-                                    {(decor || sub) && (
-                                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                                        {decor && <span className="text-[10px] text-gray-500 bg-gray-100 px-1.5 py-0.5 rounded-md font-medium">декор: {decor}</span>}
-                                        {sub && <span className="text-[10px] text-indigo-600 bg-indigo-50 px-1.5 py-0.5 rounded-md font-medium">{sub}</span>}
-                                      </div>
-                                    )}
-                                  </div>
-                                </div>
-                                {config.showQuantity && qty && (
-                                  <span className="font-bold text-gray-550 bg-gray-50 border border-gray-100 text-gray-600 px-2 py-0.5 rounded-lg text-[10px] whitespace-nowrap self-center font-mono">
-                                    {qty}
+                    {/* COMPACT MATERIALS LIST */}
+                    {showDetailedMaterials && compactMaterials.length > 0 && (
+                      <div className="text-left">
+                        <div className="flex items-baseline justify-between pb-1.5 border-b border-slate-200">
+                          <span className="font-bold text-[10.5px] text-slate-700 tracking-wide">
+                            Материалы и фасады
+                          </span>
+                          <span className="text-[10px] text-slate-400 tabular-nums">
+                            {compactMaterials.length} поз.
+                          </span>
+                        </div>
+                        <div className="divide-y divide-slate-100">
+                          {compactMaterials.map((mat, mIdx) => (
+                            <div
+                              key={mIdx}
+                              className="py-1.5 flex items-baseline justify-between gap-4 text-[11px] leading-snug break-inside-avoid"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <span className="font-semibold text-slate-900">{mat.name}</span>
+                                {mat.meta.length > 0 && (
+                                  <span className="text-slate-500 font-normal">
+                                    {" · "}
+                                    {mat.meta.join(" · ")}
+                                  </span>
+                                )}
+                                {mat.edges.length > 0 && (
+                                  <span className="text-slate-400 text-[10px] font-normal">
+                                    {" (+ "}
+                                    {mat.edges.join(", ")}
+                                    {")"}
                                   </span>
                                 )}
                               </div>
-                            );
-                          })}
+                              {mat.qty && (
+                                <span className="text-[10.5px] font-medium text-slate-600 whitespace-nowrap tabular-nums shrink-0">
+                                  {mat.qty}
+                                </span>
+                              )}
+                            </div>
+                          ))}
                         </div>
                       </div>
                     )}
 
-                    {/* DYNAMIC AND ENRICHED HARDWARE BOX */}
-                    {showDetailedHardware && localHdw.length > 0 && (
-                      <div className="space-y-2 mt-3 pt-3 border-t border-gray-100 text-left">
-                        <span className="font-extrabold text-[10px] text-gray-400 uppercase tracking-widest block mb-1">
-                          ⚙️ Фурнитура и комплектующие
-                        </span>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pl-1">
-                          {localHdw.map((h: any, hIdx: number) => {
-                            const { enrichedName, badge } = formatHardwareName(h);
-                            const decor = h.decor && h.decor !== "Не указан" && h.decor !== "-" ? h.decor : "";
-                            const qty = h.qty || "";
+                    {/* COMPACT HARDWARE LIST */}
+                    {showDetailedHardware && validHardware.length > 0 && (
+                      <div className="text-left pt-1">
+                        <div className="flex items-baseline justify-between pb-1.5 border-b border-slate-200">
+                          <span className="font-bold text-[10.5px] text-slate-700 tracking-wide">
+                            Фурнитура и комплектующие
+                          </span>
+                          <span className="text-[10px] text-slate-400 tabular-nums">
+                            {validHardware.length} поз.
+                          </span>
+                        </div>
+                        <div className="divide-y divide-slate-100">
+                          {validHardware.map((h: any, hIdx: number) => {
+                            const { enrichedName, detail } = formatHardwareName(h);
+                            const decor = cleanDecorValue(h.decor);
+                            const rawQty = String(h.qty || "").trim();
+                            const qtyDisplay = rawQty
+                              ? /шт|м|усл|л\.|к-т/i.test(rawQty)
+                                ? rawQty
+                                : `${rawQty} шт`
+                              : "";
+
                             return (
-                              <div key={hIdx} className="flex justify-between items-start gap-3 text-gray-700 bg-white hover:bg-gray-50/50 p-2.5 rounded-xl text-xs transition-colors border border-gray-100 break-inside-avoid">
-                                <div className="flex items-start gap-2">
-                                  <div className="w-1.5 h-1.5 rounded-full bg-pink-500 mt-1.5 flex-shrink-0" />
-                                  <div className="flex flex-col gap-0.5">
-                                    <span className="font-bold text-gray-800 leading-tight">
+                              <div
+                                key={hIdx}
+                                className="py-1.5 flex items-baseline justify-between gap-4 text-[11px] leading-snug break-inside-avoid"
+                              >
+                                <div className="min-w-0 flex-1 flex items-baseline gap-2">
+                                  <span className="text-[10px] text-slate-400 tabular-nums w-4 shrink-0 text-right">
+                                    {hIdx + 1}.
+                                  </span>
+                                  <div className="min-w-0 flex-1">
+                                    <span className="font-medium text-slate-800">
                                       {enrichedName}
                                     </span>
-                                    {(decor || badge) && (
-                                      <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
-                                        {decor && <span className="text-[10px] text-gray-500 bg-gray-100 px-1.5 py-0.5 rounded-md font-medium">декор: {decor}</span>}
-                                        {badge && <span className="text-[10px] text-pink-650 text-pink-700 bg-pink-50 px-1.5 py-0.5 rounded-md font-medium">{badge}</span>}
-                                      </div>
+                                    {detail && detail.toLowerCase() !== enrichedName.toLowerCase() && (
+                                      <span className="text-slate-400 text-[10px] font-normal">
+                                        {" — "}
+                                        {detail}
+                                      </span>
+                                    )}
+                                    {decor && (
+                                      <span className="text-slate-500 text-[10px] font-normal">
+                                        {" · "}
+                                        {decor}
+                                      </span>
                                     )}
                                   </div>
                                 </div>
-                                {qty && (
-                                  <span className="font-bold text-pink-600 bg-pink-50 border border-pink-100/50 px-2 py-0.5 rounded-lg text-[10px] whitespace-nowrap self-center font-mono">
-                                    {qty}
+                                {qtyDisplay && (
+                                  <span className="text-[10.5px] font-medium text-slate-600 whitespace-nowrap tabular-nums shrink-0">
+                                    {qtyDisplay}
                                   </span>
                                 )}
                               </div>
