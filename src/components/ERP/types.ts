@@ -328,6 +328,21 @@ export interface OrderHardwareItem {
   category?: string;         // Категория (Петли, Направляющие, Крепеж, Ручки, Опоры, Профиль, Подсветка, Разное)
   packedQuantity: number;    // Уже упакованное количество по сформированным коробкам
   notes?: string;            // Примечание (например, "для верхних шкафов", "с доводчиком")
+  // Модификация требуемого количества (вплоть до 0, с сохранением строки в списке)
+  originalQuantity?: number;
+  isQuantityModified?: boolean;
+  // Замена позиции на товар со склада
+  replacedFromName?: string;
+  replacedFromArticle?: string;
+  warehouseItemId?: string;
+  warehouseItemName?: string;
+  warehouseReplacementDeductionDone?: boolean;
+  // Разделение длинномерных позиций (столешницы, цоколь, стеновые, профиля) на отрезки
+  isSegment?: boolean;
+  segmentIndex?: number;
+  segmentTotal?: number;
+  parentHardwareId?: string;
+  parentOriginalQuantity?: number;
 }
 
 export interface OrderPackageHardwareItem {

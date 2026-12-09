@@ -36,8 +36,13 @@ import { cn } from '../../../lib/utils';
 import { MaterialResidual, ERPEmployee, ProductionOrder } from '../types';
 import { ERPMaterialResidualsView } from './ERPMaterialResidualsView';
 import { InventoryModal } from '../../Procurement/InventoryModal';
-import { ImportCalculatorCatalogModal, detectWarehouseCategory } from '../components/ImportCalculatorCatalogModal';
+import { ImportCalculatorCatalogModal } from '../components/ImportCalculatorCatalogModal';
 import { WarehouseInventoryAuditView } from './WarehouseInventoryAuditView';
+import {
+  buildWarehouseCategoriesList,
+  detectWarehouseCategory,
+  normalizeWarehouseCategory,
+} from '../../../lib/warehouseCategories';
 import { LDSP_DATABASE } from '../../../constants';
 import {
   formatLdspTitle,
@@ -109,22 +114,6 @@ interface WarehouseViewProps {
   onDeleteResidual: (id: string) => void;
 }
 
-const CALCULATOR_CATEGORIES = [
-  'Все категории',
-  'ЛДСП',
-  'МДФ',
-  'Фасады',
-  'Кромка',
-  'Фурнитура',
-  'Столешницы',
-  'Метизы и крепеж',
-  'Химия и клей',
-  'Профили и цоколи',
-  'Упаковка',
-  'Инструменты',
-  'Другое'
-];
-
 export const WarehouseView: React.FC<WarehouseViewProps> = ({
   residuals,
   currentUser,
@@ -159,6 +148,8 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({
   const [showWriteOffModal, setShowWriteOffModal] = useState(false);
   const [showInventoryModal, setShowInventoryModal] = useState(false);
   const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showClearFreeStockModal, setShowClearFreeStockModal] = useState(false);
+  const [isClearingFreeStock, setIsClearingFreeStock] = useState(false);
   const [showCalculatorImportModal, setShowCalculatorImportModal] = useState(false);
   const [reservedDetailItem, setReservedDetailItem] = useState<WarehouseItem | null>(null);
   const [procurementItem, setProcurementItem] = useState<WarehouseItem | null>(null);
@@ -315,9 +306,21 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({
     return count;
   }, [catalogProducts, catalogMaterials, warehouseItems]);
 
-  // Combine custom warehouse items AND active material residuals
+  // Dynamic deduplicated categories list: sheet materials + exact product categories + any custom categories + aux
+  const CALCULATOR_CATEGORIES = useMemo(() => {
+    const extras: Array<string | undefined> = [
+      ...(catalogProducts || []).map((p: any) => p?.category || p?.customCategory),
+      ...warehouseItems.map((i) => i.category),
+    ];
+    return buildWarehouseCategoriesList(extras, true, false);
+  }, [catalogProducts, warehouseItems]);
+
+  // Combine custom warehouse items AND active material residuals (normalizing legacy categories)
   const combinedStockList = useMemo(() => {
-    const list: WarehouseItem[] = [...warehouseItems];
+    const list: WarehouseItem[] = warehouseItems.map((item) => ({
+      ...item,
+      category: normalizeWarehouseCategory(item.category, item.name),
+    }));
 
     const activeResiduals = residuals.filter(r => r.status !== 'disposed' && r.status !== 'used');
     
@@ -352,7 +355,7 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({
         id: `residual-item-${res.id}`,
         sku: '',
         name: `${res.materialName || res.category || ''} ${displayDimensions}`.trim(),
-        category: res.category || 'Деловые обрезки',
+        category: res.category ? normalizeWarehouseCategory(res.category, res.materialName) : 'Деловые обрезки',
         unit: unit,
         quantity: qty,
         reservedQty: (res.status as string) === 'reserved' ? qty : 0,
@@ -642,6 +645,9 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({
     const regularItems = combinedStockList.filter(i => !i.isResidual);
     const residualItems = combinedStockList.filter(i => i.isResidual);
     const lowStockCount = regularItems.filter(i => i.quantity <= (i.minThreshold || 0)).length;
+    const freeStockItemsCount = regularItems.filter(
+      i => (Number(i.availableQty ?? (i.quantity - (i.reservedQty || 0))) || 0) > 0
+    ).length;
     
     const totalStockValuation = regularItems.reduce((sum, item) => sum + (item.quantity * (item.price || 0)), 0);
 
@@ -658,6 +664,7 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({
       regularCount: regularItems.length,
       residualCount: residualItems.length,
       lowStockCount,
+      freeStockItemsCount,
       totalStockValuation: Math.round(totalStockValuation),
       totalResidualAreaM2: Number(totalResidualAreaM2.toFixed(1)),
       totalResidualEdgesMeters: Number(totalResidualEdgesMeters.toFixed(1))
@@ -898,6 +905,44 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({
           method: 'DELETE'
         });
       } catch (err) {}
+    }
+  };
+
+  // Clear all free stock balances (keeping reserved quantities intact)
+  const handleClearFreeStock = async () => {
+    setIsClearingFreeStock(true);
+    try {
+      const performedBy = currentUser?.name || 'Очистка свободных остатков';
+      const res = await fetch(`/api/companies/${companyId}/warehouse-items/clear-free-stock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ performedBy }),
+      });
+      if (res.ok) {
+        const nowIso = new Date().toISOString();
+        setWarehouseItems(prev =>
+          prev.map(item => {
+            const reserved = Math.max(0, Number(item.reservedQty) || 0);
+            if ((Number(item.quantity) || 0) === reserved && (Number(item.availableQty) || 0) === 0) {
+              return item;
+            }
+            return {
+              ...item,
+              quantity: reserved,
+              reservedQty: reserved,
+              availableQty: 0,
+              updatedAt: nowIso,
+              updatedBy: performedBy,
+            };
+          })
+        );
+        setShowClearFreeStockModal(false);
+        setShowSettingsModal(false);
+      }
+    } catch (err) {
+      console.error('Error clearing free stock:', err);
+    } finally {
+      setIsClearingFreeStock(false);
     }
   };
 
@@ -1235,6 +1280,17 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({
               </button>
 
               <div className="ml-auto flex items-center gap-2 pl-2">
+                {stats.freeStockItemsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowClearFreeStockModal(true)}
+                    className="px-2.5 py-1 rounded-lg text-[11px] font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 transition-all cursor-pointer flex items-center gap-1 whitespace-nowrap"
+                    title="Обнулить свободные остатки по всем позициям склада"
+                  >
+                    <Trash2 className="w-3 h-3" />
+                    <span>Обнулить свободные ({stats.freeStockItemsCount})</span>
+                  </button>
+                )}
                 <label className="flex items-center gap-1.5 cursor-pointer text-[11px] font-bold text-gray-700 bg-blue-50/80 hover:bg-blue-100/80 px-2.5 py-1 rounded-lg border border-blue-200 transition-all">
                   <input
                     type="checkbox"
@@ -1716,6 +1772,7 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({
           companyId={companyId}
           companyName={companyName}
           warehouseItems={combinedStockList}
+          catalogProducts={catalogProducts}
           movements={movements}
           currentUser={currentUser}
           activeBrands={settings.activeBrands || DEFAULT_ACTIVE_BRANDS}
@@ -2579,6 +2636,26 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({
                   })}
                 </div>
               </div>
+
+              {/* Section 3: Mass Stock Reset */}
+              <div className="p-3.5 bg-rose-50/70 rounded-2xl border border-rose-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div>
+                  <div className="text-[11px] font-black text-rose-900 uppercase tracking-wide">
+                    3. Массовая очистка свободных остатков
+                  </div>
+                  <p className="text-[11px] text-rose-700 mt-0.5">
+                    Обнуляет доступное количество («Свободно») по всем позициям склада. Товары в резерве под заказы сохраняются.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowClearFreeStockModal(true)}
+                  className="px-3.5 py-2 bg-rose-600 hover:bg-rose-700 text-white rounded-xl font-bold text-xs shadow-xs cursor-pointer shrink-0 flex items-center gap-1.5"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  <span>Очистить свободные остатки ({stats.freeStockItemsCount})</span>
+                </button>
+              </div>
             </div>
 
             <div className="pt-3 flex justify-end gap-2 border-t border-gray-100">
@@ -2601,6 +2678,62 @@ export const WarehouseView: React.FC<WarehouseViewProps> = ({
                 className="px-5 py-2 bg-blue-600 hover:bg-blue-500 active:bg-blue-700 text-white rounded-xl font-bold text-xs shadow-md shadow-blue-600/20 cursor-pointer"
               >
                 Сохранить настройки
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* CLEAR FREE STOCK CONFIRMATION MODAL */}
+      {showClearFreeStockModal && (
+        <div className="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 shadow-2xl border border-gray-100 space-y-4">
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center">
+                  <AlertTriangle className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-gray-900">Очистить свободные остатки</h3>
+                  <p className="text-[11px] text-gray-500">Обнуление доступного наличия на складе</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowClearFreeStockModal(false)}
+                disabled={isClearingFreeStock}
+                className="p-1.5 text-gray-400 hover:text-gray-600 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 bg-rose-50/70 border border-rose-200 rounded-2xl text-xs text-rose-900 space-y-1.5">
+              <div>
+                Позиций со свободным остатком: <strong>{stats.freeStockItemsCount}</strong>
+              </div>
+              <div className="text-[11px] text-rose-700">
+                После подтверждения по всем позициям склада свободный остаток станет <strong>0</strong>. Количества, зарезервированные под активные заказы, не будут удалены.
+              </div>
+            </div>
+
+            <div className="pt-2 flex justify-end gap-2 border-t border-gray-100">
+              <button
+                type="button"
+                onClick={() => setShowClearFreeStockModal(false)}
+                disabled={isClearingFreeStock}
+                className="px-4 py-2 rounded-xl text-xs font-bold text-gray-600 hover:bg-gray-100 cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={handleClearFreeStock}
+                disabled={isClearingFreeStock}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-md shadow-rose-600/20"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>{isClearingFreeStock ? 'Очистка...' : 'Подтвердить очистку'}</span>
               </button>
             </div>
           </div>

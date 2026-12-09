@@ -81,20 +81,53 @@ function isObject(item: any): boolean {
   return item && typeof item === "object" && !Array.isArray(item);
 }
 
-function safeDeepMerge(target: any, source: any): any {
-  if (!target) return source || {};
-  if (!source) return target || {};
-  const output = { ...target };
+function stripInternalMetaFlags(obj: any): any {
+  if (!obj || typeof obj !== "object") return obj;
+  if (Array.isArray(obj)) return obj;
+  const clean: Record<string, any> = {};
+  for (const key of Object.keys(obj)) {
+    if (
+      key === "_allowEmptyValues" ||
+      key === "_allowEmptyExtraFacades" ||
+      key === "_coefficientsExplicitSave"
+    ) {
+      continue;
+    }
+    const val = obj[key];
+    clean[key] = isObject(val) ? stripInternalMetaFlags(val) : val;
+  }
+  return clean;
+}
+
+function safeDeepMerge(target: any, source: any, forceAllowEmpty?: boolean): any {
+  if (!target) return stripInternalMetaFlags(source || {});
+  if (!source) return stripInternalMetaFlags(target || {});
+  const allowEmpty =
+    forceAllowEmpty !== undefined
+      ? forceAllowEmpty
+      : Boolean(source?._allowEmptyValues || source?._allowEmptyExtraFacades);
+  const output: Record<string, any> = { ...target };
 
   for (const key of Object.keys(source)) {
+    if (
+      key === "_allowEmptyValues" ||
+      key === "_allowEmptyExtraFacades" ||
+      key === "_coefficientsExplicitSave"
+    ) {
+      continue;
+    }
     const srcVal = source[key];
     const tgtVal = target[key];
 
-    if (isObject(srcVal) && isObject(tgtVal)) {
-      output[key] = safeDeepMerge(tgtVal, srcVal);
+    if (srcVal === null) {
+      output[key] = null;
+    } else if (isObject(srcVal) && isObject(tgtVal)) {
+      output[key] = safeDeepMerge(tgtVal, srcVal, allowEmpty);
     } else if (srcVal !== undefined) {
-      // Do not overwrite valid existing data with empty string or empty array from unhydrated client state
+      // Allow empty strings / arrays on explicit user saves or for deletions like promotions
       if (
+        !allowEmpty &&
+        key !== "promotions" &&
         typeof srcVal === "string" &&
         srcVal.trim().length === 0 &&
         typeof tgtVal === "string" &&
@@ -102,6 +135,8 @@ function safeDeepMerge(target: any, source: any): any {
       ) {
         output[key] = tgtVal;
       } else if (
+        !allowEmpty &&
+        key !== "promotions" &&
         Array.isArray(srcVal) &&
         srcVal.length === 0 &&
         Array.isArray(tgtVal) &&
@@ -109,11 +144,11 @@ function safeDeepMerge(target: any, source: any): any {
       ) {
         output[key] = tgtVal;
       } else {
-        output[key] = srcVal;
+        output[key] = isObject(srcVal) ? stripInternalMetaFlags(srcVal) : srcVal;
       }
     }
   }
-  return output;
+  return stripInternalMetaFlags(output);
 }
 
 export function mergeStageScanningProgress(existingProg: any, incomingProg: any): any {
@@ -326,7 +361,8 @@ class LocalStore {
     needsSync: boolean = true
   ): LocalDoc {
     const now = new Date().toISOString();
-    let dataStr = typeof data === "string" ? data : JSON.stringify(data);
+    let dataStr =
+      typeof data === "string" ? data : JSON.stringify(stripInternalMetaFlags(data));
 
     const existing = this.data.documents[docPath];
     if (existing && merge) {
@@ -339,6 +375,13 @@ class LocalStore {
       } catch {
         // fallback to dataStr
       }
+    } else if (typeof data === "string") {
+      try {
+        const parsed = JSON.parse(data);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          dataStr = JSON.stringify(stripInternalMetaFlags(parsed));
+        }
+      } catch {}
     }
 
     if (existing && existing.data === dataStr) {

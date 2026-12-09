@@ -49,6 +49,8 @@ import { getScannedPartIdsForStage, getScannedCountForDetail, detailRequiresPris
 import { HardwareSpecificationModal } from '../components/HardwareSpecificationModal';
 import { AssemblyFileModal } from '../components/AssemblyFileModal';
 import { AdditionalWorksModal } from '../components/AdditionalWorksModal';
+import { checkFileMatchesOrder, FileOrderCheckResult } from '../utils/fileOrderValidator';
+import { OrderMismatchConfirmModal } from '../components/OrderMismatchConfirmModal';
 
 interface ERPPlanningViewProps {
   orders: ProductionOrder[];
@@ -83,6 +85,10 @@ export const ERPPlanningView: React.FC<ERPPlanningViewProps> = ({
   const [launchedModalOrder, setLaunchedModalOrder] = useState<{ order: ProductionOrder; plannedDate: string } | null>(null);
   const [birkaSearchQuery, setBirkaSearchQuery] = useState('');
   const [hardwareSearchQuery, setHardwareSearchQuery] = useState('');
+  const [pendingMismatchUpload, setPendingMismatchUpload] = useState<{
+    check: FileOrderCheckResult;
+    proceed: () => Promise<void>;
+  } | null>(null);
 
   // Notification modal for auto-excluded stages after file analysis
   const [requirementsNoticeModal, setRequirementsNoticeModal] = useState<{
@@ -790,13 +796,7 @@ export const ERPPlanningView: React.FC<ERPPlanningViewProps> = ({
     executeAssignStageTaskToDate(orderId, stageId, dateStr);
   };
 
-  const handleBirkaUploadForOrder = async (order: ProductionOrder, file: File) => {
-    if (order.birkaData) {
-      if (!window.confirm(`К заказу ${order.orderNumber} уже прикреплен файл "${order.birkaData.fileName}". Перезаписать спецификацию бирок?`)) {
-        return;
-      }
-    }
-
+  const executeBirkaUploadForOrder = async (order: ProductionOrder, file: File) => {
     setUploadingOrderId(order.id);
     try {
       const parseRes = await parseBirkaFile(file, settings?.birkaColumnMapping, settings?.birkaEncodingPreference);
@@ -895,13 +895,26 @@ export const ERPPlanningView: React.FC<ERPPlanningViewProps> = ({
     }
   };
 
-  const handleHardwareUploadForOrder = async (order: ProductionOrder, file: File) => {
-    if (order.hardwareData) {
-      if (!window.confirm(`К заказу ${order.orderNumber} уже прикреплена ведомость "${order.hardwareData.fileName}". Перезаписать спецификацию фурнитуры?`)) {
+  const handleBirkaUploadForOrder = async (order: ProductionOrder, file: File) => {
+    const mismatchCheck = await checkFileMatchesOrder(file, order);
+    if (mismatchCheck.hasMismatch) {
+      setPendingMismatchUpload({
+        check: mismatchCheck,
+        proceed: () => executeBirkaUploadForOrder(order, file)
+      });
+      return;
+    }
+
+    if (order.birkaData) {
+      if (!window.confirm(`К заказу ${order.orderNumber} уже прикреплен файл "${order.birkaData.fileName}". Перезаписать спецификацию бирок?`)) {
         return;
       }
     }
 
+    await executeBirkaUploadForOrder(order, file);
+  };
+
+  const executeHardwareUploadForOrder = async (order: ProductionOrder, file: File) => {
     setUploadingOrderId(order.id);
     try {
       const parseRes = await parseHardwareFile(file, settings?.hardwareColumnMapping);
@@ -945,13 +958,26 @@ export const ERPPlanningView: React.FC<ERPPlanningViewProps> = ({
     }
   };
 
-  const handleAssemblyUploadForOrder = async (order: ProductionOrder, file: File) => {
-    if (order.assemblyFileData) {
-      if (!window.confirm(`К заказу ${order.orderNumber} уже прикреплен файл Сборка "${order.assemblyFileData.fileName}". Перезаписать файл Сборки?`)) {
+  const handleHardwareUploadForOrder = async (order: ProductionOrder, file: File) => {
+    const mismatchCheck = await checkFileMatchesOrder(file, order);
+    if (mismatchCheck.hasMismatch) {
+      setPendingMismatchUpload({
+        check: mismatchCheck,
+        proceed: () => executeHardwareUploadForOrder(order, file)
+      });
+      return;
+    }
+
+    if (order.hardwareData) {
+      if (!window.confirm(`К заказу ${order.orderNumber} уже прикреплена ведомость "${order.hardwareData.fileName}". Перезаписать спецификацию фурнитуры?`)) {
         return;
       }
     }
 
+    await executeHardwareUploadForOrder(order, file);
+  };
+
+  const executeAssemblyUploadForOrder = async (order: ProductionOrder, file: File) => {
     setUploadingOrderId(order.id);
     try {
       const isPdfFile = file.name.toLowerCase().endsWith('.pdf') || file.type === 'application/pdf';
@@ -991,22 +1017,26 @@ export const ERPPlanningView: React.FC<ERPPlanningViewProps> = ({
     }
   };
 
-  const handleCNCUploadForOrder = async (order: ProductionOrder, inputFiles: FileList | File[]) => {
-    // Mandatory Birka File Check
-    if (!order.birkaData || !order.birkaData.details || order.birkaData.details.length === 0) {
-      alert(`⚠️ Сначала необходимо загрузить файл бирок!\n\nФайлы ЧПУ (G-код, .nc, .mpr, .cix) привязываются к номерам и названиям деталей из файла бирок. Пожалуйста, сначала загрузите файл бирок заказа №${order.orderNumber}.`);
+  const handleAssemblyUploadForOrder = async (order: ProductionOrder, file: File) => {
+    const mismatchCheck = await checkFileMatchesOrder(file, order);
+    if (mismatchCheck.hasMismatch) {
+      setPendingMismatchUpload({
+        check: mismatchCheck,
+        proceed: () => executeAssemblyUploadForOrder(order, file)
+      });
       return;
     }
 
-    const filesArray = Array.from(inputFiles);
-    if (filesArray.length === 0) return;
-
-    if (order.cncFilesData && order.cncFilesData.totalFilesCount > 0) {
-      if (!window.confirm(`К заказу №${order.orderNumber} уже прикреплено ${order.cncFilesData.totalFilesCount} файлов ЧПУ. Перезаписать программы ЧПУ?`)) {
+    if (order.assemblyFileData) {
+      if (!window.confirm(`К заказу ${order.orderNumber} уже прикреплен файл Сборка "${order.assemblyFileData.fileName}". Перезаписать файл Сборки?`)) {
         return;
       }
     }
 
+    await executeAssemblyUploadForOrder(order, file);
+  };
+
+  const executeCNCUploadForOrder = async (order: ProductionOrder, filesArray: File[]) => {
     setUploadingOrderId(order.id);
     try {
       const extractedFiles: Array<{ fileName: string; fileText: string }> = [];
@@ -1050,6 +1080,33 @@ export const ERPPlanningView: React.FC<ERPPlanningViewProps> = ({
     } finally {
       setUploadingOrderId(null);
     }
+  };
+
+  const handleCNCUploadForOrder = async (order: ProductionOrder, inputFiles: FileList | File[]) => {
+    if (!order.birkaData || !order.birkaData.details || order.birkaData.details.length === 0) {
+      alert(`⚠️ Сначала необходимо загрузить файл бирок!\n\nФайлы ЧПУ (G-код, .nc, .mpr, .cix) привязываются к номерам и названиям деталей из файла бирок. Пожалуйста, сначала загрузите файл бирок заказа №${order.orderNumber}.`);
+      return;
+    }
+
+    const filesArray = Array.from(inputFiles);
+    if (filesArray.length === 0) return;
+
+    const mismatchCheck = await checkFileMatchesOrder(filesArray[0], order);
+    if (mismatchCheck.hasMismatch) {
+      setPendingMismatchUpload({
+        check: mismatchCheck,
+        proceed: () => executeCNCUploadForOrder(order, filesArray)
+      });
+      return;
+    }
+
+    if (order.cncFilesData && order.cncFilesData.totalFilesCount > 0) {
+      if (!window.confirm(`К заказу №${order.orderNumber} уже прикреплено ${order.cncFilesData.totalFilesCount} файлов ЧПУ. Перезаписать программы ЧПУ?`)) {
+        return;
+      }
+    }
+
+    await executeCNCUploadForOrder(order, filesArray);
   };
 
   const handleLaunchToProduction = (order: ProductionOrder, e: React.MouseEvent) => {
@@ -3084,6 +3141,19 @@ export const ERPPlanningView: React.FC<ERPPlanningViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Order Mismatch Confirmation Modal on File Upload */}
+      <OrderMismatchConfirmModal
+        mismatchInfo={pendingMismatchUpload?.check || null}
+        onCancel={() => setPendingMismatchUpload(null)}
+        onConfirm={async () => {
+          const item = pendingMismatchUpload;
+          setPendingMismatchUpload(null);
+          if (item) {
+            await item.proceed();
+          }
+        }}
+      />
     </div>
   );
 };

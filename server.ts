@@ -12,6 +12,7 @@ import compression from "compression";
 import { localStore, mergeStageScanningProgress, SyncOutboxEvent, SyncPackagePayload } from "./src/services/localStore";
 import { LDSP_DATABASE } from "./src/constants";
 import { DEFAULT_SYSTEM_BRANDS } from "./src/constants/systemBrands";
+import { GoogleGenAI, Type } from "@google/genai";
 
 const dbUrl = process.env.DATABASE_URL || "";
 let adjustedDbUrl: string | undefined = undefined;
@@ -244,7 +245,15 @@ async function syncPendingDocsToPostgres() {
             const existingObj = JSON.parse(existingPg.data);
             const pendingObj = typeof doc.data === "string" ? JSON.parse(doc.data) : doc.data;
             const { sanitizedIncoming } = sanitizeIncomingForCoefficientProtection(doc.path, existingObj, pendingObj);
-            dataToSave = JSON.stringify(safeDeepMerge(existingObj, sanitizedIncoming));
+            const pgObj = safeDeepMerge(existingObj, sanitizedIncoming);
+            dataToSave = JSON.stringify(stripInternalMetaFlags(pgObj));
+          } catch (_) {}
+        } else {
+          try {
+            const parsedPending = typeof doc.data === "string" ? JSON.parse(doc.data) : doc.data;
+            if (parsedPending && typeof parsedPending === "object") {
+              dataToSave = JSON.stringify(stripInternalMetaFlags(parsedPending));
+            }
           } catch (_) {}
         }
       }
@@ -391,29 +400,52 @@ function isObject(item: any): boolean {
   return (item && typeof item === 'object' && !Array.isArray(item));
 }
 
-function safeDeepMerge(target: any, source: any): any {
-  if (!target) return source || {};
-  if (!source) return target || {};
-  const output = { ...target };
+function stripInternalMetaFlags(obj: any): any {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) return obj;
+  const clean: Record<string, any> = {};
+  for (const key of Object.keys(obj)) {
+    if (key === '_allowEmptyValues' || key === '_allowEmptyExtraFacades' || key === '_coefficientsExplicitSave') {
+      continue;
+    }
+    const val = obj[key];
+    clean[key] = isObject(val) ? stripInternalMetaFlags(val) : val;
+  }
+  return clean;
+}
+
+function safeDeepMerge(target: any, source: any, forceAllowEmpty?: boolean): any {
+  if (!target) return stripInternalMetaFlags(source || {});
+  if (!source) return stripInternalMetaFlags(target || {});
+  const allowEmpty =
+    forceAllowEmpty !== undefined
+      ? forceAllowEmpty
+      : Boolean(source?._allowEmptyValues || source?._allowEmptyExtraFacades);
+  const output: Record<string, any> = { ...target };
 
   for (const key of Object.keys(source)) {
+    if (key === '_allowEmptyValues' || key === '_allowEmptyExtraFacades' || key === '_coefficientsExplicitSave') {
+      continue;
+    }
     const srcVal = source[key];
     const tgtVal = target[key];
 
-    if (isObject(srcVal) && isObject(tgtVal)) {
-      output[key] = safeDeepMerge(tgtVal, srcVal);
+    if (srcVal === null) {
+      output[key] = null;
+    } else if (isObject(srcVal) && isObject(tgtVal)) {
+      output[key] = safeDeepMerge(tgtVal, srcVal, allowEmpty);
     } else if (srcVal !== undefined) {
-      // Do not overwrite valid existing data with empty string or empty array from unhydrated client state
-      if (typeof srcVal === "string" && srcVal.trim().length === 0 && typeof tgtVal === "string" && tgtVal.trim().length > 0) {
+      // Allow empty strings / arrays on explicit user saves or deletions like promotions
+      if (!allowEmpty && key !== 'promotions' && typeof srcVal === "string" && srcVal.trim().length === 0 && typeof tgtVal === "string" && tgtVal.trim().length > 0) {
         output[key] = tgtVal;
-      } else if (Array.isArray(srcVal) && srcVal.length === 0 && Array.isArray(tgtVal) && tgtVal.length > 0) {
+      } else if (!allowEmpty && key !== 'promotions' && Array.isArray(srcVal) && srcVal.length === 0 && Array.isArray(tgtVal) && tgtVal.length > 0) {
         output[key] = tgtVal;
       } else {
-        output[key] = srcVal;
+        output[key] = isObject(srcVal) ? stripInternalMetaFlags(srcVal) : srcVal;
       }
     }
   }
-  return output;
+  return stripInternalMetaFlags(output);
 }
 
 async function startServer() {
@@ -852,7 +884,8 @@ function transliterate(str: string): string {
         enabled: isEnabled,
         companyName: compData?.name || compData?.companyName || "Мебельная компания",
         products,
-        materials
+        materials,
+        constructor3dSettings: compData?.constructor3dSettings || null
       });
     } catch (e) {
       res.status(500).json({ error: String(e) });
@@ -2676,6 +2709,7 @@ function transliterate(str: string): string {
 
       const isCompanyRootDoc = docPath.startsWith("companies/") && docPath.split("/").length === 2;
       const isLiveSyncedDoc =
+        docPath.startsWith("system/") ||
         docPath.includes("/settings/") ||
         isCompanyRootDoc ||
         Boolean(localDoc?.isSeedFallback) ||
@@ -3073,12 +3107,9 @@ function transliterate(str: string): string {
       }
 
       const localGuard = sanitizeIncomingForCoefficientProtection(docPath, localExistingObj, data);
-      let mergedData = localGuard.sanitizedIncoming;
-      if (shouldMerge && existingLocal && !existingLocal.isSeedFallback) {
-        try {
-          mergedData = safeDeepMerge(localExistingObj, localGuard.sanitizedIncoming);
-        } catch {}
-      }
+      let mergedData = shouldMerge && existingLocal && !existingLocal.isSeedFallback
+        ? safeDeepMerge(localExistingObj, localGuard.sanitizedIncoming)
+        : stripInternalMetaFlags(localGuard.sanitizedIncoming);
 
       // Always save to resilient local storage immediately
       localStore.setDoc(docPath, collection, docId, mergedData, shouldMerge, !isPostgresAvailable);
@@ -3102,11 +3133,13 @@ function transliterate(str: string): string {
               Array.isArray(existingData.extraFacadeTypes) &&
               existingData.extraFacadeTypes.length > 0 &&
               (!Array.isArray(pgGuard.sanitizedIncoming?.extraFacadeTypes) || pgGuard.sanitizedIncoming.extraFacadeTypes.length === 0) &&
-              !pgGuard.sanitizedIncoming?._allowEmptyExtraFacades
+              !pgGuard.sanitizedIncoming?._allowEmptyExtraFacades &&
+              !pgGuard.sanitizedIncoming?._allowEmptyValues
             ) {
               pgMergedData.extraFacadeTypes = existingData.extraFacadeTypes;
             }
 
+            pgMergedData = stripInternalMetaFlags(pgMergedData);
             const pgJson = JSON.stringify(pgMergedData);
             await dbQueryWithRetry(() => prisma.dbDocument.upsert({
               where: { path: docPath },
@@ -3119,7 +3152,7 @@ function transliterate(str: string): string {
               persistCoefficientsBackup(pgGuard.companyId, pgGuard.backupPatch);
             }
           } else {
-            const cleanJson = JSON.stringify(localGuard.sanitizedIncoming);
+            const cleanJson = JSON.stringify(stripInternalMetaFlags(localGuard.sanitizedIncoming));
             await dbQueryWithRetry(() => prisma.dbDocument.upsert({
               where: { path: docPath },
               create: { path: docPath, collection, docId, data: cleanJson },
@@ -3178,9 +3211,12 @@ function transliterate(str: string): string {
         } catch {}
       }
       const localGuard = sanitizeIncomingForCoefficientProtection(docPath, existingLocalObj, data);
+      const localMerged = existingLocal && !existingLocal.isSeedFallback
+        ? safeDeepMerge(existingLocalObj, localGuard.sanitizedIncoming)
+        : stripInternalMetaFlags(localGuard.sanitizedIncoming);
 
       // Always update local store
-      localStore.setDoc(docPath, docPath.split('/').slice(0, -1).join('/'), docPath.split('/').pop()!, localGuard.sanitizedIncoming, true, !isPostgresAvailable);
+      localStore.setDoc(docPath, docPath.split('/').slice(0, -1).join('/'), docPath.split('/').pop()!, localMerged, true, !isPostgresAvailable);
       if (localGuard.explicitSave && localGuard.companyId && localGuard.backupPatch) {
         persistCoefficientsBackup(localGuard.companyId, localGuard.backupPatch);
       }
@@ -3191,7 +3227,7 @@ function transliterate(str: string): string {
           if (existing) {
             const existingData = JSON.parse(existing.data);
             const pgGuard = sanitizeIncomingForCoefficientProtection(docPath, existingData, data);
-            const newData = safeDeepMerge(existingData, pgGuard.sanitizedIncoming);
+            const newData = stripInternalMetaFlags(safeDeepMerge(existingData, pgGuard.sanitizedIncoming));
             const newJson = JSON.stringify(newData);
             await dbQueryWithRetry(() => prisma.dbDocument.update({ where: { path: docPath }, data: { data: newJson } }));
             localStore.setDoc(docPath, docPath.split('/').slice(0, -1).join('/'), docPath.split('/').pop()!, newJson, false, false);
@@ -3203,7 +3239,7 @@ function transliterate(str: string): string {
             const docId = parts.pop()!;
             const collection = parts.join('/');
             await dbQueryWithRetry(() => prisma.dbDocument.create({
-              data: { path: docPath, collection, docId, data: JSON.stringify(localGuard.sanitizedIncoming) }
+              data: { path: docPath, collection, docId, data: JSON.stringify(stripInternalMetaFlags(localGuard.sanitizedIncoming)) }
             }));
           }
           localStore.markSynced(docPath);
@@ -3564,6 +3600,7 @@ function transliterate(str: string): string {
         if (!token || !cleanGroupId) {
           return res.status(400).json({ error: "Укажите числовой ID группы ВК и Ключ доступа (Access Token)" });
         }
+
         const vkRes = await fetch(
           `https://api.vk.com/method/groups.getById?group_id=${encodeURIComponent(cleanGroupId)}&v=5.199&access_token=${encodeURIComponent(token)}`
         );
@@ -3575,10 +3612,45 @@ function transliterate(str: string): string {
         }
         const groupObj = vkData.response?.groups?.[0] || vkData.response?.[0];
         const groupName = groupObj?.name || `Группа #${cleanGroupId}`;
+
+        // Verify that the token is a USER token (not a community/group token) with wall & photos scopes
+        const permRes = await fetch(
+          `https://api.vk.com/method/account.getAppPermissions?v=5.199&access_token=${encodeURIComponent(token)}`
+        );
+        const permData: any = await permRes.json();
+        if (permData?.error) {
+          if (permData.error.error_code === 27) {
+            return res.status(400).json({
+              error: `Группа «${groupName}» найдена, но вставлен ключ доступа СООБЩЕСТВА. ВКонтакте запрещает публиковать посты на стену (wall.post) ключом сообщества — нужен личный Access Token администратора с правами wall, photos, groups, offline.`
+            });
+          }
+          if (permData.error.error_code === 5) {
+            return res.status(400).json({
+              error: `Токен пользователя ВК истёк или недействителен (код 5). Получите новый токен с правами wall, photos, groups, offline.`
+            });
+          }
+        } else if (typeof permData?.response === "number") {
+          const perms = permData.response;
+          const hasWall = (perms & 8192) !== 0;
+          const hasPhotos = (perms & 4) !== 0;
+          if (!hasWall) {
+            return res.status(400).json({
+              error: `Токен найден для «${groupName}», но у него нет права wall (публикация записей на стену). Выдайте токен с правами wall, photos, groups, offline.`
+            });
+          }
+          if (!hasPhotos) {
+            return res.json({
+              success: true,
+              groupName,
+              message: `Сообщество ВК «${groupName}» подключено, но у токена нет права photos — текст опубликуется, а картинки не прикрепятся. Рекомендуем добавить право photos.`
+            });
+          }
+        }
+
         return res.json({
           success: true,
           groupName,
-          message: `Сообщество ВК «${groupName}» успешно подключено!`
+          message: `Сообщество ВК «${groupName}» и пользовательский токен (wall + photos) успешно проверены!`
         });
       }
 
@@ -3588,6 +3660,450 @@ function transliterate(str: string): string {
       res.status(500).json({ error: e?.message || String(e) });
     }
   });
+
+  const publishSocialPostInternal = async ({
+    title,
+    content,
+    imageUrl,
+    ctaText,
+    ctaUrl,
+    hashtags,
+    targets,
+    internalNewsType = "info",
+    internalIsBanner = false
+  }: {
+    title?: string;
+    content: string;
+    imageUrl?: string;
+    ctaText?: string;
+    ctaUrl?: string;
+    hashtags?: string;
+    targets?: { telegram?: boolean; vk?: boolean; internalNews?: boolean };
+    internalNewsType?: string;
+    internalIsBanner?: boolean;
+  }) => {
+    const config = await getSocialConfigFromStore();
+    const results: Record<string, { ok: boolean; message: string; externalId?: string }> = {};
+
+    // 1. Publish to Telegram
+    if (targets?.telegram) {
+      const token = String(config.telegramBotToken || "").trim();
+      const chatId = String(config.telegramChatId || "").trim();
+      if (!token || !chatId) {
+        results.telegram = {
+          ok: false,
+          message: "Не заполнены Bot Token или ID канала Telegram в настройках"
+        };
+      } else {
+        try {
+          const parts: string[] = [];
+          if (title && String(title).trim()) {
+            parts.push(`<b>${escapeTelegramHtml(String(title).trim())}</b>`);
+          }
+          parts.push(escapeTelegramHtml(String(content).trim()));
+          if (hashtags && String(hashtags).trim()) {
+            parts.push(escapeTelegramHtml(String(hashtags).trim()));
+          }
+          const fullHtmlText = parts.join("\n\n");
+
+          const replyMarkup =
+            ctaUrl && String(ctaUrl).trim()
+              ? {
+                  inline_keyboard: [
+                    [
+                      {
+                        text: String(ctaText || "Подробнее").trim(),
+                        url: String(ctaUrl).trim()
+                      }
+                    ]
+                  ]
+                }
+              : undefined;
+
+          let tgResultData: any = null;
+
+          if (imageUrl && String(imageUrl).trim()) {
+            const trimmedImg = String(imageUrl).trim();
+            if (trimmedImg.startsWith("data:image/")) {
+              const match = trimmedImg.match(/^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,(.+)$/i);
+              if (match) {
+                const mimeType = match[1];
+                const base64Data = match[2];
+                const buffer = Buffer.from(base64Data, "base64");
+                const blob = new Blob([buffer], { type: mimeType });
+                const form = new FormData();
+                form.append("chat_id", chatId);
+                form.append("photo", blob, "post_image.jpg");
+                if (fullHtmlText.length <= 1020) {
+                  form.append("caption", fullHtmlText);
+                  form.append("parse_mode", "HTML");
+                  if (replyMarkup) {
+                    form.append("reply_markup", JSON.stringify(replyMarkup));
+                  }
+                }
+                const photoRes = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+                  method: "POST",
+                  body: form
+                });
+                tgResultData = await photoRes.json();
+
+                if (tgResultData?.ok && fullHtmlText.length > 1020) {
+                  const msgRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      chat_id: chatId,
+                      text: fullHtmlText,
+                      parse_mode: "HTML",
+                      reply_markup: replyMarkup
+                    })
+                  });
+                  tgResultData = await msgRes.json();
+                }
+              }
+            } else {
+              const photoRes = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  chat_id: chatId,
+                  photo: trimmedImg,
+                  caption: fullHtmlText.length <= 1020 ? fullHtmlText : undefined,
+                  parse_mode: "HTML",
+                  reply_markup: fullHtmlText.length <= 1020 ? replyMarkup : undefined
+                })
+              });
+              tgResultData = await photoRes.json();
+
+              if (!tgResultData?.ok || fullHtmlText.length > 1020) {
+                const msgRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    chat_id: chatId,
+                    text: fullHtmlText,
+                    parse_mode: "HTML",
+                    reply_markup: replyMarkup
+                  })
+                });
+                tgResultData = await msgRes.json();
+              }
+            }
+          } else {
+            const msgRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                chat_id: chatId,
+                text: fullHtmlText,
+                parse_mode: "HTML",
+                disable_web_page_preview: false,
+                reply_markup: replyMarkup
+              })
+            });
+            tgResultData = await msgRes.json();
+          }
+
+          if (tgResultData?.ok) {
+            results.telegram = {
+              ok: true,
+              message: "Опубликовано в Telegram",
+              externalId: String(tgResultData.result?.message_id || "")
+            };
+          } else {
+            results.telegram = {
+              ok: false,
+              message: `Ошибка Telegram: ${tgResultData?.description || "Не удалось отправить"}`
+            };
+          }
+        } catch (tgErr: any) {
+          results.telegram = {
+            ok: false,
+            message: `Ошибка сети Telegram: ${tgErr?.message || String(tgErr)}`
+          };
+        }
+      }
+    }
+
+    // 2. Publish to VK Group (wall.post)
+    if (targets?.vk) {
+      const token = String(config.vkAccessToken || "").trim();
+      const cleanGroupId = String(config.vkGroupId || "").replace(/[^0-9]/g, "");
+
+      const sanitizeVkText = (raw: string): string => {
+        const cleaned = String(raw || "")
+          .replace(/\r\n/g, "\n")
+          .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
+          .trim();
+        return cleaned.length > 15000 ? `${cleaned.slice(0, 14990)}...` : cleaned;
+      };
+
+      const formatVkHumanError = (vkErrObj: any): string => {
+        const code = vkErrObj?.error_code;
+        const msg = String(vkErrObj?.error_msg || "").trim();
+        if (code === 27 || msg.includes("Group authorization failed")) {
+          return "Используется ключ сообщества, но для публикации на стену ВК нужен личный Access Token пользователя-администратора с правами wall, photos, groups, offline.";
+        }
+        if (code === 5 || msg.includes("User authorization failed")) {
+          return "Ошибка авторизации ВК (код 5): токен недействителен, истёк либо вставлен ключ сообщества вместо личного токена пользователя (нужны права wall, photos, groups, offline).";
+        }
+        if (code === 15) {
+          return "Нет прав на публикацию в ВК (код 15): убедитесь, что владелец токена — администратор группы и в токене есть права wall и photos.";
+        }
+        if (msg.includes("link_photo_sizing_rule")) {
+          return "ВК отклонил превью ссылки (link_photo_sizing_rule). Приложите скриншот к посту или публикуйте без внешней ссылки с битым превью.";
+        }
+        return `Ошибка ВК${code ? ` (${code})` : ""}: ${msg || "Не удалось опубликовать запись"}`;
+      };
+
+      if (!token || !cleanGroupId) {
+        results.vk = {
+          ok: false,
+          message: "Не заполнены ID группы ВК или Access Token в настройках"
+        };
+      } else {
+        try {
+          const vkParts: string[] = [];
+          if (title && String(title).trim()) {
+            vkParts.push(String(title).trim());
+          }
+          vkParts.push(String(content).trim());
+          if (ctaUrl && String(ctaUrl).trim()) {
+            vkParts.push(`${ctaText ? String(ctaText).trim() : "Подробнее"}: ${String(ctaUrl).trim()}`);
+          }
+          if (hashtags && String(hashtags).trim()) {
+            vkParts.push(String(hashtags).trim());
+          }
+          const vkMessage = sanitizeVkText(vkParts.join("\n\n"));
+
+          const attachmentsList: string[] = [];
+          let photoUploadWarning = "";
+
+          if (imageUrl && String(imageUrl).trim()) {
+            try {
+              const srvRes = await fetch(
+                `https://api.vk.com/method/photos.getWallUploadServer?group_id=${cleanGroupId}&v=5.199&access_token=${encodeURIComponent(token)}`
+              );
+              const srvData: any = await srvRes.json();
+              const uploadUrl = srvData?.response?.upload_url;
+              if (!uploadUrl) {
+                if (srvData?.error) {
+                  photoUploadWarning = formatVkHumanError(srvData.error);
+                }
+              } else {
+                let imgBlob: Blob | null = null;
+                let fileName = "wall_photo.jpg";
+                const trimmedImg = String(imageUrl).trim();
+                if (trimmedImg.startsWith("data:image/")) {
+                  const match = trimmedImg.match(/^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,(.+)$/i);
+                  if (match) {
+                    const mime = match[1].toLowerCase();
+                    if (mime.includes("png")) fileName = "wall_photo.png";
+                    else if (mime.includes("webp")) fileName = "wall_photo.webp";
+                    else if (mime.includes("gif")) fileName = "wall_photo.gif";
+                    imgBlob = new Blob([Buffer.from(match[2], "base64")], { type: mime });
+                  }
+                } else {
+                  const fetchedImg = await fetch(trimmedImg);
+                  if (fetchedImg.ok) {
+                    const ct = (fetchedImg.headers.get("content-type") || "image/jpeg").toLowerCase();
+                    if (ct.includes("png")) fileName = "wall_photo.png";
+                    else if (ct.includes("webp")) fileName = "wall_photo.webp";
+                    else if (ct.includes("gif")) fileName = "wall_photo.gif";
+                    const arrBuf = await fetchedImg.arrayBuffer();
+                    imgBlob = new Blob([arrBuf], { type: ct });
+                  }
+                }
+
+                if (imgBlob) {
+                  const upForm = new FormData();
+                  upForm.append("photo", imgBlob, fileName);
+                  const upRes = await fetch(uploadUrl, { method: "POST", body: upForm });
+                  const upData: any = await upRes.json();
+                  const uploadedPhotoPayload = String(upData?.photo || "").trim();
+                  if (uploadedPhotoPayload && uploadedPhotoPayload !== "[]" && upData?.server && upData?.hash) {
+                    const saveParams = new URLSearchParams({
+                      group_id: cleanGroupId,
+                      photo: uploadedPhotoPayload,
+                      server: String(upData.server),
+                      hash: String(upData.hash),
+                      v: "5.199",
+                      access_token: token
+                    });
+                    const saveRes = await fetch(`https://api.vk.com/method/photos.saveWallPhoto`, {
+                      method: "POST",
+                      body: saveParams
+                    });
+                    const saveData: any = await saveRes.json();
+                    const savedPhoto = saveData?.response?.[0];
+                    if (savedPhoto && savedPhoto.owner_id && savedPhoto.id) {
+                      attachmentsList.push(`photo${savedPhoto.owner_id}_${savedPhoto.id}`);
+                    } else if (saveData?.error) {
+                      photoUploadWarning = formatVkHumanError(saveData.error);
+                    }
+                  } else {
+                    photoUploadWarning = "ВК не принял загружаемое изображение (проверьте формат/размер)";
+                  }
+                }
+              }
+            } catch (photoErr: any) {
+              photoUploadWarning = photoErr?.message || "Ошибка загрузки изображения в ВК";
+            }
+          }
+
+          const sendVkWallPost = async (msgText: string, atts: string[]) => {
+            const p = new URLSearchParams({
+              owner_id: `-${cleanGroupId}`,
+              from_group: "1",
+              message: msgText,
+              v: "5.199",
+              access_token: token
+            });
+            if (atts.length > 0) {
+              p.set("attachments", atts.join(","));
+            }
+            const resPost = await fetch("https://api.vk.com/method/wall.post", {
+              method: "POST",
+              body: p
+            });
+            return resPost.json();
+          };
+
+          let vkPostData: any = await sendVkWallPost(vkMessage, attachmentsList);
+
+          // Recovery 1: If VK rejected automatic link OpenGraph preview sizing (link_photo_sizing_rule),
+          // retry with protocol stripped from URLs so VK doesn't force-parse a broken link snippet card.
+          if (
+            vkPostData?.error &&
+            String(vkPostData.error.error_msg || "").includes("link_photo_sizing_rule")
+          ) {
+            const msgWithoutProtocol = sanitizeVkText(vkMessage.replace(/https?:\/\//gi, ""));
+            vkPostData = await sendVkWallPost(msgWithoutProtocol, attachmentsList);
+
+            // If bare domain still triggers VK's link snippet rule, publish without the standalone CTA URL line
+            if (
+              vkPostData?.error &&
+              String(vkPostData.error.error_msg || "").includes("link_photo_sizing_rule") &&
+              ctaUrl &&
+              String(ctaUrl).trim()
+            ) {
+              const partsNoCta = vkParts.filter(
+                (part) => !part.includes(String(ctaUrl).trim())
+              );
+              const msgNoCta = sanitizeVkText(partsNoCta.join("\n\n").replace(/https?:\/\//gi, ""));
+              vkPostData = await sendVkWallPost(msgNoCta, attachmentsList);
+            }
+          }
+
+          // Recovery 2: Only drop attachments if VK specifically rejects the attachment itself (not auth errors)
+          if (
+            vkPostData?.error &&
+            attachmentsList.length > 0 &&
+            vkPostData.error.error_code !== 5 &&
+            vkPostData.error.error_code !== 27 &&
+            vkPostData.error.error_code !== 15 &&
+            String(vkPostData.error.error_msg || "").toLowerCase().includes("attachment")
+          ) {
+            vkPostData = await sendVkWallPost(vkMessage, []);
+          }
+
+          if (vkPostData?.response?.post_id) {
+            results.vk = {
+              ok: true,
+              message: photoUploadWarning && attachmentsList.length === 0
+                ? `Опубликовано в ВК (post_id: ${vkPostData.response.post_id}, без фото: ${photoUploadWarning})`
+                : `Опубликовано в ВК (post_id: ${vkPostData.response.post_id})`,
+              externalId: String(vkPostData.response.post_id)
+            };
+          } else {
+            results.vk = {
+              ok: false,
+              message: formatVkHumanError(vkPostData?.error)
+            };
+          }
+        } catch (vkErr: any) {
+          results.vk = {
+            ok: false,
+            message: `Ошибка сети ВК: ${vkErr?.message || String(vkErr)}`
+          };
+        }
+      }
+    }
+
+    // 3. Publish to Internal Platform News (system_news)
+    let createdInternalNews: any = null;
+    if (targets?.internalNews) {
+      const newsId = `news_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const newsDocPath = `system_news/${newsId}`;
+      const newsPayload = {
+        id: newsId,
+        title: String(title || "Новость Мебель План").trim(),
+        content: String(content).trim(),
+        type: internalNewsType || "info",
+        targetAudience: "all",
+        isBanner: !!internalIsBanner,
+        isActive: true,
+        authorName: "Администрация Мебель План",
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString()
+      };
+      localStore.setDoc(newsDocPath, "system_news", newsId, JSON.stringify(newsPayload), false, true);
+      if (isPostgresAvailable) {
+        prisma.dbDocument.upsert({
+          where: { path: newsDocPath },
+          create: {
+            path: newsDocPath,
+            collection: "system_news",
+            docId: newsId,
+            data: JSON.stringify(newsPayload)
+          },
+          update: {
+            data: JSON.stringify(newsPayload)
+          }
+        }).catch(() => {});
+      }
+      createdInternalNews = newsPayload;
+      results.internalNews = {
+        ok: true,
+        message: "Опубликовано в ленте «Мебель План»",
+        externalId: newsId
+      };
+    }
+
+    // Save record in system_social_posts
+    const postId = `socpost_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const postDocPath = `system_social_posts/${postId}`;
+    const postRecord = {
+      id: postId,
+      title: String(title || "").trim(),
+      content: String(content).trim(),
+      imageUrl: imageUrl || "",
+      ctaText: ctaText || "",
+      ctaUrl: ctaUrl || "",
+      hashtags: hashtags || "",
+      targets,
+      results,
+      createdAt: new Date().toISOString()
+    };
+
+    localStore.setDoc(postDocPath, "system_social_posts", postId, JSON.stringify(postRecord), false, true);
+    if (isPostgresAvailable) {
+      prisma.dbDocument.upsert({
+        where: { path: postDocPath },
+        create: {
+          path: postDocPath,
+          collection: "system_social_posts",
+          docId: postId,
+          data: JSON.stringify(postRecord)
+        },
+        update: {
+          data: JSON.stringify(postRecord)
+        }
+      }).catch(() => {});
+    }
+
+    return { post: postRecord, newsItem: createdInternalNews, results };
+  };
 
   app.post("/api/system/social-post", async (req, res) => {
     try {
@@ -3607,362 +4123,23 @@ function transliterate(str: string): string {
         return res.status(400).json({ error: "Введите текст публикации" });
       }
 
-      const config = await getSocialConfigFromStore();
-      const results: Record<string, { ok: boolean; message: string; externalId?: string }> = {};
-
-      // 1. Publish to Telegram
-      if (targets?.telegram) {
-        const token = String(config.telegramBotToken || "").trim();
-        const chatId = String(config.telegramChatId || "").trim();
-        if (!token || !chatId) {
-          results.telegram = {
-            ok: false,
-            message: "Не заполнены Bot Token или ID канала Telegram в настройках"
-          };
-        } else {
-          try {
-            const parts: string[] = [];
-            if (title && String(title).trim()) {
-              parts.push(`<b>${escapeTelegramHtml(String(title).trim())}</b>`);
-            }
-            parts.push(escapeTelegramHtml(String(content).trim()));
-            if (hashtags && String(hashtags).trim()) {
-              parts.push(escapeTelegramHtml(String(hashtags).trim()));
-            }
-            const fullHtmlText = parts.join("\n\n");
-
-            const replyMarkup =
-              ctaUrl && String(ctaUrl).trim()
-                ? {
-                    inline_keyboard: [
-                      [
-                        {
-                          text: String(ctaText || "Подробнее").trim(),
-                          url: String(ctaUrl).trim()
-                        }
-                      ]
-                    ]
-                  }
-                : undefined;
-
-            let tgResultData: any = null;
-
-            if (imageUrl && String(imageUrl).trim()) {
-              const trimmedImg = String(imageUrl).trim();
-              if (trimmedImg.startsWith("data:image/")) {
-                // Convert base64 to Blob and upload via sendPhoto
-                const match = trimmedImg.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
-                if (match) {
-                  const mimeType = match[1];
-                  const base64Data = match[2];
-                  const buffer = Buffer.from(base64Data, "base64");
-                  const blob = new Blob([buffer], { type: mimeType });
-                  const form = new FormData();
-                  form.append("chat_id", chatId);
-                  form.append("photo", blob, "post_image.jpg");
-                  if (fullHtmlText.length <= 1020) {
-                    form.append("caption", fullHtmlText);
-                    form.append("parse_mode", "HTML");
-                    if (replyMarkup) {
-                      form.append("reply_markup", JSON.stringify(replyMarkup));
-                    }
-                  }
-                  const photoRes = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
-                    method: "POST",
-                    body: form
-                  });
-                  tgResultData = await photoRes.json();
-
-                  // If text was longer than caption limit, send follow-up message
-                  if (tgResultData?.ok && fullHtmlText.length > 1020) {
-                    const msgRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-                      method: "POST",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({
-                        chat_id: chatId,
-                        text: fullHtmlText,
-                        parse_mode: "HTML",
-                        reply_markup: replyMarkup
-                      })
-                    });
-                    tgResultData = await msgRes.json();
-                  }
-                }
-              } else {
-                // HTTP URL photo
-                const photoRes = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    chat_id: chatId,
-                    photo: trimmedImg,
-                    caption: fullHtmlText.length <= 1020 ? fullHtmlText : undefined,
-                    parse_mode: "HTML",
-                    reply_markup: fullHtmlText.length <= 1020 ? replyMarkup : undefined
-                  })
-                });
-                tgResultData = await photoRes.json();
-
-                if (!tgResultData?.ok || fullHtmlText.length > 1020) {
-                  const msgRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-                    method: "POST",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      chat_id: chatId,
-                      text: fullHtmlText,
-                      parse_mode: "HTML",
-                      reply_markup: replyMarkup
-                    })
-                  });
-                  tgResultData = await msgRes.json();
-                }
-              }
-            } else {
-              const msgRes = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  chat_id: chatId,
-                  text: fullHtmlText,
-                  parse_mode: "HTML",
-                  disable_web_page_preview: false,
-                  reply_markup: replyMarkup
-                })
-              });
-              tgResultData = await msgRes.json();
-            }
-
-            if (tgResultData?.ok) {
-              results.telegram = {
-                ok: true,
-                message: "Опубликовано в Telegram",
-                externalId: String(tgResultData.result?.message_id || "")
-              };
-            } else {
-              results.telegram = {
-                ok: false,
-                message: `Ошибка Telegram: ${tgResultData?.description || "Не удалось отправить"}`
-              };
-            }
-          } catch (tgErr: any) {
-            results.telegram = {
-              ok: false,
-              message: `Ошибка сети Telegram: ${tgErr?.message || String(tgErr)}`
-            };
-          }
-        }
-      }
-
-      // 2. Publish to VK Group (wall.post)
-      if (targets?.vk) {
-        const token = String(config.vkAccessToken || "").trim();
-        const cleanGroupId = String(config.vkGroupId || "").replace(/[^0-9]/g, "");
-        if (!token || !cleanGroupId) {
-          results.vk = {
-            ok: false,
-            message: "Не заполнены ID группы ВК или Access Token в настройках"
-          };
-        } else {
-          try {
-            const vkParts: string[] = [];
-            if (title && String(title).trim()) {
-              vkParts.push(String(title).trim());
-            }
-            vkParts.push(String(content).trim());
-            if (ctaUrl && String(ctaUrl).trim()) {
-              vkParts.push(`${ctaText ? String(ctaText).trim() : "Подробнее"}: ${String(ctaUrl).trim()}`);
-            }
-            if (hashtags && String(hashtags).trim()) {
-              vkParts.push(String(hashtags).trim());
-            }
-            const vkMessage = vkParts.join("\n\n");
-
-            const attachmentsList: string[] = [];
-
-            // Try uploading wall photo if imageUrl is provided and token has photo permissions
-            if (imageUrl && String(imageUrl).trim()) {
-              try {
-                const srvRes = await fetch(
-                  `https://api.vk.com/method/photos.getWallUploadServer?group_id=${cleanGroupId}&v=5.199&access_token=${encodeURIComponent(token)}`
-                );
-                const srvData: any = await srvRes.json();
-                const uploadUrl = srvData?.response?.upload_url;
-                if (uploadUrl) {
-                  let imgBlob: Blob | null = null;
-                  const trimmedImg = String(imageUrl).trim();
-                  if (trimmedImg.startsWith("data:image/")) {
-                    const match = trimmedImg.match(/^data:(image\/[a-zA-Z0-9+.-]+);base64,(.+)$/);
-                    if (match) {
-                      imgBlob = new Blob([Buffer.from(match[2], "base64")], { type: match[1] });
-                    }
-                  } else {
-                    const fetchedImg = await fetch(trimmedImg);
-                    if (fetchedImg.ok) {
-                      const arrBuf = await fetchedImg.arrayBuffer();
-                      imgBlob = new Blob([arrBuf], { type: fetchedImg.headers.get("content-type") || "image/jpeg" });
-                    }
-                  }
-
-                  if (imgBlob) {
-                    const upForm = new FormData();
-                    upForm.append("photo", imgBlob, "wall_photo.jpg");
-                    const upRes = await fetch(uploadUrl, { method: "POST", body: upForm });
-                    const upData: any = await upRes.json();
-                    if (upData?.photo && upData?.server && upData?.hash) {
-                      const saveParams = new URLSearchParams({
-                        group_id: cleanGroupId,
-                        photo: String(upData.photo),
-                        server: String(upData.server),
-                        hash: String(upData.hash),
-                        v: "5.199",
-                        access_token: token
-                      });
-                      const saveRes = await fetch(`https://api.vk.com/method/photos.saveWallPhoto`, {
-                        method: "POST",
-                        body: saveParams
-                      });
-                      const saveData: any = await saveRes.json();
-                      const savedPhoto = saveData?.response?.[0];
-                      if (savedPhoto && savedPhoto.owner_id && savedPhoto.id) {
-                        attachmentsList.push(`photo${savedPhoto.owner_id}_${savedPhoto.id}`);
-                      }
-                    }
-                  }
-                }
-              } catch (_) {
-                // Ignore photo upload error and still post text/link
-              }
-            }
-
-            // Note: Do NOT push raw ctaUrl into `attachments` because VK API v5.199 rejects link attachments
-            // without a pre-sized snippet photo (`Violated: link_photo_sizing_rule. No photo given`).
-            // The clickable link is already included in `vkMessage`.
-
-            const postParams = new URLSearchParams({
-              owner_id: `-${cleanGroupId}`,
-              from_group: "1",
-              message: vkMessage,
-              v: "5.199",
-              access_token: token
-            });
-            if (attachmentsList.length > 0) {
-              postParams.set("attachments", attachmentsList.join(","));
-            }
-
-            let vkPostRes = await fetch("https://api.vk.com/method/wall.post", {
-              method: "POST",
-              body: postParams
-            });
-            let vkPostData: any = await vkPostRes.json();
-
-            // Fallback: if VK rejected an attachment rule, retry with text message only
-            if (vkPostData?.error && attachmentsList.length > 0) {
-              postParams.delete("attachments");
-              vkPostRes = await fetch("https://api.vk.com/method/wall.post", {
-                method: "POST",
-                body: postParams
-              });
-              vkPostData = await vkPostRes.json();
-            }
-
-            if (vkPostData?.response?.post_id) {
-              results.vk = {
-                ok: true,
-                message: `Опубликовано в ВК (post_id: ${vkPostData.response.post_id})`,
-                externalId: String(vkPostData.response.post_id)
-              };
-            } else {
-              results.vk = {
-                ok: false,
-                message: `Ошибка ВК: ${vkPostData?.error?.error_msg || "Не удалось опубликовать запись"}`
-              };
-            }
-          } catch (vkErr: any) {
-            results.vk = {
-              ok: false,
-              message: `Ошибка сети ВК: ${vkErr?.message || String(vkErr)}`
-            };
-          }
-        }
-      }
-
-      // 3. Publish to Internal Platform News (system_news)
-      let createdInternalNews: any = null;
-      if (targets?.internalNews) {
-        const newsId = `news_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-        const newsDocPath = `system_news/${newsId}`;
-        const newsPayload = {
-          id: newsId,
-          title: String(title || "Новость Мебель План").trim(),
-          content: String(content).trim(),
-          type: internalNewsType || "info",
-          targetAudience: "all",
-          isBanner: !!internalIsBanner,
-          isActive: true,
-          authorName: "Администрация Мебель План",
-          createdAt: new Date().toISOString(),
-          updatedAt: new Date().toISOString()
-        };
-        localStore.setDoc(newsDocPath, "system_news", newsId, JSON.stringify(newsPayload), false, true);
-        if (isPostgresAvailable) {
-          prisma.dbDocument.upsert({
-            where: { path: newsDocPath },
-            create: {
-              path: newsDocPath,
-              collection: "system_news",
-              docId: newsId,
-              data: JSON.stringify(newsPayload)
-            },
-            update: {
-              data: JSON.stringify(newsPayload)
-            }
-          }).catch(() => {});
-        }
-        createdInternalNews = newsPayload;
-        results.internalNews = {
-          ok: true,
-          message: "Опубликовано в ленте «Мебель План»",
-          externalId: newsId
-        };
-      }
-
-      // Save record in system_social_posts
-      const postId = `socpost_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
-      const postDocPath = `system_social_posts/${postId}`;
-      const postRecord = {
-        id: postId,
-        title: String(title || "").trim(),
-        content: String(content).trim(),
-        imageUrl: imageUrl || "",
-        ctaText: ctaText || "",
-        ctaUrl: ctaUrl || "",
-        hashtags: hashtags || "",
+      const published = await publishSocialPostInternal({
+        title,
+        content,
+        imageUrl,
+        ctaText,
+        ctaUrl,
+        hashtags,
         targets,
-        results,
-        createdAt: new Date().toISOString()
-      };
-
-      localStore.setDoc(postDocPath, "system_social_posts", postId, JSON.stringify(postRecord), false, true);
-      if (isPostgresAvailable) {
-        prisma.dbDocument.upsert({
-          where: { path: postDocPath },
-          create: {
-            path: postDocPath,
-            collection: "system_social_posts",
-            docId: postId,
-            data: JSON.stringify(postRecord)
-          },
-          update: {
-            data: JSON.stringify(postRecord)
-          }
-        }).catch(() => {});
-      }
+        internalNewsType,
+        internalIsBanner
+      });
 
       res.json({
         success: true,
-        post: postRecord,
-        newsItem: createdInternalNews,
-        results
+        post: published.post,
+        newsItem: published.newsItem,
+        results: published.results
       });
     } catch (e: any) {
       console.error("Error in POST /api/system/social-post:", e);
@@ -3981,6 +4158,564 @@ function transliterate(str: string): string {
       res.json({ success: true });
     } catch (e: any) {
       res.status(500).json({ error: String(e) });
+    }
+  });
+
+  // --- RELEASE CHANGELOG TIMELINE API (SUPERADMIN + AUTOPOST BRIDGE) ---
+  const RELEASE_CHANGELOG_COLLECTION = "system_release_changelog";
+  const SUPERADMIN_EMAILS_SET = new Set([
+    "lk.ivanbobkin@gmail.com",
+    "lk.ivanbobkin@yandex.ru",
+    "admin@mebel-plan.ru",
+    "ivanbobkin5@gmail.com"
+  ]);
+
+  const checkSuperAdminTokenIfProvided = (req: express.Request): { ok: boolean; error?: string } => {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+      return { ok: true };
+    }
+    const token = authHeader.slice(7).trim();
+    if (!token) return { ok: true };
+    try {
+      const decoded: any = jwt.verify(token, JWT_SECRET);
+      const email = String(decoded?.email || "").toLowerCase().trim();
+      if (email && !SUPERADMIN_EMAILS_SET.has(email) && decoded?.role !== "superadmin" && !decoded?.isRoot) {
+        return { ok: false, error: "Недостаточно прав суперадминистратора" };
+      }
+      return { ok: true };
+    } catch {
+      return { ok: false, error: "Недействительный токен авторизации" };
+    }
+  };
+
+  const isSafeChangelogImageUrl = (raw: string): boolean => {
+    const s = String(raw || "").trim();
+    if (!s) return true;
+    if (/^data:image\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(s)) {
+      return s.length <= 8 * 1024 * 1024;
+    }
+    try {
+      const parsed = new URL(s);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "0.0.0.0" ||
+        host === "::1" ||
+        host === "169.254.169.254" ||
+        /^10\./.test(host) ||
+        /^192\.168\./.test(host) ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      ) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const isSafeChangelogCtaUrl = (raw: string): boolean => {
+    const s = String(raw || "").trim();
+    if (!s) return true;
+    try {
+      const parsed = new URL(s);
+      return parsed.protocol === "https:" || parsed.protocol === "http:";
+    } catch {
+      return false;
+    }
+  };
+
+  const saveChangelogEntryToStore = async (entry: any) => {
+    const docPath = `${RELEASE_CHANGELOG_COLLECTION}/${entry.id}`;
+    const serialized = JSON.stringify(entry);
+    localStore.setDoc(docPath, RELEASE_CHANGELOG_COLLECTION, entry.id, serialized, false, true);
+    if (isPostgresAvailable) {
+      prisma.dbDocument.upsert({
+        where: { path: docPath },
+        create: {
+          path: docPath,
+          collection: RELEASE_CHANGELOG_COLLECTION,
+          docId: entry.id,
+          data: serialized
+        },
+        update: {
+          data: serialized
+        }
+      }).catch(() => {});
+    }
+  };
+
+  const buildInitialChangelogSeedEntry = () => {
+    const nowIso = new Date().toISOString();
+    return {
+      id: "rel_v1_5_initial",
+      version: "v1.5",
+      title: "Обновление v1.5: Умные фильтры в «Товарах», единый склад и 3D-конструктор в один клик",
+      highlights: [
+        "🧩 Свои параметры и фильтры в категориях товаров — теперь можно завести любую категорию (например, «Детские кровати»), задать для неё высоту, ширину, нагрузку или материал, и эти поля сразу появятся в карточке товара и станут фильтрами каталога.",
+        "📦 Синхронизация склада и инвентаризации — складские категории объединены с каталогом товаров без дублей, а в инвентаризацию теперь автоматически попадают товары каталога со свободным остатком.",
+        "💬 Удобный Битрикс24 и точный расчёт смет — разделили общий чат и чат по сделке CRM, поправили всплывающие окна и просмотр фото, а уведомления о смене коэффициентов показывают только задействованные позиции.",
+        "🧊 Мгновенный запуск 3D-конструктора — суперадминистратор может включить 3D-конструктор сразу для всех компаний одним переключателем."
+      ],
+      beforeAfter: [
+        {
+          id: "ba_init_1",
+          before: "Категории товаров содержали только название — нестандартные позиции приходилось искать вручную без фильтров",
+          after: "Любой категории можно задать уникальные характеристики (числа, текст, списки) с автофильтрацией каталога"
+        },
+        {
+          id: "ba_init_2",
+          before: "На складе и в товарах отличались названия категорий, а остатки по товарам каталога не попадали в инвентаризацию",
+          after: "Единая структура категорий без повторений и полный учёт складских и товарных остатков"
+        },
+        {
+          id: "ba_init_3",
+          before: "Уведомления о коэффициентах выводили лишние категории, а кнопка чата в Битрикс24 не разделяла общий чат и сделку",
+          after: "Прозрачный пересчёт только по материалам заказа и раздельный доступ к общему чату и чату сделки CRM"
+        }
+      ],
+      imageUrl: "",
+      screenshotHint:
+        "💡 Совет ИИ для скриншота: Сделайте кадр раздела «Товары» с открытой панелью фильтров собственной категории (например, «Детские кровати»: Высота, Ширина, Нагрузка) или коллаж «Настройка параметров категории → Карточка товара». Такой скриншот сразу показывает практическую выгоду для салонов и производств.",
+      releaseDate: nowIso.slice(0, 10),
+      status: "draft" as const,
+      ctaText: "Попробовать в Мебель План",
+      ctaUrl: "https://mebel-plan.ru",
+      hashtags: "#мебельплан #обновление #мебельноепроизводство #erp #автоматизация",
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+  };
+
+  const getChangelogEntriesFromStore = async (): Promise<any[]> => {
+    let entries: any[] = [];
+    const localList = localStore.getCollection(RELEASE_CHANGELOG_COLLECTION);
+    if (localList.length > 0) {
+      entries = localList.map((d) => ({
+        id: d.docId || d.id,
+        ...(typeof d.data === "string" ? JSON.parse(d.data) : d.data)
+      }));
+    } else if (isPostgresAvailable) {
+      try {
+        const docs = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findMany({ where: { collection: RELEASE_CHANGELOG_COLLECTION } })
+        );
+        entries = docs.map((d: any) => {
+          const parsed = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
+          localStore.setDoc(d.path, d.collection, d.docId, d.data, false, false);
+          return { id: d.docId, ...parsed };
+        });
+      } catch (_) {}
+    }
+
+    if (entries.length === 0) {
+      const seedMarker = localStore.getDoc("system/release_changelog_seeded");
+      if (!seedMarker) {
+        const initialEntry = buildInitialChangelogSeedEntry();
+        await saveChangelogEntryToStore(initialEntry);
+        localStore.setDoc(
+          "system/release_changelog_seeded",
+          "system",
+          "release_changelog_seeded",
+          JSON.stringify({ seededAt: new Date().toISOString() }),
+          false,
+          !isPostgresAvailable
+        );
+        entries = [initialEntry];
+      }
+    }
+
+    entries.sort((a, b) => {
+      const da = new Date(b.releaseDate || b.createdAt || 0).getTime();
+      const db = new Date(a.releaseDate || a.createdAt || 0).getTime();
+      if (da !== db) return da - db;
+      return new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime();
+    });
+    return entries;
+  };
+
+  const formatChangelogForSocialPost = (entry: any, socialConfig: any) => {
+    const version = String(entry.version || "").trim();
+    const rawTitle = String(entry.title || "").trim();
+    const formattedTitle =
+      version && !rawTitle.toLowerCase().includes(version.toLowerCase())
+        ? `${version}: ${rawTitle}`
+        : rawTitle;
+
+    const blocks: string[] = [];
+    const highlights = Array.isArray(entry.highlights)
+      ? entry.highlights.map((h: any) => String(h || "").trim()).filter(Boolean)
+      : [];
+    if (highlights.length > 0) {
+      blocks.push(`✨ Что нового:\n${highlights.join("\n")}`);
+    }
+
+    const baList = Array.isArray(entry.beforeAfter)
+      ? entry.beforeAfter.filter((item: any) => String(item?.before || "").trim() || String(item?.after || "").trim())
+      : [];
+    if (baList.length > 0) {
+      const baLines = baList.map((item: any) => {
+        const parts: string[] = [];
+        if (String(item.before || "").trim()) parts.push(`❌ Было: ${String(item.before).trim()}`);
+        if (String(item.after || "").trim()) parts.push(`✅ Стало: ${String(item.after).trim()}`);
+        return parts.join("\n");
+      });
+      blocks.push(`🔄 Было → Стало:\n${baLines.join("\n\n")}`);
+    }
+
+    return {
+      title: formattedTitle,
+      content: blocks.join("\n\n").trim() || formattedTitle,
+      imageUrl: String(entry.imageUrl || "").trim(),
+      ctaText: String(entry.ctaText || socialConfig?.defaultCtaText || "Открыть Мебель План").trim(),
+      ctaUrl: String(entry.ctaUrl || socialConfig?.defaultCtaUrl || "https://mebel-plan.ru").trim(),
+      hashtags: String(entry.hashtags || socialConfig?.defaultHashtags || "#мебельплан #обновление").trim()
+    };
+  };
+
+  app.get("/api/system/changelog", async (req, res) => {
+    try {
+      const authCheck = checkSuperAdminTokenIfProvided(req);
+      if (!authCheck.ok) return res.status(403).json({ error: authCheck.error });
+
+      const entries = await getChangelogEntriesFromStore();
+      res.json({ success: true, entries });
+    } catch (e: any) {
+      console.error("Error in GET /api/system/changelog:", e);
+      res.status(500).json({ error: e?.message || String(e) });
+    }
+  });
+
+  app.post("/api/system/changelog", async (req, res) => {
+    try {
+      const authCheck = checkSuperAdminTokenIfProvided(req);
+      if (!authCheck.ok) return res.status(403).json({ error: authCheck.error });
+
+      const body = req.body || {};
+      const title = String(body.title || "").trim();
+      const version = String(body.version || "").trim();
+      const imageUrl = String(body.imageUrl || "").trim();
+      const ctaUrl = String(body.ctaUrl || "").trim();
+
+      if (!title) {
+        return res.status(400).json({ error: "Укажите заголовок обновления" });
+      }
+      if (!version) {
+        return res.status(400).json({ error: "Укажите номер версии (например, v1.6)" });
+      }
+      if (!isSafeChangelogImageUrl(imageUrl)) {
+        return res.status(400).json({ error: "Некорректный формат или адрес изображения" });
+      }
+      if (!isSafeChangelogCtaUrl(ctaUrl)) {
+        return res.status(400).json({ error: "Ссылка кнопки должна начинаться с http:// или https://" });
+      }
+
+      const highlights = Array.isArray(body.highlights)
+        ? body.highlights.map((h: any) => String(h || "").trim()).filter(Boolean)
+        : [];
+      const beforeAfter = Array.isArray(body.beforeAfter)
+        ? body.beforeAfter
+            .map((ba: any, idx: number) => ({
+              id: String(ba?.id || `ba_${Date.now()}_${idx}`),
+              before: String(ba?.before || "").trim(),
+              after: String(ba?.after || "").trim()
+            }))
+            .filter((ba: any) => ba.before || ba.after)
+        : [];
+
+      const nowIso = new Date().toISOString();
+      const entryId = `rel_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+      const entry = {
+        id: entryId,
+        version: version.slice(0, 40),
+        title: title.slice(0, 240),
+        highlights,
+        beforeAfter,
+        imageUrl,
+        screenshotHint: String(body.screenshotHint || "").trim(),
+        releaseDate: String(body.releaseDate || nowIso.slice(0, 10)).slice(0, 20),
+        status: body.status === "published" ? "published" : "draft",
+        ctaText: String(body.ctaText || "Попробовать в Мебель План").trim(),
+        ctaUrl: ctaUrl || "https://mebel-plan.ru",
+        hashtags: String(body.hashtags || "#мебельплан #обновление #мебельноепроизводство").trim(),
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+
+      await saveChangelogEntryToStore(entry);
+      res.json({ success: true, entry });
+    } catch (e: any) {
+      console.error("Error in POST /api/system/changelog:", e);
+      res.status(500).json({ error: e?.message || String(e) });
+    }
+  });
+
+  app.patch("/api/system/changelog/:id", async (req, res) => {
+    try {
+      const authCheck = checkSuperAdminTokenIfProvided(req);
+      if (!authCheck.ok) return res.status(403).json({ error: authCheck.error });
+
+      const { id } = req.params;
+      const entries = await getChangelogEntriesFromStore();
+      const existing = entries.find((e) => e.id === id);
+      if (!existing) {
+        return res.status(404).json({ error: "Запись хронологии не найдена" });
+      }
+
+      const body = req.body || {};
+      const nextImageUrl =
+        body.imageUrl !== undefined ? String(body.imageUrl || "").trim() : existing.imageUrl;
+      const nextCtaUrl =
+        body.ctaUrl !== undefined ? String(body.ctaUrl || "").trim() : existing.ctaUrl;
+
+      if (!isSafeChangelogImageUrl(nextImageUrl)) {
+        return res.status(400).json({ error: "Некорректный формат или адрес изображения" });
+      }
+      if (!isSafeChangelogCtaUrl(nextCtaUrl)) {
+        return res.status(400).json({ error: "Ссылка кнопки должна начинаться с http:// или https://" });
+      }
+
+      const nextTitle =
+        body.title !== undefined ? String(body.title || "").trim() : existing.title;
+      const nextVersion =
+        body.version !== undefined ? String(body.version || "").trim() : existing.version;
+      if (!nextTitle || !nextVersion) {
+        return res.status(400).json({ error: "Заголовок и версия обязательны для заполнения" });
+      }
+
+      const nextHighlights = Array.isArray(body.highlights)
+        ? body.highlights.map((h: any) => String(h || "").trim()).filter(Boolean)
+        : existing.highlights || [];
+      const nextBeforeAfter = Array.isArray(body.beforeAfter)
+        ? body.beforeAfter
+            .map((ba: any, idx: number) => ({
+              id: String(ba?.id || `ba_${Date.now()}_${idx}`),
+              before: String(ba?.before || "").trim(),
+              after: String(ba?.after || "").trim()
+            }))
+            .filter((ba: any) => ba.before || ba.after)
+        : existing.beforeAfter || [];
+
+      const updated = {
+        ...existing,
+        id,
+        version: nextVersion.slice(0, 40),
+        title: nextTitle.slice(0, 240),
+        highlights: nextHighlights,
+        beforeAfter: nextBeforeAfter,
+        imageUrl: nextImageUrl,
+        screenshotHint:
+          body.screenshotHint !== undefined
+            ? String(body.screenshotHint || "").trim()
+            : existing.screenshotHint,
+        releaseDate:
+          body.releaseDate !== undefined
+            ? String(body.releaseDate || existing.releaseDate).slice(0, 20)
+            : existing.releaseDate,
+        status:
+          body.status === "published" || body.status === "draft"
+            ? body.status
+            : existing.status,
+        ctaText:
+          body.ctaText !== undefined ? String(body.ctaText || "").trim() : existing.ctaText,
+        ctaUrl: nextCtaUrl,
+        hashtags:
+          body.hashtags !== undefined ? String(body.hashtags || "").trim() : existing.hashtags,
+        updatedAt: new Date().toISOString()
+      };
+
+      await saveChangelogEntryToStore(updated);
+      res.json({ success: true, entry: updated });
+    } catch (e: any) {
+      console.error("Error in PATCH /api/system/changelog/:id:", e);
+      res.status(500).json({ error: e?.message || String(e) });
+    }
+  });
+
+  app.delete("/api/system/changelog/:id", async (req, res) => {
+    try {
+      const authCheck = checkSuperAdminTokenIfProvided(req);
+      if (!authCheck.ok) return res.status(403).json({ error: authCheck.error });
+
+      const { id } = req.params;
+      const docPath = `${RELEASE_CHANGELOG_COLLECTION}/${id}`;
+      localStore.deleteDoc(docPath);
+      if (isPostgresAvailable) {
+        prisma.dbDocument.deleteMany({ where: { path: docPath } }).catch(() => {});
+      }
+      res.json({ success: true });
+    } catch (e: any) {
+      console.error("Error in DELETE /api/system/changelog/:id:", e);
+      res.status(500).json({ error: e?.message || String(e) });
+    }
+  });
+
+  app.post("/api/system/changelog/:id/publish", async (req, res) => {
+    try {
+      const authCheck = checkSuperAdminTokenIfProvided(req);
+      if (!authCheck.ok) return res.status(403).json({ error: authCheck.error });
+
+      const { id } = req.params;
+      const entries = await getChangelogEntriesFromStore();
+      const existing = entries.find((e) => e.id === id);
+      if (!existing) {
+        return res.status(404).json({ error: "Запись хронологии не найдена" });
+      }
+
+      const targetsInput = req.body?.targets || {};
+      const targets = {
+        telegram: targetsInput.telegram !== undefined ? Boolean(targetsInput.telegram) : true,
+        vk: targetsInput.vk !== undefined ? Boolean(targetsInput.vk) : true,
+        internalNews: targetsInput.internalNews !== undefined ? Boolean(targetsInput.internalNews) : false
+      };
+
+      if (!targets.telegram && !targets.vk && !targets.internalNews) {
+        return res.status(400).json({ error: "Выберите хотя бы одну площадку для публикации" });
+      }
+
+      const socialConfig = await getSocialConfigFromStore();
+      const formatted = formatChangelogForSocialPost(existing, socialConfig);
+
+      const published = await publishSocialPostInternal({
+        title: formatted.title,
+        content: formatted.content,
+        imageUrl: formatted.imageUrl,
+        ctaText: formatted.ctaText,
+        ctaUrl: formatted.ctaUrl,
+        hashtags: formatted.hashtags,
+        targets,
+        internalNewsType: "update",
+        internalIsBanner: Boolean(req.body?.internalIsBanner)
+      });
+
+      const anySuccess = Object.values(published.results).some((r) => r.ok);
+      const updated = {
+        ...existing,
+        status: anySuccess ? "published" : existing.status,
+        publishedAt: anySuccess ? new Date().toISOString() : existing.publishedAt,
+        publishResults: published.results,
+        updatedAt: new Date().toISOString()
+      };
+
+      await saveChangelogEntryToStore(updated);
+
+      res.json({
+        success: true,
+        entry: updated,
+        post: published.post,
+        newsItem: published.newsItem,
+        results: published.results
+      });
+    } catch (e: any) {
+      console.error("Error in POST /api/system/changelog/:id/publish:", e);
+      res.status(500).json({ error: e?.message || String(e) });
+    }
+  });
+
+  app.post("/api/system/changelog/ai-assist", async (req, res) => {
+    try {
+      const authCheck = checkSuperAdminTokenIfProvided(req);
+      if (!authCheck.ok) return res.status(403).json({ error: authCheck.error });
+
+      const apiKey = String(process.env.GEMINI_API_KEY || "").trim();
+      if (!apiKey) {
+        return res.status(400).json({
+          error:
+            "Ключ GEMINI_API_KEY не настроен на сервере (Settings > Secrets). Добавьте ключ или заполните подсказку вручную."
+        });
+      }
+
+      const { mode = "screenshot_hint", version = "", title = "", highlights = [], beforeAfter = [], rawNotes = "" } =
+        req.body || {};
+
+      const ai = new GoogleGenAI({
+        apiKey,
+        httpOptions: {
+          headers: {
+            "User-Agent": "aistudio-build"
+          }
+        }
+      });
+
+      if (mode === "screenshot_hint") {
+        const promptText = `Ты продуктовый маркетолог SaaS-платформы «Мебель План» для мебельных производств, салонов и дизайнеров.
+На основе релиза напиши короткую, конкретную и практичную подсказку на русском языке (2–3 предложения): КАКОЙ именно скриншот или коллаж лучше сделать и приложить к посту в Telegram и ВКонтакте, чтобы мебельщикам сразу стала понятна польза.
+
+Версия: ${version || "—"}
+Заголовок: ${title || "—"}
+Ключевые улучшения:
+${Array.isArray(highlights) ? highlights.join("\n") : ""}
+Было -> Стало:
+${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `Было: ${b.before} -> Стало: ${b.after}`).join("\n") : ""}`;
+
+        const response = await ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: promptText
+        });
+        const hint = (response.text || "").trim();
+        return res.json({ success: true, screenshotHint: hint });
+      }
+
+      // mode === "polish_draft"
+      const draftPrompt = `Ты продуктовый редактор платформы «Мебель План» (расчёт мебели, ЛДСП/МДФ, сметы, склад, ERP и Битрикс24 для мебельщиков).
+Преврати черновик или технические заметки в привлекательную новость релиза для Telegram и ВКонтакте. Пиши живо, понятно для владельцев мебельных компаний и дизайнеров, без сухого IT-жаргона.
+
+Версия: ${version || "v1.6"}
+Текущий заголовок: ${title || ""}
+Заметки/описание изменений:
+${rawNotes || (Array.isArray(highlights) ? highlights.join("\n") : "")}
+Текущие пары Было -> Стало:
+${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.after}`).join("\n") : ""}`;
+
+      const response = await ai.models.generateContent({
+        model: "gemini-4-hydrogen",
+        contents: draftPrompt,
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: {
+                type: Type.STRING,
+                description: "Привлекательный заголовок обновления в формате «Обновление v...: ...»"
+              },
+              highlights: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+                description: "3–4 тезисных пункта улучшений, каждый начинается с подходящего эмодзи"
+              },
+              beforeAfter: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    before: { type: Type.STRING },
+                    after: { type: Type.STRING }
+                  }
+                },
+                description: "2–3 наглядных сравнения Было и Стало"
+              },
+              screenshotHint: {
+                type: Type.STRING,
+                description: "Конкретный совет, какой скриншот лучше приложить к посту"
+              },
+              hashtags: {
+                type: Type.STRING,
+                description: "3–5 релевантных хэштегов через пробел"
+              }
+            }
+          }
+        }
+      });
+
+      const parsed = JSON.parse((response.text || "{}").trim());
+      return res.json({ success: true, draft: parsed });
+    } catch (e: any) {
+      console.error("Error in POST /api/system/changelog/ai-assist:", e);
+      res.status(500).json({ error: e?.message || "Ошибка обращения к ИИ" });
     }
   });
 
@@ -6080,6 +6815,254 @@ function transliterate(str: string): string {
       });
     } catch (e: any) {
       console.error("Error in /api/bitrix24/notify-partner-order:", e);
+      return res.status(500).json({ success: false, error: e?.message || String(e) });
+    }
+  });
+
+  app.post("/api/procurement/send-request", async (req, res) => {
+    try {
+      const {
+        companyId,
+        supplierEmail,
+        supplierName,
+        requestNumber,
+        senderEmail,
+        items
+      } = req.body || {};
+
+      const cleanSupplierEmail = String(supplierEmail || "").trim();
+      if (!cleanSupplierEmail) {
+        return res.status(400).json({ success: false, error: "Не указан email поставщика" });
+      }
+
+      const itemsList = Array.isArray(items) ? items : [];
+      let itemsText = "";
+      itemsList.forEach((it: any, idx: number) => {
+        itemsText += `${idx + 1}. ${it.productName || "Товар"} ${it.article ? `(артикул: ${it.article})` : ""} — ${it.toPurchaseQty || it.requestedQty || 1} ${it.unit || "шт."}\n`;
+      });
+
+      const message =
+        `Здравствуйте, ${supplierName || "уважаемый партнер"}!\n\n` +
+        `Направляем вам заявку на поставку №${requestNumber || "ЗП-1001"}:\n\n` +
+        itemsText +
+        `\nПожалуйста, подтвердите наличие позиций и выставьте счет.\n\nС уважением,\nОтдел снабжения`;
+
+      // Check company document for Bitrix24 webhook and SMTP configuration
+      let cData: any = null;
+      if (companyId) {
+        cData = localStore.getDoc(`companies/${companyId}`);
+        if (!cData) {
+          try {
+            const doc = await dbQueryWithRetry(() =>
+              prisma.dbDocument.findUnique({ where: { path: `companies/${companyId}` } })
+            );
+            if (doc?.data) {
+              cData = typeof doc.data === 'string' ? JSON.parse(doc.data) : doc.data;
+            }
+          } catch (err) {
+            console.error("Error fetching company doc for email dispatch:", err);
+          }
+        }
+      }
+
+      const companyName = cData?.companyInfo?.name || cData?.name || "Мебельная компания";
+      const companyPhone = cData?.companyInfo?.phone || cData?.phone || "";
+      const effectiveSender = senderEmail || cData?.companyEmail;
+
+      const messageHtml = `
+<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b; line-height: 1.6; max-width: 680px;">
+  <p>Здравствуйте, <b>${supplierName || "уважаемый партнер"}</b>!</p>
+  <p>Направляем вам заявку на поставку материалов и комплектующих <b>№${requestNumber || "ЗП-1001"}</b>:</p>
+  
+  <table style="width: 100%; border-collapse: collapse; margin: 20px 0; font-size: 13px; border: 1px solid #cbd5e1;">
+    <thead>
+      <tr style="background-color: #f8fafc; text-align: left; border-bottom: 2px solid #cbd5e1;">
+        <th style="padding: 10px 12px; border-right: 1px solid #cbd5e1; width: 40px; text-align: center; color: #475569;">№</th>
+        <th style="padding: 10px 12px; border-right: 1px solid #cbd5e1; color: #1e293b;">Наименование</th>
+        <th style="padding: 10px 12px; border-right: 1px solid #cbd5e1; width: 130px; color: #475569;">Артикул</th>
+        <th style="padding: 10px 12px; border-right: 1px solid #cbd5e1; width: 90px; text-align: right; color: #1e293b;">Кол-во</th>
+        <th style="padding: 10px 12px; width: 60px; text-align: center; color: #475569;">Ед.</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${itemsList.map((it: any, idx: number) => `
+        <tr style="border-bottom: 1px solid #e2e8f0; ${idx % 2 === 1 ? 'background-color: #f8fafc;' : 'background-color: #ffffff;'}">
+          <td style="padding: 9px 12px; border-right: 1px solid #e2e8f0; text-align: center; color: #64748b;">${idx + 1}</td>
+          <td style="padding: 9px 12px; border-right: 1px solid #e2e8f0; font-weight: 600; color: #0f172a;">${it.productName || "Товар"}</td>
+          <td style="padding: 9px 12px; border-right: 1px solid #e2e8f0; color: #64748b;">${it.article || "—"}</td>
+          <td style="padding: 9px 12px; border-right: 1px solid #e2e8f0; text-align: right; font-weight: 700; color: #2563eb;">${it.toPurchaseQty || it.requestedQty || 1}</td>
+          <td style="padding: 9px 12px; text-align: center; color: #64748b;">${it.unit || "шт."}</td>
+        </tr>
+      `).join('')}
+    </tbody>
+  </table>
+
+  <p style="margin-top: 16px;">Пожалуйста, подтвердите наличие указанных позиций и выставьте счет на оплату с указанием планового срока готовности / отгрузки.</p>
+  
+  <div style="margin-top: 24px; padding-top: 16px; border-top: 1px solid #e2e8f0; color: #64748b; font-size: 13px;">
+    С уважением,<br>
+    <strong style="color: #0f172a;">Отдел снабжения</strong><br>
+    <span>${companyName}</span>
+    ${companyPhone ? `<br><span>Тел: ${companyPhone}</span>` : ''}
+  </div>
+</div>
+`;
+
+      // 1. Check if Bitrix24 integration is available and requested
+      const rawB24Webhook =
+        cData?.bitrix24?.webhookUrl ||
+        cData?.["bitrix24.webhookUrl"] ||
+        cData?.erpConfig?.bitrix24WebhookUrl ||
+        (companyId === "e5om9lzxh" ? "https://mebelfaktura.bitrix24.ru/rest/1/f0xsa9zrg7zaxhrk/" : null);
+      const b24WebhookUrl = normalizeBitrixWebhookUrl(rawB24Webhook);
+      const isB24ChannelRequested = req.body.channel === 'bitrix24' || cData?.procurementEmailChannel === 'bitrix24';
+      const isAutoChannel = !req.body.channel || req.body.channel === 'auto' || cData?.procurementEmailChannel === 'auto';
+
+      if (b24WebhookUrl && (isB24ChannelRequested || (isAutoChannel && !cData?.smtpHost))) {
+        try {
+          let ownerTypeId = 4; // 4 = Company in Bitrix24 CRM
+          let ownerId = 1; // Default to company #1
+
+          // 1. Resolve or create supplier company in Bitrix24 CRM so the email activity binds correctly
+          if (supplierName) {
+            try {
+              const findRes = await fetch(`${b24WebhookUrl}/crm.company.list`, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  filter: { "%TITLE": supplierName },
+                  select: ["ID", "TITLE"]
+                })
+              });
+              const findData = await findRes.json();
+              if (findData?.result?.[0]?.ID) {
+                ownerId = Number(findData.result[0].ID);
+              } else {
+                // Auto-create Supplier company in Bitrix24 CRM
+                const addCompRes = await fetch(`${b24WebhookUrl}/crm.company.add`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    fields: {
+                      TITLE: supplierName,
+                      COMPANY_TYPE: "SUPPLIER",
+                      EMAIL: [{ VALUE: cleanSupplierEmail, VALUE_TYPE: "WORK" }]
+                    }
+                  })
+                });
+                const addCompData = await addCompRes.json();
+                if (addCompData?.result) {
+                  ownerId = Number(addCompData.result);
+                }
+              }
+            } catch (errSupp) {
+              console.warn("Could not find/create supplier company in Bitrix24:", errSupp);
+            }
+          }
+
+          // 2. Select which connected mailbox in Bitrix24 to send from
+          const mailboxToSendFrom = effectiveSender || "seller@mebel-faktura.ru";
+          const senderFormatted = `${companyName} <${mailboxToSendFrom}>`;
+
+          const b24Fields: any = {
+            OWNER_TYPE_ID: ownerTypeId,
+            OWNER_ID: ownerId,
+            TYPE_ID: 4, // 4 = Email
+            PROVIDER_ID: "CRM_EMAIL",
+            PROVIDER_TYPE_ID: "EMAIL_COMPRESSED",
+            DIRECTION: 2, // 2 = Outgoing
+            COMPLETED: "Y",
+            RESPONSIBLE_ID: 1,
+            SUBJECT: `Заявка на поставку №${requestNumber || "ЗП-1001"}`,
+            DESCRIPTION: messageHtml,
+            DESCRIPTION_TYPE: 3, // 3 = HTML
+            COMMUNICATIONS: [
+              {
+                VALUE: cleanSupplierEmail,
+                ENTITY_ID: ownerId,
+                ENTITY_TYPE_ID: ownerTypeId
+              }
+            ],
+            SETTINGS: {
+              MESSAGE_FROM: senderFormatted,
+              EMAIL_META: {
+                __email: mailboxToSendFrom,
+                from: senderFormatted,
+                replyTo: senderFormatted,
+                to: cleanSupplierEmail
+              }
+            }
+          };
+
+          const b24Res = await fetch(`${b24WebhookUrl}/crm.activity.add`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ fields: b24Fields })
+          });
+
+          const b24Data = await b24Res.json();
+          if (b24Res.ok && b24Data.result) {
+            return res.json({
+              success: true,
+              channel: "bitrix24",
+              activityId: b24Data.result,
+              mailboxUsed: mailboxToSendFrom,
+              message: `Заявка успешно сформирована в Битрикс24 (CRM активность #${b24Data.result}) и отправлена с ящика ${mailboxToSendFrom} на ${cleanSupplierEmail}!`
+            });
+          }
+
+          const b24ErrMsg = b24Data?.error_description || b24Data?.error || "Ошибка отправки в Битрикс24";
+          console.warn("Bitrix24 crm.activity.add response:", b24Data);
+
+          if (isB24ChannelRequested) {
+            return res.status(400).json({
+              success: false,
+              error: `Битрикс24 вернул ошибку: ${b24ErrMsg}. Убедитесь, что ящик «${mailboxToSendFrom}» подключен в разделе «Почта» в Битрикс24.`
+            });
+          }
+        } catch (b24Err: any) {
+          console.error("Bitrix24 email send exception:", b24Err);
+          if (isB24ChannelRequested) {
+            return res.status(500).json({
+              success: false,
+              error: `Не удалось связаться с Битрикс24: ${b24Err?.message || String(b24Err)}`
+            });
+          }
+        }
+      }
+
+      // 2. SMTP fallback / direct dispatch
+      let smtpHost = (cData?.smtpHost || process.env.SMTP_HOST || 'smtp.timeweb.ru').trim();
+      let smtpPort = Number(cData?.smtpPort) || Number(process.env.SMTP_PORT) || 465;
+      let smtpUser = (cData?.smtpUser || process.env.SMTP_USER || 'noreply@mebel-plan.ru').trim();
+      let smtpPass = (cData?.smtpPass || process.env.SMTP_PASS || '').trim();
+
+      const transporter = nodemailer.createTransport({
+        host: smtpHost,
+        port: smtpPort,
+        secure: smtpPort === 465,
+        auth: { user: smtpUser, pass: smtpPass },
+        tls: { rejectUnauthorized: false }
+      });
+
+      const senderHeader = effectiveSender || smtpUser;
+      const fromField = `"${senderHeader}" <${smtpUser}>`;
+
+      await transporter.sendMail({
+        from: fromField,
+        to: cleanSupplierEmail,
+        subject: `Заявка на поставку №${requestNumber || "ЗП-1001"}`,
+        text: message,
+        html: messageHtml
+      });
+
+      return res.json({
+        success: true,
+        channel: "smtp",
+        message: `Заявка успешно отправлена на почту поставщика (${cleanSupplierEmail}) через SMTP-сервер!`
+      });
+    } catch (e: any) {
+      console.error("Error in /api/procurement/send-request:", e);
       return res.status(500).json({ success: false, error: e?.message || String(e) });
     }
   });
@@ -10030,9 +11013,31 @@ function transliterate(str: string): string {
   // --- Procurement & Warehouse Settings and Supply Requests Endpoints ---
   app.get("/api/companies/:companyId/procurement-settings", async (req, res) => {
     try {
-      const { companyId } = req.params;
+      const companyId = normalizeCompanyPath(req.params.companyId || "");
       const docPath = `companies/${companyId}/procurement_settings/current`;
-      const doc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
+      const uiPath = `companies/${companyId}/settings/procurement_ui`;
+      let doc: any = null;
+      if (isPostgresAvailable) {
+        try {
+          doc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
+        } catch (_) {}
+      }
+      if (!doc) {
+        const localDoc = localStore.getDoc(docPath);
+        if (localDoc) doc = { data: localDoc.data };
+      }
+      let uiDoc: any = null;
+      if (!doc) {
+        if (isPostgresAvailable) {
+          try {
+            uiDoc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: uiPath } }));
+          } catch (_) {}
+        }
+        if (!uiDoc) {
+          const localUi = localStore.getDoc(uiPath);
+          if (localUi) uiDoc = { data: localUi.data };
+        }
+      }
       let settings = {
         fetchCostsFromB24: true,
         customCategories: [
@@ -10046,7 +11051,14 @@ function transliterate(str: string): string {
         ]
       };
       if (doc && doc.data) {
-        try { settings = { ...settings, ...JSON.parse(doc.data) }; } catch (e) {}
+        try { settings = { ...settings, ...(typeof doc.data === "string" ? JSON.parse(doc.data) : doc.data) }; } catch (e) {}
+      } else if (uiDoc && uiDoc.data) {
+        try {
+          const parsedUi = typeof uiDoc.data === "string" ? JSON.parse(uiDoc.data) : uiDoc.data;
+          if (parsedUi?.procurementSettings) {
+            settings = { ...settings, ...parsedUi.procurementSettings };
+          }
+        } catch (e) {}
       }
       res.json({ success: true, settings });
     } catch (e: any) {
@@ -10056,21 +11068,31 @@ function transliterate(str: string): string {
 
   app.post("/api/companies/:companyId/procurement-settings", async (req, res) => {
     try {
-      const { companyId } = req.params;
+      const companyId = normalizeCompanyPath(req.params.companyId || "");
       const { settings } = req.body;
       const docPath = `companies/${companyId}/procurement_settings/current`;
+      const uiPath = `companies/${companyId}/settings/procurement_ui`;
       const dataStr = JSON.stringify(settings || {});
-      localStore.setDoc(docPath, `companies/${companyId}/procurement_settings`, "current", dataStr, false, false);
-      await dbQueryWithRetry(() => prisma.dbDocument.upsert({
-        where: { path: docPath },
-        create: {
-          path: docPath,
-          collection: `companies/${companyId}/procurement_settings`,
-          docId: "current",
-          data: dataStr
-        },
-        update: { data: dataStr }
-      }));
+      localStore.setDoc(docPath, `companies/${companyId}/procurement_settings`, "current", dataStr, false, !isPostgresAvailable);
+      const uiPayload = JSON.stringify({ procurementSettings: settings || {}, updatedAt: new Date().toISOString() });
+      localStore.setDoc(uiPath, `companies/${companyId}/settings`, "procurement_ui", uiPayload, true, !isPostgresAvailable);
+      if (isPostgresAvailable) {
+        try {
+          await dbQueryWithRetry(() => prisma.dbDocument.upsert({
+            where: { path: docPath },
+            create: {
+              path: docPath,
+              collection: `companies/${companyId}/procurement_settings`,
+              docId: "current",
+              data: dataStr
+            },
+            update: { data: dataStr }
+          }));
+          localStore.markSynced(docPath);
+        } catch (_) {}
+      }
+      invalidateCache(docPath);
+      invalidateCache(uiPath);
       res.json({ success: true, settings });
     } catch (e: any) {
       res.status(500).json({ error: String(e) });
@@ -10205,9 +11227,18 @@ function transliterate(str: string): string {
   app.get("/api/companies/:companyId/warehouse-items", async (req, res) => {
     try {
       const { companyId } = req.params;
-      const docs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
-        where: { collection: `companies/${companyId}/warehouse_items` }
-      }));
+      if (!/^[a-zA-Z0-9_.:-]{1,128}$/.test(companyId)) {
+        return res.status(400).json({ error: "Invalid companyId" });
+      }
+      const collectionPath = `companies/${companyId}/warehouse_items`;
+      let docs: Array<{ path: string; data: string }> = [];
+      try {
+        docs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
+          where: { collection: collectionPath }
+        }));
+      } catch {
+        docs = localStore.getCollection(collectionPath);
+      }
       const items = docs.map(d => {
         try { return JSON.parse(d.data); } catch (e) { return null; }
       }).filter(Boolean).filter((item: any) => {
@@ -10221,10 +11252,76 @@ function transliterate(str: string): string {
     }
   });
 
+  // Clear all free stock balances (keep only reserved quantities if any)
+  app.post("/api/companies/:companyId/warehouse-items/clear-free-stock", async (req, res) => {
+    try {
+      const { companyId } = req.params;
+      if (!/^[a-zA-Z0-9_.:-]{1,128}$/.test(companyId)) {
+        return res.status(400).json({ error: "Invalid companyId" });
+      }
+      const collectionPath = `companies/${companyId}/warehouse_items`;
+      let docs: Array<{ path: string; docId?: string; data: string }> = [];
+      try {
+        docs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
+          where: { collection: collectionPath }
+        }));
+      } catch {
+        docs = localStore.getCollection(collectionPath);
+      }
+
+      const performedBy = typeof req.body?.performedBy === "string" && req.body.performedBy.trim()
+        ? req.body.performedBy.trim().slice(0, 120)
+        : "Очистка свободных остатков";
+      const nowIso = new Date().toISOString();
+      let clearedCount = 0;
+
+      for (const d of docs) {
+        try {
+          const item = JSON.parse(d.data);
+          if (!item || !item.id) continue;
+          const reserved = Math.max(0, Number(item.reservedQty) || 0);
+          const currentQty = Number(item.quantity) || 0;
+          const currentAvailable = Number(item.availableQty ?? (currentQty - reserved)) || 0;
+
+          if (currentQty !== reserved || currentAvailable !== 0 || Number(item.reservedQty) !== reserved) {
+            const updatedItem = {
+              ...item,
+              quantity: reserved,
+              reservedQty: reserved,
+              availableQty: 0,
+              updatedAt: nowIso,
+              updatedBy: performedBy,
+            };
+            const dataStr = JSON.stringify(updatedItem);
+            localStore.setDoc(d.path, collectionPath, String(item.id), dataStr, false, true);
+            await dbQueryWithRetry(() => prisma.dbDocument.upsert({
+              where: { path: d.path },
+              create: {
+                path: d.path,
+                collection: collectionPath,
+                docId: String(item.id),
+                data: dataStr,
+              },
+              update: { data: dataStr },
+            })).catch(() => null);
+            clearedCount++;
+          }
+        } catch (e) {}
+      }
+
+      res.json({ success: true, clearedCount, totalItems: docs.length });
+    } catch (e: any) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
   // Permanently purge dummy zero-quantity items created by old auto-sync
   app.post("/api/companies/:companyId/warehouse-items/cleanup-empty", async (req, res) => {
     try {
       const { companyId } = req.params;
+      if (!/^[a-zA-Z0-9_.:-]{1,128}$/.test(companyId)) {
+        return res.status(400).json({ error: "Invalid companyId" });
+      }
       const docs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({
         where: { collection: `companies/${companyId}/warehouse_items` }
       }));
@@ -10248,6 +11345,9 @@ function transliterate(str: string): string {
   app.post("/api/companies/:companyId/warehouse-items", async (req, res) => {
     try {
       const { companyId } = req.params;
+      if (!/^[a-zA-Z0-9_.:-]{1,128}$/.test(companyId)) {
+        return res.status(400).json({ error: "Invalid companyId" });
+      }
       const item = req.body;
       if (!item || !item.id) {
         return res.status(400).json({ error: "Missing item id" });
@@ -10274,6 +11374,9 @@ function transliterate(str: string): string {
   app.post("/api/companies/:companyId/warehouse-items/bulk", async (req, res) => {
     try {
       const { companyId } = req.params;
+      if (!/^[a-zA-Z0-9_.:-]{1,128}$/.test(companyId)) {
+        return res.status(400).json({ error: "Invalid companyId" });
+      }
       const { items } = req.body;
       if (!Array.isArray(items)) {
         return res.status(400).json({ error: "items must be an array" });
@@ -10303,7 +11406,11 @@ function transliterate(str: string): string {
   app.delete("/api/companies/:companyId/warehouse-items/:itemId", async (req, res) => {
     try {
       const { companyId, itemId } = req.params;
+      if (!/^[a-zA-Z0-9_.:-]{1,128}$/.test(companyId) || !/^[a-zA-Z0-9_.:-]{1,200}$/.test(itemId)) {
+        return res.status(400).json({ error: "Invalid identifier" });
+      }
       const docPath = `companies/${companyId}/warehouse_items/${itemId}`;
+      localStore.deleteDoc(docPath);
       await dbQueryWithRetry(() => prisma.dbDocument.delete({ where: { path: docPath } }).catch(() => null));
       res.json({ success: true });
     } catch (e: any) {
@@ -11920,6 +13027,42 @@ function transliterate(str: string): string {
     }
   });
 
+  // --- Public System Feature Flags (no PII) ---
+  app.get("/api/system/public-features", async (req, res) => {
+    try {
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+      const docPath = "system/admin_settings";
+      let constructor3dEnabledForAll = false;
+
+      const localDoc = localStore.getDoc(docPath);
+      if (localDoc && localDoc.data) {
+        try {
+          const parsed = typeof localDoc.data === "string" ? JSON.parse(localDoc.data) : localDoc.data;
+          if (parsed && typeof parsed.constructor3dEnabledForAll === "boolean") {
+            constructor3dEnabledForAll = parsed.constructor3dEnabledForAll;
+          }
+        } catch (_) {}
+      }
+
+      if (isPostgresAvailable) {
+        try {
+          const doc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
+          if (doc?.data) {
+            const parsed = JSON.parse(doc.data);
+            if (parsed && typeof parsed.constructor3dEnabledForAll === "boolean") {
+              constructor3dEnabledForAll = parsed.constructor3dEnabledForAll;
+            }
+            localStore.setDoc(docPath, "system", "admin_settings", doc.data, false, false);
+          }
+        } catch (_) {}
+      }
+
+      res.json({ constructor3dEnabledForAll });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message, constructor3dEnabledForAll: false });
+    }
+  });
+
   // --- Payment Requisites & Module Subscriptions ---
   app.get("/api/system/payment-requisites", async (req, res) => {
     try {
@@ -13402,6 +14545,188 @@ function transliterate(str: string): string {
     b2bAllCompaniesCache = { map: companiesById, expiresAt: Date.now() + 60000 };
     return companiesById;
   };
+
+  // Notify a production company when a salon/designer selects it for the first time
+  // Skips notification if coefficients were already configured for this salon, a chat already exists, or a prior notification was already sent.
+  app.post("/api/partners/notify-production-selected", async (req, res) => {
+    try {
+      const salonCompanyId = String(req.body?.salonCompanyId || "").trim();
+      const productionCompanyId = String(req.body?.productionCompanyId || "").trim();
+      const rawSalonName = String(req.body?.salonCompanyName || "").trim();
+      const rawProductionName = String(req.body?.productionCompanyName || "").trim();
+
+      if (!salonCompanyId || !productionCompanyId || salonCompanyId === productionCompanyId) {
+        return res.status(400).json({ success: false, notified: false, error: "Invalid salonCompanyId or productionCompanyId" });
+      }
+      const safeIdRegex = /^[a-zA-Z0-9_.:-]{1,128}$/;
+      if (!safeIdRegex.test(salonCompanyId) || !safeIdRegex.test(productionCompanyId)) {
+        return res.status(400).json({ success: false, notified: false, error: "Invalid company ID format" });
+      }
+
+      const loadDocByPath = async (docPath: string): Promise<any | null> => {
+        const localDoc = localStore.getDoc(docPath);
+        if (localDoc && localDoc.data) {
+          return parseDocSafe(localDoc.data);
+        }
+        if (isPostgresAvailable) {
+          try {
+            const dbDoc = await dbQueryWithRetry(() =>
+              prisma.dbDocument.findUnique({ where: { path: docPath } })
+            );
+            if (dbDoc && dbDoc.data) {
+              localStore.setDoc(dbDoc.path, dbDoc.collection, dbDoc.docId, dbDoc.data, false, false);
+              return parseDocSafe(dbDoc.data);
+            }
+          } catch (_) {}
+        }
+        return null;
+      };
+
+      // Verify both companies exist before checking or creating notifications
+      const [salonDoc, prodDoc] = await Promise.all([
+        loadDocByPath(`companies/${salonCompanyId}`),
+        loadDocByPath(`companies/${productionCompanyId}`),
+      ]);
+      if (!salonDoc || !prodDoc) {
+        return res.status(404).json({ success: false, notified: false, error: "Company not found" });
+      }
+
+      const notifId = `prod_selected_${salonCompanyId}_${productionCompanyId}`;
+      const notifPath = `system_news/${notifId}`;
+
+      // 1. Check if this notification was already created before
+      const existingNotif = await loadDocByPath(notifPath);
+      if (existingNotif) {
+        return res.json({ success: true, notified: false, reason: "already_notified" });
+      }
+
+      // 2. Check if the production already has coefficients or special settings configured for this salon
+      const prodSettings = await loadDocByPath(`companies/${productionCompanyId}/settings/production`);
+      const generalSettings = await loadDocByPath(`companies/${productionCompanyId}/settings/general`);
+
+      const hasSalonConfigInProd = (() => {
+        if (prodSettings && typeof prodSettings === "object") {
+          const sc = prodSettings.salonCoefficients?.[salonCompanyId];
+          if (sc && typeof sc === "object" && Object.keys(sc).length > 0) return true;
+
+          if (Array.isArray(prodSettings.brandCoefficients)) {
+            const hasBrandOverride = prodSettings.brandCoefficients.some(
+              (bc: any) =>
+                bc &&
+                bc.salonCoeffs &&
+                typeof bc.salonCoeffs === "object" &&
+                bc.salonCoeffs[salonCompanyId] !== undefined &&
+                bc.salonCoeffs[salonCompanyId] !== null
+            );
+            if (hasBrandOverride) return true;
+          }
+
+          if (prodSettings.clientCalcModes?.custom?.[salonCompanyId]) return true;
+          if (prodSettings.clientAreaCalcBasis?.custom?.[salonCompanyId]) return true;
+
+          for (const mapKey of ["areaWorkCosts", "sheetWorkCosts"]) {
+            const costMap = prodSettings[mapKey];
+            if (costMap && typeof costMap === "object") {
+              const hasCustomWorkCost = Object.values(costMap).some(
+                (entry: any) => entry?.salons && entry.salons[salonCompanyId] !== undefined
+              );
+              if (hasCustomWorkCost) return true;
+            }
+          }
+        }
+
+        if (generalSettings && typeof generalSettings === "object") {
+          const gsc = generalSettings.salonCoefficients?.[salonCompanyId];
+          if (gsc && typeof gsc === "object" && Object.keys(gsc).length > 0) return true;
+          const spec = generalSettings.specialConditions?.[salonCompanyId];
+          if (spec && typeof spec === "object" && Object.keys(spec).length > 0) return true;
+        }
+
+        return false;
+      })();
+
+      if (hasSalonConfigInProd) {
+        return res.json({ success: true, notified: false, reason: "already_configured" });
+      }
+
+      // 3. Check if ANY B2B chat thread already exists between this salon and production
+      const threadMap = await loadAllB2BChatThreads();
+      let chatExists = false;
+      for (const thread of threadMap.values()) {
+        const participants: string[] = Array.isArray(thread.participants)
+          ? thread.participants.map(String)
+          : [];
+        const hasSalon =
+          participants.includes(salonCompanyId) ||
+          String(thread.salonCompanyId || "") === salonCompanyId ||
+          String(thread.productionCompanyId || "") === salonCompanyId;
+        const hasProd =
+          participants.includes(productionCompanyId) ||
+          String(thread.productionCompanyId || "") === productionCompanyId ||
+          String(thread.salonCompanyId || "") === productionCompanyId;
+        if (hasSalon && hasProd) {
+          chatExists = true;
+          break;
+        }
+      }
+
+      if (chatExists) {
+        return res.json({ success: true, notified: false, reason: "chat_exists" });
+      }
+
+      // 4. Resolve authoritative company names and persist private notification for the production
+      const resolvedSalonName = String(
+        salonDoc?.name || salonDoc?.companyName || rawSalonName || "Новый партнер"
+      ).trim().slice(0, 160);
+      const resolvedProdName = String(
+        prodDoc?.name || prodDoc?.companyName || rawProductionName || ""
+      ).trim().slice(0, 160);
+
+      const nowIso = new Date().toISOString();
+      const newsPayload = {
+        id: notifId,
+        title: `Новый партнер: ${resolvedSalonName}`,
+        content: `Компания «${resolvedSalonName}» выбрала ваше производство в качестве исполнителя заказов. Связаться с компанией вы можете в общем чате.`,
+        type: "info",
+        targetAudience: "private",
+        targetCompanyId: productionCompanyId,
+        targetCompanyName: resolvedProdName || undefined,
+        actionType: "open_general_chat",
+        actionPartnerCompanyId: salonCompanyId,
+        actionPartnerCompanyName: resolvedSalonName,
+        actionLabel: "Открыть общий чат",
+        authorName: "Мебель План",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        isActive: true,
+      };
+
+      localStore.setDoc(notifPath, "system_news", notifId, JSON.stringify(newsPayload), false, true);
+      if (isPostgresAvailable) {
+        prisma.dbDocument.upsert({
+          where: { path: notifPath },
+          create: {
+            path: notifPath,
+            collection: "system_news",
+            docId: notifId,
+            data: JSON.stringify(newsPayload),
+          },
+          update: {
+            data: JSON.stringify(newsPayload),
+          },
+        }).catch(() => {});
+      }
+
+      // Clear partner list cache so the new salon shows up in the production's Messenger right away
+      b2bPartnersResponseCache.delete(productionCompanyId);
+      b2bPartnersResponseCache.delete(salonCompanyId);
+
+      res.json({ success: true, notified: true, newsItem: newsPayload });
+    } catch (e: any) {
+      console.error("Error in POST /api/partners/notify-production-selected:", e);
+      res.status(500).json({ success: false, notified: false, error: String(e) });
+    }
+  });
 
   app.get("/api/bitrix24/b2b-chat/partners", async (req, res) => {
     try {

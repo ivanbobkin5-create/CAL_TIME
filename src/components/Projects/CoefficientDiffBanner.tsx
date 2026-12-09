@@ -73,15 +73,56 @@ export function normalizeCoefficients(raw: any, customerType: string = 'retail')
     facadeSheet: getNum(src.facadeSheet, raw.facadeSheet),
     facadeCustom: getNum(src.facadeCustom, raw.facadeCustom),
     hardware: getNum(src.hardware, raw.hardware),
+    services: getNum(src.services, raw.services),
+    fasteners: getNum(src.fasteners, raw.fasteners),
     products: productsSrc,
   };
 }
 
-export function getCoefficientDifferences(savedCoeffs: any, currentCoeffs: any, customerType: string = 'retail'): CoefficientDiffItem[] {
+export function getCoefficientDifferences(
+  savedCoeffs: any,
+  currentCoeffs: any,
+  customerType: string = 'retail',
+  usedCategoryKeys?: string[] | Set<string>
+): CoefficientDiffItem[] {
   if (!savedCoeffs || !currentCoeffs) return [];
 
   const savedNorm = normalizeCoefficients(savedCoeffs, customerType);
   const currentNorm = normalizeCoefficients(currentCoeffs, customerType);
+
+  const hasUsedFilter = usedCategoryKeys !== undefined && usedCategoryKeys !== null;
+  const usedSet = new Set<string>();
+  if (hasUsedFilter) {
+    const iter = Array.isArray(usedCategoryKeys) ? usedCategoryKeys : Array.from(usedCategoryKeys);
+    iter.forEach((k) => {
+      if (!k) return;
+      const trimmed = String(k).trim();
+      if (!trimmed) return;
+      usedSet.add(trimmed);
+      usedSet.add(trimmed.toLowerCase());
+      if (trimmed.startsWith('cat_')) {
+        const bare = trimmed.slice(4);
+        usedSet.add(bare);
+        usedSet.add(bare.toLowerCase());
+      } else {
+        usedSet.add(`cat_${trimmed}`);
+        usedSet.add(`cat_${trimmed}`.toLowerCase());
+      }
+      if (trimmed.toLowerCase().includes('посудосушител')) {
+        usedSet.add('Посудосушители');
+        usedSet.add('посудосушители');
+        usedSet.add('cat_Посудосушители');
+        usedSet.add('cat_посудосушители');
+        usedSet.add('Посудосушитель');
+        usedSet.add('посудосушитель');
+      }
+    });
+  }
+
+  const isKeyUsed = (key: string): boolean => {
+    if (!hasUsedFilter) return true;
+    return usedSet.has(key) || usedSet.has(key.toLowerCase());
+  };
 
   const diffs: CoefficientDiffItem[] = [];
 
@@ -92,10 +133,13 @@ export function getCoefficientDifferences(savedCoeffs: any, currentCoeffs: any, 
     facadeSheet: "Фасады плитные",
     facadeCustom: "Фасады заказные",
     hardware: "Фурнитура",
+    services: "Услуги",
+    fasteners: "Метизы",
   };
 
   // 1. Compare base coefficient keys
   Object.keys(labelsMap).forEach((key) => {
+    if (!isKeyUsed(key)) return;
     const saved = savedNorm[key];
     const current = currentNorm[key];
     if (typeof saved === 'number' && typeof current === 'number') {
@@ -121,6 +165,7 @@ export function getCoefficientDifferences(savedCoeffs: any, currentCoeffs: any, 
   const allCategories = Array.from(new Set([...Object.keys(savedProds), ...Object.keys(currentProds)]));
 
   allCategories.forEach((cat) => {
+    if (!isKeyUsed(`cat_${cat}`) && !isKeyUsed(cat)) return;
     const saved = savedProds[cat];
     const current = currentProds[cat];
     if (typeof saved === 'number' && typeof current === 'number') {
@@ -151,6 +196,7 @@ export interface CoefficientDiffBannerProps {
     customerType?: string;
   };
   currentCoefficients: any;
+  usedCategoryKeys?: string[];
   onApplyCurrentCoefficients: () => void;
   onRevertSavedCoefficients?: () => void;
   activeMode?: 'saved' | 'current';
@@ -163,6 +209,7 @@ export interface CoefficientDiffBannerProps {
 export const CoefficientDiffBanner: React.FC<CoefficientDiffBannerProps> = ({
   savedSnapshot,
   currentCoefficients,
+  usedCategoryKeys,
   onApplyCurrentCoefficients,
   onRevertSavedCoefficients,
   activeMode = 'saved',
@@ -176,9 +223,9 @@ export const CoefficientDiffBanner: React.FC<CoefficientDiffBannerProps> = ({
   const customerType = savedSnapshot?.customerType || 'retail';
   const savedCoeffsToCompare = savedSnapshot?.resolvedCoefficients || savedSnapshot?.coefficients;
 
-  // Derive differences
+  // Derive differences filtered to categories actually used in this project
   const diffs = (savedSnapshot && savedCoeffsToCompare && currentCoefficients)
-    ? getCoefficientDifferences(savedCoeffsToCompare, currentCoefficients, customerType)
+    ? getCoefficientDifferences(savedCoeffsToCompare, currentCoefficients, customerType, usedCategoryKeys)
     : [];
 
   const formattedSavedDate = savedSnapshot?.savedAt

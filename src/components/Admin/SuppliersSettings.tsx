@@ -1,5 +1,6 @@
 import React, { useState, useMemo } from "react";
 import { Supplier, SupplierXmlFeedConfig } from "../../types";
+import { cn } from "../../lib/utils";
 import {
   Trash2,
   Plus,
@@ -130,6 +131,15 @@ export const SuppliersSettings = ({
   const [newSupplierName, setNewSupplierName] = useState("");
   const [newSupplierCategories, setNewSupplierCategories] = useState<string[]>([]);
   const [customCategoryInput, setCustomCategoryInput] = useState("");
+  const [companyEmailInput, setCompanyEmailInput] = useState(companyData?.companyEmail || "");
+  const [smtpHostInput, setSmtpHostInput] = useState(companyData?.smtpHost || "");
+  const [smtpPortInput, setSmtpPortInput] = useState(companyData?.smtpPort ? String(companyData.smtpPort) : "465");
+  const [smtpUserInput, setSmtpUserInput] = useState(companyData?.smtpUser || "");
+  const [smtpPassInput, setSmtpPassInput] = useState(companyData?.smtpPass || "");
+  const [emailChannel, setEmailChannel] = useState<'bitrix24' | 'smtp' | 'auto'>(
+    companyData?.procurementEmailChannel || (companyData?.bitrix24?.webhookUrl ? 'bitrix24' : 'auto')
+  );
+  const [isSavingCompanyEmail, setIsSavingCompanyEmail] = useState(false);
 
   // XML Feed UI state per supplier
   const [expandedSupplierId, setExpandedSupplierId] = useState<string | null>(null);
@@ -221,6 +231,36 @@ export const SuppliersSettings = ({
     await setDoc(doc(db, "companies", companyId, "suppliers", mdmSupplier.id), mdmSupplier);
     setSuppliers([...suppliers, mdmSupplier]);
     setExpandedSupplierId(mdmSupplier.id);
+  };
+
+  const handleSaveCompanyEmail = async () => {
+    if (!companyId) return;
+    setIsSavingCompanyEmail(true);
+    try {
+      const payload = {
+        companyEmail: companyEmailInput.trim(),
+        procurementEmailChannel: emailChannel,
+        smtpHost: smtpHostInput.trim(),
+        smtpPort: Number(smtpPortInput) || 465,
+        smtpUser: smtpUserInput.trim(),
+        smtpPass: smtpPassInput.trim(),
+      };
+      await setDoc(doc(db, "companies", companyId), payload, { merge: true });
+      if (companyData) {
+        Object.assign(companyData, payload);
+      }
+      setStatusMessages((prev) => ({
+        ...prev,
+        company_email: { type: "success", text: "Настройки канала отправки писем и почты сохранены!" }
+      }));
+    } catch (e: any) {
+      setStatusMessages((prev) => ({
+        ...prev,
+        company_email: { type: "error", text: e?.message || "Ошибка сохранения SMTP" }
+      }));
+    } finally {
+      setIsSavingCompanyEmail(false);
+    }
   };
 
   const handleRemoveSupplier = async (id: string) => {
@@ -494,6 +534,175 @@ export const SuppliersSettings = ({
         </button>
       </div>
 
+      {/* Company Outgoing Email & SMTP Card */}
+      <div className="bg-blue-50/70 p-5 rounded-2xl border border-blue-200/80 space-y-4">
+        <div>
+          <h3 className="font-bold text-sm text-gray-900">Почта компании и отправка заявок поставщикам</h3>
+          <p className="text-xs text-gray-500 mt-0.5">
+            Настройте способ отправки: через подключенную почту в вашем <b>Битрикс24</b> (рекомендуется) или через собственный <b>SMTP-сервер</b> (Яндекс, Mail.ru, Timeweb).
+          </p>
+        </div>
+
+        {/* Channel Selection */}
+        <div className="space-y-2">
+          <label className="block text-[11px] font-bold text-gray-800 uppercase tracking-wider">
+            Способ отправки писем:
+          </label>
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <button
+              type="button"
+              onClick={() => setEmailChannel('bitrix24')}
+              className={cn(
+                "p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between",
+                emailChannel === 'bitrix24'
+                  ? "bg-white border-blue-600 ring-2 ring-blue-500/20 shadow-xs"
+                  : "bg-white/60 border-blue-200 hover:bg-white text-gray-700"
+              )}
+            >
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className={cn("w-2.5 h-2.5 rounded-full shrink-0", emailChannel === 'bitrix24' ? "bg-blue-600" : "bg-gray-300")} />
+                  <span className="font-extrabold text-xs text-gray-900">Через Битрикс24</span>
+                  {Boolean(companyData?.bitrix24?.webhookUrl || companyData?.['bitrix24.webhookUrl'] || companyData?.erpConfig?.bitrix24WebhookUrl) && (
+                    <span className="text-[10px] bg-emerald-100 text-emerald-800 px-1.5 py-0.2 rounded font-bold">Подключен</span>
+                  )}
+                </div>
+                <p className="text-[11px] text-gray-500 mt-1.5 leading-snug">
+                  Письмо формируется в CRM Битрикс24 и отправляется с подключенной там корпоративной почты. Переписка сохраняется в CRM!
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setEmailChannel('smtp')}
+              className={cn(
+                "p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between",
+                emailChannel === 'smtp'
+                  ? "bg-white border-blue-600 ring-2 ring-blue-500/20 shadow-xs"
+                  : "bg-white/60 border-blue-200 hover:bg-white text-gray-700"
+              )}
+            >
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className={cn("w-2.5 h-2.5 rounded-full shrink-0", emailChannel === 'smtp' ? "bg-blue-600" : "bg-gray-300")} />
+                  <span className="font-extrabold text-xs text-gray-900">Собственный SMTP</span>
+                </div>
+                <p className="text-[11px] text-gray-500 mt-1.5 leading-snug">
+                  Прямая отправка через почтовый сервер вашей компании (Яндекс 360, Mail.ru, Timeweb).
+                </p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setEmailChannel('auto')}
+              className={cn(
+                "p-3 rounded-xl border text-left transition-all cursor-pointer flex flex-col justify-between",
+                emailChannel === 'auto'
+                  ? "bg-white border-blue-600 ring-2 ring-blue-500/20 shadow-xs"
+                  : "bg-white/60 border-blue-200 hover:bg-white text-gray-700"
+              )}
+            >
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className={cn("w-2.5 h-2.5 rounded-full shrink-0", emailChannel === 'auto' ? "bg-blue-600" : "bg-gray-300")} />
+                  <span className="font-extrabold text-xs text-gray-900">Автоматически</span>
+                </div>
+                <p className="text-[11px] text-gray-500 mt-1.5 leading-snug">
+                  Если в компании настроен Битрикс24 — отправляет через него, иначе через параметры SMTP.
+                </p>
+              </div>
+            </button>
+          </div>
+        </div>
+
+        {/* Sender Email */}
+        <div>
+          <label className="block text-[11px] font-bold text-gray-700 mb-1">
+            Email отправителя компании (From)
+          </label>
+          <input
+            type="email"
+            value={companyEmailInput}
+            onChange={(e) => setCompanyEmailInput(e.target.value)}
+            placeholder="zakupki@mebel-plan.ru"
+            className="w-full p-2.5 bg-white border border-blue-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium"
+          />
+          <p className="text-[10px] text-gray-500 mt-1">
+            {emailChannel === 'bitrix24'
+              ? 'При отправке через Битрикс24 этот email будет указан в качестве обратного адреса для ответов поставщиков.'
+              : 'Адрес вашей корпоративной почты, от имени которой будут приходить письма.'}
+          </p>
+        </div>
+
+        {/* SMTP inputs (shown if SMTP or Auto selected) */}
+        {emailChannel !== 'bitrix24' && (
+          <div className="p-4 bg-white/80 rounded-xl border border-blue-100 space-y-3">
+            <h4 className="text-xs font-bold text-gray-800 uppercase tracking-wider">Параметры SMTP-сервера</h4>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <div>
+                <label className="block text-[11px] font-bold text-gray-700 mb-1">SMTP Хост</label>
+                <input
+                  type="text"
+                  value={smtpHostInput}
+                  onChange={(e) => setSmtpHostInput(e.target.value)}
+                  placeholder="smtp.timeweb.ru или smtp.yandex.ru"
+                  className="w-full p-2.5 bg-white border border-gray-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-gray-700 mb-1">SMTP Порт (465 SSL или 587)</label>
+                <input
+                  type="text"
+                  value={smtpPortInput}
+                  onChange={(e) => setSmtpPortInput(e.target.value)}
+                  placeholder="465"
+                  className="w-full p-2.5 bg-white border border-gray-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-gray-700 mb-1">SMTP Пользователь / Логин</label>
+                <input
+                  type="text"
+                  value={smtpUserInput}
+                  onChange={(e) => setSmtpUserInput(e.target.value)}
+                  placeholder="noreply@mebel-plan.ru"
+                  className="w-full p-2.5 bg-white border border-gray-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium"
+                />
+              </div>
+              <div>
+                <label className="block text-[11px] font-bold text-gray-700 mb-1">SMTP Пароль (или пароль приложения)</label>
+                <input
+                  type="password"
+                  value={smtpPassInput}
+                  onChange={(e) => setSmtpPassInput(e.target.value)}
+                  placeholder="••••••••••••"
+                  className="w-full p-2.5 bg-white border border-gray-200 rounded-xl text-xs focus:outline-none focus:ring-2 focus:ring-blue-500 font-medium"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        <div className="flex justify-end pt-1">
+          <button
+            type="button"
+            disabled={isSavingCompanyEmail}
+            onClick={handleSaveCompanyEmail}
+            className="px-6 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-extrabold shadow-sm transition-all cursor-pointer"
+          >
+            {isSavingCompanyEmail ? "Сохранение настроек..." : "Сохранить настройки отправки"}
+          </button>
+        </div>
+
+        {statusMessages["company_email"] && (
+          <p className={cn("text-xs font-bold mt-1", statusMessages["company_email"].type === "success" ? "text-emerald-600" : "text-rose-600")}>
+            {statusMessages["company_email"].text}
+          </p>
+        )}
+      </div>
+
       {/* Add new supplier card */}
       <div className="bg-gray-50/80 p-5 rounded-2xl border border-gray-200/80 space-y-4">
         <h3 className="font-bold text-sm text-gray-900">Добавить нового поставщика</h3>
@@ -601,6 +810,23 @@ export const SuppliersSettings = ({
                   {supplier.categories && supplier.categories.length > 0 && (
                     <p className="text-xs text-gray-500 mt-0.5">{supplier.categories.join(", ")}</p>
                   )}
+                  <div className="mt-2 flex items-center gap-2">
+                    <span className="text-xs text-gray-500 font-medium">Email поставщика:</span>
+                    <input
+                      type="email"
+                      value={supplier.email || ""}
+                      onChange={async (e) => {
+                        const email = e.target.value;
+                        const updated = { ...supplier, email };
+                        setSuppliers(suppliers.map(s => s.id === supplier.id ? updated : s));
+                        if (companyId) {
+                          await setDoc(doc(db, "companies", companyId, "suppliers", supplier.id), updated);
+                        }
+                      }}
+                      placeholder="supplier@example.com"
+                      className="px-2.5 py-1 bg-gray-50 border border-gray-200 rounded-lg text-xs w-64 focus:bg-white focus:outline-none"
+                    />
+                  </div>
                   {lastSyncAt && (
                     <p className="text-[11px] text-gray-400 mt-1">
                       Последняя синхронизация: {new Date(lastSyncAt).toLocaleString("ru-RU")}

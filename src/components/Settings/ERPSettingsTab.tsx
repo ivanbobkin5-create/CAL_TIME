@@ -107,14 +107,18 @@ export const ERPSettingsTab: React.FC<ERPSettingsTabProps> = ({
   };
 
   useEffect(() => {
-    if (companyData && (!companyData.erpConfig || !companyData.erpSettings)) {
-      setCompanyData((prev: any) => ({
-        ...prev,
-        erpConfig,
-        erpSettings: erpConfig
-      }));
+    if (companyData?.id && (!companyData.erpConfig || !companyData.erpSettings)) {
+      setCompanyData((prev: any) => {
+        if (!prev || (prev.erpConfig && prev.erpSettings)) return prev;
+        const resolved = prev.erpConfig || prev.erpSettings || erpConfig;
+        return {
+          ...prev,
+          erpConfig: resolved,
+          erpSettings: resolved
+        };
+      });
     }
-  }, []);
+  }, [companyData?.id]);
 
   const updateErpConfig = (field: string, value: any) => {
     const updated = {
@@ -302,16 +306,9 @@ export const ERPSettingsTab: React.FC<ERPSettingsTabProps> = ({
               <input
                 type="text"
                 placeholder="https://your-domain.bitrix24.ru/rest/1/webhook-key/"
-                value={companyData?.bitrix24?.webhookUrl || ''}
+                value={companyData?.bitrix24?.webhookUrl ?? erpConfig?.bitrix24WebhookUrl ?? ''}
                 onChange={(e) => {
-                  const val = e.target.value;
-                  setCompanyData((prev: any) => ({
-                    ...prev,
-                    bitrix24: {
-                      ...(prev?.bitrix24 || {}),
-                      webhookUrl: val
-                    }
-                  }));
+                  updateErpConfig('bitrix24WebhookUrl', e.target.value);
                 }}
                 className="w-full pl-9 pr-3 py-2 rounded-xl bg-white border border-slate-200 text-xs font-mono font-medium text-slate-900 outline-none focus:ring-2 focus:ring-indigo-500"
               />
@@ -325,8 +322,11 @@ export const ERPSettingsTab: React.FC<ERPSettingsTabProps> = ({
         <button
           type="button"
           onClick={async () => {
-            await onSaveSettings(false, { erpConfig });
-            showAlert("Успех", "Настройки ERP успешно сохранены!");
+            const nextErpConfig = {
+              ...erpConfig,
+              bitrix24WebhookUrl: erpConfig?.bitrix24WebhookUrl ?? companyData?.bitrix24?.webhookUrl ?? '',
+            };
+            await onSaveSettings(false, { erpConfig: nextErpConfig });
           }}
           className="px-8 py-3.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-2xl shadow-xl shadow-indigo-200 transition-all flex items-center gap-2 active:scale-95 text-sm"
         >

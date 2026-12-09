@@ -518,8 +518,41 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
   const controlsRef = useRef<OrbitControls | null>(null);
   const contentGroupRef = useRef<THREE.Group | null>(null);
   const dragPreviewGroupRef = useRef<THREE.Group | null>(null);
+  const requestRenderRef = useRef<(() => void) | null>(null);
   const raycasterRef = useRef<THREE.Raycaster>(new THREE.Raycaster());
   const pointerDownPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+
+  const disposeObject3D = (root: THREE.Object3D | null | undefined) => {
+    if (!root) return;
+    root.traverse((obj: any) => {
+      if (obj.geometry && typeof obj.geometry.dispose === 'function') {
+        obj.geometry.dispose();
+      }
+      const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+      mats.forEach((m: any) => {
+        if (!m) return;
+        const texKeys = [
+          'map',
+          'normalMap',
+          'roughnessMap',
+          'metalnessMap',
+          'aoMap',
+          'emissiveMap',
+          'alphaMap',
+          'bumpMap',
+          'envMap',
+        ];
+        texKeys.forEach((k) => {
+          if (m[k] && typeof m[k].dispose === 'function') {
+            m[k].dispose();
+          }
+        });
+        if (typeof m.dispose === 'function') {
+          m.dispose();
+        }
+      });
+    });
+  };
 
   // Toggle whether dragging directly on a module moves it or if modules are locked
   const [dragModulesEnabled, setDragModulesEnabled] = useState<boolean>(true);
@@ -589,9 +622,16 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       powerPreference: 'high-performance',
       preserveDrawingBuffer: true,
     });
+    const glCtx = renderer.getContext();
+    const dbgRenderInfo = glCtx.getExtension('WEBGL_debug_renderer_info');
+    const glRendererStr = dbgRenderInfo
+      ? String(glCtx.getParameter(dbgRenderInfo.UNMASKED_RENDERER_WEBGL) || '')
+      : String(glCtx.getParameter(glCtx.RENDERER) || '');
+    const isSoftwareGl = /SwiftShader|llvmpipe|Software|Microsoft Basic Render/i.test(glRendererStr);
+
     renderer.setSize(width, height);
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
-    renderer.shadowMap.enabled = true;
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    renderer.shadowMap.enabled = !isSoftwareGl;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
@@ -627,7 +667,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
 
     const dirLight = new THREE.DirectionalLight(0xfffbeb, 0.95);
     dirLight.position.set(3.2, 4.8, 4.2);
-    dirLight.castShadow = true;
+    dirLight.castShadow = !isSoftwareGl;
     dirLight.shadow.mapSize.width = 2048;
     dirLight.shadow.mapSize.height = 2048;
     dirLight.shadow.camera.near = 0.5;
@@ -653,13 +693,64 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     threeScene.add(dragPreviewGroup);
     dragPreviewGroupRef.current = dragPreviewGroup;
 
-    let animFrameId = 0;
-    const animate = () => {
-      animFrameId = requestAnimationFrame(animate);
-      controls.update();
-      renderer.render(threeScene, camera);
+    // On-demand render scheduler (0% CPU/GPU when idle)
+    let disposed = false;
+    let renderBusy = false;
+    let renderDirty = false;
+    let pendingRafId = 0;
+    let pendingTimeoutId: ReturnType<typeof setTimeout> | null = null;
+
+    const finishDraw = () => {
+      pendingRafId = 0;
+      pendingTimeoutId = null;
+      renderBusy = false;
+      if (disposed) return;
+      if (renderDirty) {
+        renderDirty = false;
+        renderFrame();
+      }
     };
-    animate();
+
+    const scheduleAfterDraw = () => {
+      if (isSoftwareGl) {
+        pendingTimeoutId = setTimeout(finishDraw, 250);
+      } else {
+        pendingRafId = requestAnimationFrame(finishDraw);
+      }
+    };
+
+    const renderFrame = () => {
+      if (disposed) return;
+      if (renderBusy) {
+        renderDirty = true;
+        return;
+      }
+      renderBusy = true;
+      const dampingChanged = controls.update();
+      renderer.render(threeScene, camera);
+      if (dampingChanged) {
+        renderDirty = true;
+      }
+      scheduleAfterDraw();
+    };
+
+    const requestRender = () => {
+      if (disposed) return;
+      if (renderBusy) {
+        renderDirty = true;
+        return;
+      }
+      if (!pendingRafId && !pendingTimeoutId) {
+        pendingRafId = requestAnimationFrame(() => {
+          pendingRafId = 0;
+          renderFrame();
+        });
+      }
+    };
+
+    requestRenderRef.current = requestRender;
+    controls.addEventListener('change', requestRender);
+    requestRender();
 
     const handleResize = () => {
       if (!container || !rendererRef.current || !cameraRef.current) return;
@@ -668,16 +759,35 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       cameraRef.current.aspect = w / h;
       cameraRef.current.updateProjectionMatrix();
       rendererRef.current.setSize(w, h);
+      requestRender();
     };
 
     const resizeObserver = new ResizeObserver(handleResize);
     resizeObserver.observe(container);
 
     return () => {
-      cancelAnimationFrame(animFrameId);
+      disposed = true;
+      if (pendingRafId) cancelAnimationFrame(pendingRafId);
+      if (pendingTimeoutId) clearTimeout(pendingTimeoutId);
+      requestRenderRef.current = null;
+      controls.removeEventListener('change', requestRender);
       resizeObserver.disconnect();
+      disposeObject3D(contentGroup);
+      contentGroup.clear();
+      disposeObject3D(dragPreviewGroup);
+      dragPreviewGroup.clear();
+      envTex.dispose();
       controls.dispose();
       renderer.dispose();
+      if (renderer.domElement && renderer.domElement.parentNode === container) {
+        container.removeChild(renderer.domElement);
+      }
+      rendererRef.current = null;
+      controlsRef.current = null;
+      sceneRef.current = null;
+      cameraRef.current = null;
+      contentGroupRef.current = null;
+      dragPreviewGroupRef.current = null;
     };
   }, []);
 
@@ -702,6 +812,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       camera.position.set(2.3, targetY + 0.85, 3.7);
     }
     controls.update();
+    requestRenderRef.current?.();
   }, [cameraPreset, scene.mode]);
 
   // Rebuild 3D meshes whenever scene, selection, doorsOpen, xrayMode, or photorealMode changes
@@ -718,18 +829,8 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       rendererRef.current.toneMappingExposure = photorealMode ? 1.15 : 1.06;
     }
 
-    // Dispose old geometries & materials
-    group.traverse((obj) => {
-      const mesh = obj as THREE.Mesh;
-      if (mesh.geometry) mesh.geometry.dispose();
-      if (mesh.material) {
-        if (Array.isArray(mesh.material)) {
-          mesh.material.forEach((m) => m.dispose());
-        } else {
-          mesh.material.dispose();
-        }
-      }
-    });
+    // Dispose old geometries, materials & textures
+    disposeObject3D(group);
     group.clear();
 
     const matCfg = scene.materials;
@@ -3453,6 +3554,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
         group.add(wallGroup);
       });
     }
+    requestRenderRef.current?.();
   }, [scene, selectedId, multiSelectedIds, doorsOpen, xrayMode, photorealMode]);
 
   /**
@@ -3920,6 +4022,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     const plinthH = scene.kitchen.plinthHeight || 100;
     const wallGap = scene.kitchen.wallGapMm ?? 45;
 
+    disposeObject3D(previewGroup);
     previewGroup.clear();
     const w = draggedLibraryItem.width;
     const h = draggedLibraryItem.height;
@@ -3951,11 +4054,15 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
 
     placeGroupOnWall(previewGroup, pos.wall, pos.positionX, w, startX, backWallZ, roomW);
     previewGroup.visible = true;
+    requestRenderRef.current?.();
   };
 
   const handleDragLeave = () => {
     if (dragPreviewGroupRef.current) {
+      disposeObject3D(dragPreviewGroupRef.current);
+      dragPreviewGroupRef.current.clear();
       dragPreviewGroupRef.current.visible = false;
+      requestRenderRef.current?.();
     }
   };
 
@@ -3963,7 +4070,10 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     if (!draggedLibraryItem || scene.mode !== 'kitchen') return;
     e.preventDefault();
     if (dragPreviewGroupRef.current) {
+      disposeObject3D(dragPreviewGroupRef.current);
+      dragPreviewGroupRef.current.clear();
       dragPreviewGroupRef.current.visible = false;
+      requestRenderRef.current?.();
     }
     const pos = computeWallPlacementFromPointer(
       e.clientX,

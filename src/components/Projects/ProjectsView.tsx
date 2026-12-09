@@ -39,15 +39,24 @@ function collection(db: any, ...pathParts: string[]) {
 function doc(db: any, ...pathParts: string[]) {
   return { path: pathParts.join('/') };
 }
+function quickPayloadSig(str: string): string {
+  const len = str.length;
+  if (len === 0) return "0";
+  let h = 0x811c9dc5;
+  const step = Math.max(1, Math.floor(len / 512));
+  for (let i = 0; i < len; i += step) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${len}:${(h >>> 0).toString(16)}`;
+}
+
 async function setDoc(docRef: any, data: any, options?: any) {
   await fetch(`/api/db/doc/${docRef.path}`, {
     method: options?.merge ? 'PATCH' : 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ data, merge: Boolean(options?.merge) })
   });
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("meb_sync_completed"));
-  }
 }
 async function updateDoc(docRef: any, data: any, options?: any) {
   await fetch(`/api/db/doc/${docRef.path}`, {
@@ -55,9 +64,6 @@ async function updateDoc(docRef: any, data: any, options?: any) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ data, merge: options?.merge })
   });
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("meb_sync_completed"));
-  }
 }
 function writeBatch(db: any) {
   const operations: any[] = [];
@@ -76,18 +82,22 @@ function writeBatch(db: any) {
 }
 async function deleteDoc(docRef: any) {
   await fetch(`/api/db/doc/${docRef.path}`, { method: 'DELETE' });
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("meb_sync_completed"));
-  }
 }
 function onSnapshot(ref: any, callback: (snap: any) => void) {
   const isCol = ref.path.split('/').length % 2 !== 0;
+  let lastSig: string | null = null;
+  let disposed = false;
   const fetchData = async () => {
+    if (disposed || document.hidden) return;
     try {
       const url = isCol ? `/api/db/col/${ref.path}` : `/api/db/doc/${ref.path}`;
       const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
+      if (res.ok && !disposed) {
+        const text = await res.text();
+        const sig = quickPayloadSig(text);
+        if (sig === lastSig) return;
+        lastSig = sig;
+        const data = JSON.parse(text);
         if (isCol) {
           callback({
             docs: data.map((d: any) => ({
@@ -114,12 +124,19 @@ function onSnapshot(ref: any, callback: (snap: any) => void) {
   
   const interval = setInterval(fetchData, 45000);
   
-  const handleSync = () => fetchData();
+  const handleSync = (ev: Event) => {
+    const detailPath: string | null | undefined = (ev as CustomEvent)?.detail?.path;
+    if (detailPath && detailPath !== ref.path && !detailPath.startsWith(`${ref.path}/`) && !ref.path.startsWith(`${detailPath}/`)) {
+      return;
+    }
+    fetchData();
+  };
   if (typeof window !== "undefined") {
     window.addEventListener("meb_sync_completed", handleSync);
   }
 
   return () => {
+    disposed = true;
     clearInterval(interval);
     if (typeof window !== "undefined") {
       window.removeEventListener("meb_sync_completed", handleSync);
@@ -322,76 +339,103 @@ export const ProjectsView = ({
       ...(d.data || d),
     });
 
+    let lastProjSig: string | null = null;
+    let lastSetsSig: string | null = null;
+    let isFetching = false;
+    const projPrefix = `companies/${companyId}/projects`;
+    const setsPrefix = `companies/${companyId}/sets`;
+
     const syncProjectsAndSetsFromServer = async () => {
+      if (!isMounted || isFetching || document.hidden) return;
+      isFetching = true;
       try {
         const [projRes, setsRes] = await Promise.all([
-          fetch(`/api/db/col/companies/${companyId}/projects`, { cache: "no-store" }).catch(() => null),
-          fetch(`/api/db/col/companies/${companyId}/sets`, { cache: "no-store" }).catch(() => null),
+          fetch(`/api/db/col/${projPrefix}`, { cache: "no-store" }).catch(() => null),
+          fetch(`/api/db/col/${setsPrefix}`, { cache: "no-store" }).catch(() => null),
         ]);
 
         if (!isMounted) return;
 
         if (projRes && projRes.ok) {
-          const rawProjs = await projRes.json().catch(() => null);
-          if (Array.isArray(rawProjs) && isMounted) {
-            const normalizedProjs = rawProjs.map(normalizeProjectDoc);
-            setLocalProjects((prev) => {
-              const byId = new Map<string, Project>();
-              for (const p of prev) {
-                if (p?.id) byId.set(String(p.id), p);
-              }
-              for (const p of normalizedProjs) {
-                if (p?.id) byId.set(String(p.id), { ...(byId.get(String(p.id)) || {}), ...p });
-              }
-              return Array.from(byId.values());
-            });
-            setLoading(false);
-            try {
-              localStorage.setItem(`meb_cache:/api/db/col/companies/${companyId}/projects`, JSON.stringify(rawProjs));
-            } catch (_) {}
+          const projText = await projRes.text().catch(() => "");
+          const projSig = quickPayloadSig(projText);
+          if (projText && projSig !== lastProjSig && isMounted) {
+            const rawProjs = JSON.parse(projText);
+            if (Array.isArray(rawProjs)) {
+              lastProjSig = projSig;
+              const normalizedProjs = rawProjs.map(normalizeProjectDoc);
+              setLocalProjects((prev) => {
+                const byId = new Map<string, Project>();
+                for (const p of prev) {
+                  if (p?.id) byId.set(String(p.id), p);
+                }
+                for (const p of normalizedProjs) {
+                  if (p?.id) byId.set(String(p.id), { ...(byId.get(String(p.id)) || {}), ...p });
+                }
+                return Array.from(byId.values());
+              });
+              setLoading(false);
+              try {
+                localStorage.setItem(`meb_cache:/api/db/col/${projPrefix}`, JSON.stringify(rawProjs));
+              } catch (_) {}
+            }
           }
         }
 
         if (setsRes && setsRes.ok) {
-          const rawSets = await setsRes.json().catch(() => null);
-          if (Array.isArray(rawSets) && isMounted) {
-            const normalizedSets = rawSets.map(normalizeSetDoc);
-            setLocalSets((prev) => {
-              const byId = new Map<string, any>();
-              for (const s of prev) {
-                if (s?.id) byId.set(String(s.id), s);
-              }
-              for (const s of normalizedSets) {
-                if (s?.id) byId.set(String(s.id), { ...(byId.get(String(s.id)) || {}), ...s });
-              }
-              return Array.from(byId.values());
-            });
-            setLoadingSets(false);
-            try {
-              localStorage.setItem(`meb_cache:/api/db/col/companies/${companyId}/sets`, JSON.stringify(rawSets));
-            } catch (_) {}
+          const setsText = await setsRes.text().catch(() => "");
+          const setsSig = quickPayloadSig(setsText);
+          if (setsText && setsSig !== lastSetsSig && isMounted) {
+            const rawSets = JSON.parse(setsText);
+            if (Array.isArray(rawSets)) {
+              lastSetsSig = setsSig;
+              const normalizedSets = rawSets.map(normalizeSetDoc);
+              setLocalSets((prev) => {
+                const byId = new Map<string, any>();
+                for (const s of prev) {
+                  if (s?.id) byId.set(String(s.id), s);
+                }
+                for (const s of normalizedSets) {
+                  if (s?.id) byId.set(String(s.id), { ...(byId.get(String(s.id)) || {}), ...s });
+                }
+                return Array.from(byId.values());
+              });
+              setLoadingSets(false);
+              try {
+                localStorage.setItem(`meb_cache:/api/db/col/${setsPrefix}`, JSON.stringify(rawSets));
+              } catch (_) {}
+            }
           }
         }
-      } catch (_) {}
+      } catch (_) {} finally {
+        isFetching = false;
+      }
     };
 
     syncProjectsAndSetsFromServer();
 
-    const intervalId = setInterval(syncProjectsAndSetsFromServer, 10000);
+    const intervalId = setInterval(syncProjectsAndSetsFromServer, 30000);
     const handleFocusOrSync = () => {
       if (document.visibilityState === "visible") {
         syncProjectsAndSetsFromServer();
       }
     };
+    const handleSyncEvent = (ev: Event) => {
+      const detailPath: string | null | undefined = (ev as CustomEvent)?.detail?.path;
+      if (detailPath && !detailPath.startsWith(projPrefix) && !detailPath.startsWith(setsPrefix)) {
+        return;
+      }
+      syncProjectsAndSetsFromServer();
+    };
     window.addEventListener("focus", handleFocusOrSync);
-    window.addEventListener("meb_sync_completed", syncProjectsAndSetsFromServer);
+    window.addEventListener("meb_sync_completed", handleSyncEvent);
     document.addEventListener("visibilitychange", handleFocusOrSync);
 
     return () => {
       isMounted = false;
       clearInterval(intervalId);
       window.removeEventListener("focus", handleFocusOrSync);
-      window.removeEventListener("meb_sync_completed", syncProjectsAndSetsFromServer);
+      window.removeEventListener("meb_sync_completed", handleSyncEvent);
       document.removeEventListener("visibilitychange", handleFocusOrSync);
     };
   }, [companyId]);

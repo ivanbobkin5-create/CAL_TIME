@@ -28,6 +28,11 @@ import {
 } from 'lucide-react';
 import { WarehouseItem, WarehouseMovement } from './WarehouseView';
 import { cn } from '../../../lib/utils';
+import {
+  buildWarehouseCategoriesList,
+  detectWarehouseCategory,
+  normalizeWarehouseCategory,
+} from '../../../lib/warehouseCategories';
 
 export interface InventoryAuditItem {
   itemId: string;
@@ -74,6 +79,7 @@ interface WarehouseInventoryAuditViewProps {
   companyId: string;
   companyName?: string;
   warehouseItems: WarehouseItem[];
+  catalogProducts?: any[];
   movements: WarehouseMovement[];
   currentUser?: any;
   activeBrands?: string[];
@@ -84,6 +90,7 @@ export const WarehouseInventoryAuditView: React.FC<WarehouseInventoryAuditViewPr
   companyId,
   companyName,
   warehouseItems,
+  catalogProducts = [],
   movements,
   currentUser,
   activeBrands = [],
@@ -96,15 +103,36 @@ export const WarehouseInventoryAuditView: React.FC<WarehouseInventoryAuditViewPr
   const [isLoading, setIsLoading] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
 
-  // New inventory modal state
+  // Available groups for selection (unified with Product categories + residuals, zero duplicates)
+  const ALL_WAREHOUSE_GROUPS = useMemo(
+    () =>
+      buildWarehouseCategoriesList(
+        [
+          ...warehouseItems.map((w) => w.category),
+          ...(catalogProducts || []).map((p: any) => p?.category || p?.customCategory),
+        ],
+        false,
+        true
+      ),
+    [warehouseItems, catalogProducts]
+  );
+
+  // New inventory modal state — include ALL product & material categories by default
   const [showCreateModal, setShowCreateModal] = useState(false);
-  const [newDocGroups, setNewDocGroups] = useState<string[]>([
-    'ЛДСП', 'МДФ', 'Кромка', 'Фурнитура', 'Столешницы', 'Метизы и крепеж'
-  ]);
+  const [newDocGroups, setNewDocGroups] = useState<string[]>(() =>
+    buildWarehouseCategoriesList([], false, false)
+  );
   const [newDocResponsible, setNewDocResponsible] = useState(currentUser?.name || 'Кладовщик');
   const [newDocCommission, setNewDocCommission] = useState('Мастер цеха, Начальник производства');
   const [newDocDescription, setNewDocDescription] = useState('Плановая ежемесячная инвентаризация ТМЦ');
   const [newDocFilterActiveBrandsOnly, setNewDocFilterActiveBrandsOnly] = useState(true);
+  const [newDocIncludeCatalogWithStock, setNewDocIncludeCatalogWithStock] = useState(true);
+
+  useEffect(() => {
+    if (!showCreateModal) {
+      setNewDocGroups(ALL_WAREHOUSE_GROUPS.filter((g) => g !== 'Деловые обрезки'));
+    }
+  }, [ALL_WAREHOUSE_GROUPS, showCreateModal]);
 
   // Editor filter & search
   const [editorSearch, setEditorSearch] = useState('');
@@ -115,20 +143,6 @@ export const WarehouseInventoryAuditView: React.FC<WarehouseInventoryAuditViewPr
   // List view filters
   const [listStatusFilter, setListStatusFilter] = useState<'all' | 'draft' | 'completed'>('all');
   const [listSearch, setListSearch] = useState('');
-
-  // Available groups for selection
-  const ALL_WAREHOUSE_GROUPS = [
-    'ЛДСП',
-    'МДФ',
-    'Кромка',
-    'Фурнитура',
-    'Столешницы',
-    'Фасады',
-    'Метизы и крепеж',
-    'Профили и цоколи',
-    'Химия и клей',
-    'Деловые обрезки'
-  ];
 
   // Fetch inventories from backend
   const fetchInventories = async () => {
@@ -288,39 +302,138 @@ export const WarehouseInventoryAuditView: React.FC<WarehouseInventoryAuditViewPr
 
     const nowIso = new Date().toISOString();
     const docNumber = getNextDocNumber();
+    const selectedGroupSet = new Set(newDocGroups.map(g => g.toLowerCase()));
 
-    // Filter warehouse items by selected groups and active brands
-    const matchingItems = warehouseItems.filter(item => {
-      // Group filter
-      const matchesGroup = newDocGroups.some(g => {
-        if (g === 'Деловые обрезки') return item.isResidual;
-        return (item.category || '').toLowerCase() === g.toLowerCase();
-      });
-      if (!matchesGroup) return false;
+    // Catalog lookup maps so stocked catalog products are always recognized and included
+    const catalogById = new Map<string, any>();
+    const catalogBySku = new Map<string, any>();
+    const catalogByName = new Map<string, any>();
+    (catalogProducts || []).forEach((p: any) => {
+      if (!p) return;
+      if (p.id !== undefined && p.id !== null) catalogById.set(String(p.id), p);
+      const sku = String(p.sku || p.article || '').trim().toLowerCase();
+      if (sku) catalogBySku.set(sku, p);
+      const name = String(p.name || p.title || '').trim().toLowerCase();
+      if (name) catalogByName.set(name, p);
+    });
 
-      // Brand filter
-      if (newDocFilterActiveBrandsOnly && activeBrands.length > 0) {
+    const isCatalogBackedItem = (item: WarehouseItem) => {
+      if (item.id.startsWith('wh-item-prod-') || item.id.startsWith('wh-item-calc-')) return true;
+      const sku = String(item.sku || '').trim().toLowerCase();
+      if (sku && catalogBySku.has(sku)) return true;
+      const name = String(item.name || '').trim().toLowerCase();
+      return Boolean(name && catalogByName.has(name));
+    };
+
+    // Filter warehouse items by selected groups and active brands (never drop items with positive stock or catalog products with stock)
+    const matchingItems: WarehouseItem[] = warehouseItems.filter(item => {
+      const normalizedItemCat = normalizeWarehouseCategory(item.category, item.name);
+      const normalizedCatLower = normalizedItemCat.toLowerCase();
+      const hasPositiveStock = (Number(item.quantity) || 0) > 0;
+      const isCatalogItem = isCatalogBackedItem(item);
+
+      const matchesGroup = item.isResidual
+        ? selectedGroupSet.has('деловые обрезки') || selectedGroupSet.has(normalizedCatLower)
+        : selectedGroupSet.has(normalizedCatLower);
+
+      if (!matchesGroup) {
+        if (newDocIncludeCatalogWithStock && isCatalogItem && hasPositiveStock) {
+          return true;
+        }
+        return false;
+      }
+
+      // Brand filter applies only to zero-stock board/edge materials so hardware/catalog stock is never excluded
+      const isSheetOrEdgeCategory =
+        normalizedItemCat === 'ЛДСП' || normalizedItemCat === 'МДФ' || normalizedItemCat === 'Кромка';
+      if (newDocFilterActiveBrandsOnly && isSheetOrEdgeCategory && activeBrands.length > 0 && !hasPositiveStock) {
         const itemBrand = item.supplier || '';
-        // If it's a known brand, check if it's in activeBrands
         if (itemBrand && !activeBrands.includes(itemBrand)) {
-          // If item is completely 0 and belongs to excluded brand, skip
-          if (item.quantity === 0) return false;
+          return false;
         }
       }
 
       return true;
     });
 
+    // Also pull catalogProducts with positive stock that are not yet present in warehouseItems
+    if (newDocIncludeCatalogWithStock) {
+      const existingIds = new Set(matchingItems.map(i => i.id));
+      const existingSkus = new Set(
+        matchingItems.map(i => String(i.sku || '').trim().toLowerCase()).filter(Boolean)
+      );
+      const existingNames = new Set(
+        matchingItems.map(i => String(i.name || '').trim().toLowerCase()).filter(Boolean)
+      );
+
+      (catalogProducts || []).forEach((p: any, idx: number) => {
+        if (!p) return;
+        const prodName = String(p.name || p.title || '').trim();
+        if (!prodName) return;
+
+        const directStock = Number(
+          p.stockQty ?? p.stock ?? p.availableQty ?? p.quantity ?? p.remainder ?? 0
+        );
+        if (!Number.isFinite(directStock) || directStock <= 0) return;
+
+        const prodIdStr = String(p.id ?? idx);
+        const whId = `wh-item-prod-${prodIdStr}`;
+        const sku = String(p.sku || p.article || '').trim();
+        const skuLower = sku.toLowerCase();
+        const nameLower = prodName.toLowerCase();
+
+        if (
+          existingIds.has(whId) ||
+          (skuLower && existingSkus.has(skuLower)) ||
+          existingNames.has(nameLower)
+        ) {
+          return;
+        }
+
+        const rawCat = p.category || p.customCategory || p.group || '';
+        const cat = detectWarehouseCategory(prodName, rawCat);
+        const price = Number(p.costPrice || p.purchasePrice || p.price || 0) || 0;
+
+        existingIds.add(whId);
+        if (skuLower) existingSkus.add(skuLower);
+        existingNames.add(nameLower);
+
+        matchingItems.push({
+          id: whId,
+          sku,
+          name: prodName,
+          category: cat,
+          unit: p.unit || 'шт',
+          quantity: directStock,
+          reservedQty: 0,
+          availableQty: directStock,
+          minThreshold: 0,
+          price,
+          supplier: p.brand || p.supplier || '',
+          storageCell: '',
+          showInCalculator: true,
+          isResidual: false,
+        });
+      });
+    }
+
     if (matchingItems.length === 0) {
       alert('По выбранным группам товаров складские позиции не найдены. Проверьте фильтр групп.');
       return;
     }
 
+    const effectiveTargetGroups = Array.from(
+      new Set([
+        ...newDocGroups,
+        ...matchingItems.map(m => normalizeWarehouseCategory(m.category, m.name)).filter(Boolean),
+      ])
+    );
+
     const auditItems: InventoryAuditItem[] = matchingItems.map(item => ({
       itemId: item.id,
       sku: item.sku || '',
       name: item.name,
-      category: item.category || 'ЛДСП',
+      category: normalizeWarehouseCategory(item.category, item.name) || 'Сопутствующие товары',
       brand: item.supplier || '',
       storageCell: item.storageCell || '',
       unit: item.unit || 'шт',
@@ -344,7 +457,7 @@ export const WarehouseInventoryAuditView: React.FC<WarehouseInventoryAuditViewPr
       updatedAt: nowIso,
       snapshotDate: nowIso,
       status: 'in_progress',
-      targetGroups: [...newDocGroups],
+      targetGroups: effectiveTargetGroups,
       selectedBrands: newDocFilterActiveBrandsOnly ? [...activeBrands] : undefined,
       responsibleName: newDocResponsible.trim() || 'Кладовщик',
       responsibleId: currentUser?.id,
@@ -494,13 +607,28 @@ export const WarehouseInventoryAuditView: React.FC<WarehouseInventoryAuditViewPr
 
     currentDoc.items.forEach(auditItem => {
       const origItem = warehouseItems.find(w => w.id === auditItem.itemId);
-      if (!origItem) return;
+      const baseItem: WarehouseItem = origItem || {
+        id: auditItem.itemId,
+        sku: auditItem.sku || '',
+        name: auditItem.name,
+        category: auditItem.category || 'Сопутствующие товары',
+        unit: auditItem.unit || 'шт',
+        quantity: auditItem.bookQty || 0,
+        reservedQty: 0,
+        availableQty: auditItem.bookQty || 0,
+        minThreshold: 0,
+        price: auditItem.price || 0,
+        supplier: auditItem.brand || '',
+        storageCell: auditItem.storageCell || '',
+        showInCalculator: true,
+        isResidual: false,
+      };
 
       // Update physical stock to actual counted qty
       const updatedItem: WarehouseItem = {
-        ...origItem,
+        ...baseItem,
         quantity: auditItem.actualQty,
-        availableQty: Math.max(0, auditItem.actualQty - (origItem.reservedQty || 0)),
+        availableQty: Math.max(0, auditItem.actualQty - (baseItem.reservedQty || 0)),
         updatedAt: completedTime,
         updatedBy: currentDoc.responsibleName
       };
@@ -1061,7 +1189,15 @@ export const WarehouseInventoryAuditView: React.FC<WarehouseInventoryAuditViewPr
             <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-gray-100">
               <div className="flex items-center gap-1 overflow-x-auto pb-1 no-scrollbar">
                 <span className="text-xs font-bold text-gray-400 mr-1 shrink-0">Группа:</span>
-                {['all', ...currentDoc.targetGroups].map(g => (
+                {[
+                  'all',
+                  ...Array.from(
+                    new Set([
+                      ...currentDoc.targetGroups,
+                      ...currentDoc.items.map(i => i.category).filter(Boolean),
+                    ])
+                  ),
+                ].map(g => (
                   <button
                     key={g}
                     onClick={() => setEditorCategoryFilter(g)}
@@ -1505,15 +1641,33 @@ export const WarehouseInventoryAuditView: React.FC<WarehouseInventoryAuditViewPr
                 </div>
               </div>
 
+              {/* Include catalog products with positive stock toggle */}
+              <div className="p-3 bg-emerald-50/70 rounded-2xl border border-emerald-200/80 flex items-center justify-between gap-3">
+                <div>
+                  <div className="font-bold text-emerald-900 text-xs">
+                    Включать товары каталога с остатком (&gt; 0)
+                  </div>
+                  <div className="text-[11px] text-emerald-700">
+                    Все позиции из каталога товаров, по которым на складе или в прайсе есть положительный остаток, обязательно попадут в опись инвентаризации
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={newDocIncludeCatalogWithStock}
+                  onChange={(e) => setNewDocIncludeCatalogWithStock(e.target.checked)}
+                  className="w-4 h-4 text-emerald-600 rounded"
+                />
+              </div>
+
               {/* Company Brands Filter Toggle */}
               {activeBrands.length > 0 && (
                 <div className="p-3 bg-blue-50/70 rounded-2xl border border-blue-100 flex items-center justify-between gap-3">
                   <div>
                     <div className="font-bold text-blue-900 text-xs">
-                      Фильтровать по активным брендам компании ({activeBrands.length})
+                      Фильтровать плиты и кромку по активным брендам компании ({activeBrands.length})
                     </div>
                     <div className="text-[11px] text-blue-700">
-                      Исключить из ревизии товары брендов, не используемых компанией: {activeBrands.join(', ')}
+                      Исключить нулевые позиции неиспользуемых брендов ЛДСП/МДФ/Кромки: {activeBrands.join(', ')}. Позиции с остатком &gt; 0 включаются всегда.
                     </div>
                   </div>
                   <input

@@ -818,8 +818,15 @@ export const CNC3DDrillViewerModal: React.FC<CNC3DDrillViewerModalProps> = ({
     };
 
     controls.addEventListener('change', triggerRender);
-    controls.addEventListener('start', () => { isUserInteracting = true; triggerRender(); });
-    controls.addEventListener('end', () => { isUserInteracting = false; });
+    const handleControlsStart = () => {
+      isUserInteracting = true;
+      triggerRender();
+    };
+    const handleControlsEnd = () => {
+      isUserInteracting = false;
+    };
+    controls.addEventListener('start', handleControlsStart);
+    controls.addEventListener('end', handleControlsEnd);
 
     // Initial render
     renderScene();
@@ -846,8 +853,33 @@ export const CNC3DDrillViewerModal: React.FC<CNC3DDrillViewerModalProps> = ({
       clearTimeout(resizeTimeout);
       window.removeEventListener('resize', handleResize);
       controls.removeEventListener('change', triggerRender);
+      controls.removeEventListener('start', handleControlsStart);
+      controls.removeEventListener('end', handleControlsEnd);
       if (animationFrameId) cancelAnimationFrame(animationFrameId);
-      if (rendererRef.current) rendererRef.current.dispose();
+      scene.traverse((obj: any) => {
+        if (obj.geometry && typeof obj.geometry.dispose === 'function') {
+          obj.geometry.dispose();
+        }
+        const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+        mats.forEach((m: any) => {
+          if (!m) return;
+          ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'aoMap', 'emissiveMap', 'alphaMap', 'bumpMap', 'envMap'].forEach((texKey) => {
+            if (m[texKey] && typeof m[texKey].dispose === 'function') {
+              m[texKey].dispose();
+            }
+          });
+          if (typeof m.dispose === 'function') m.dispose();
+        });
+      });
+      controls.dispose();
+      renderer.dispose();
+      if (renderer.domElement && renderer.domElement.parentNode === mountRef.current) {
+        mountRef.current?.removeChild(renderer.domElement);
+      }
+      rendererRef.current = null;
+      controlsRef.current = null;
+      sceneRef.current = null;
+      cameraRef.current = null;
     };
   }, [isOpen, displayPattern, selectedHole, mainDisplayMode]);
 

@@ -118,17 +118,22 @@ body.b24-mode .b24-scroll-free {
   max-height: none !important;
 }
 
-/* Position popup modals in Bitrix24 comfortably aligned with viewport and prevent scroll trapping */
-body.b24-mode .fixed.inset-0.flex {
+/* Position popup modals in Bitrix24 in the user's current reading area without jumping to top or stretching to full iframe vh */
+body.b24-mode .fixed.inset-0.flex:not([data-b24-lightbox="true"]) {
   align-items: flex-start !important;
   justify-content: center !important;
-  padding: 16px !important;
-  overflow-y: visible !important;
+  padding-top: var(--b24-modal-top, 16px) !important;
+  padding-left: 16px !important;
+  padding-right: 16px !important;
+  padding-bottom: 24px !important;
+  overflow-y: auto !important;
 }
 
-body.b24-mode .fixed.inset-0.flex > div {
+body.b24-mode .fixed.inset-0.flex:not([data-b24-lightbox="true"]) > div {
   margin-left: auto !important;
   margin-right: auto !important;
-  max-height: 90vh;
+  margin-top: 0 !important;
+  margin-bottom: 0 !important;
+  max-height: min(85vh, 760px) !important;
 }
 

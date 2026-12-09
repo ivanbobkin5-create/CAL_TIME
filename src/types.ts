@@ -27,6 +27,7 @@ export interface Supplier {
   id: string;
   name: string;
   categories: string[];
+  email?: string;
   xmlFeedConfig?: SupplierXmlFeedConfig;
 }
 

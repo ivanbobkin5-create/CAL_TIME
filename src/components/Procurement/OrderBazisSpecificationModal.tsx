@@ -21,8 +21,7 @@ import {
   ExternalLink,
   ChevronDown
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
-import Papa from 'papaparse';
+import { parseBazisSpecificationFile } from './bazisSpecParser';
 import { cn } from '../../lib/utils';
 
 export interface BazisSpecItem {
@@ -81,210 +80,16 @@ export const OrderBazisSpecificationModal: React.FC<OrderBazisSpecificationModal
   const [selectedItemIds, setSelectedItemIds] = useState<string[]>([]);
   const [viewMode, setViewMode] = useState<'view' | 'upload'>((existingBazis && existingBazis.items?.length > 0) ? 'view' : 'upload');
 
-  // Auto-detect category based on item name and raw category
-  const detectCategoryName = (name: string, rawCat?: string): string => {
-    const text = `${name} ${rawCat || ''}`.toLowerCase();
-
-    // 1. Facades
-    if (/фасад|мдф эмаль|шпон|акрил|массив|пленка пвх|фасадн/i.test(text)) {
-      if (/пильн|лдсп фасад|пилить/i.test(text)) return 'Фасады пильные';
-      return 'Фасады заказные';
-    }
-
-    // 2. Sheet / Edge materials (ЛДСП, Кромка, ХДФ)
-    if (/лдсп|дсп|мдф|хдф|двп|оргалит|кромка|пвх|лента|опилки|плита/i.test(text)) {
-      return 'ЛДСП/Кромка/ХДФ';
-    }
-
-    // 3. Countertops & Wall Panels
-    if (/столешница|стеновая|фартук|кедр|слотекс|скинали/i.test(text)) {
-      if (/камень|компакт|акрил|кварц|гранит|мрамор/i.test(text)) {
-        return 'Столешницы и стеновые камень/компактплиты';
-      }
-      return 'Столешницы и стеновые';
-    }
-
-    // 4. Glass & Mirrors
-    if (/зеркало|стекло|дверь купе|профиль купе|шпросс/i.test(text)) {
-      return 'Зеркала/Двери/Стекла';
-    }
-
-    // 5. Hardware / Fittings
-    for (const cat of categories) {
-      if (cat.keywords && cat.keywords.some(kw => text.includes(kw.toLowerCase()))) {
-        return cat.name;
-      }
-    }
-
-    return 'Фурнитура';
-  };
-
-  // Helper to parse uploaded Excel / CSV / TXT Bazis file
+  // Helper to parse uploaded Excel / CSV / TXT / XML Bazis file
   const parseFileContent = async (uploadedFile: File) => {
     setIsAnalyzing(true);
     setFile(uploadedFile);
 
     try {
-      const ext = uploadedFile.name.split('.').pop()?.toLowerCase() || '';
-      let rawRows: any[][] = [];
+      const extractedItems = await parseBazisSpecificationFile(uploadedFile, categories, warehouseItems);
 
-      if (['xlsx', 'xls', 'xlsm', 'xlsb'].includes(ext)) {
-        const arrayBuffer = await uploadedFile.arrayBuffer();
-        const workbook = XLSX.read(arrayBuffer, { type: 'array' });
-        
-        // Combine rows from relevant sheets (or main sheet)
-        for (const sheetName of workbook.SheetNames) {
-          const sheet = workbook.Sheets[sheetName];
-          if (!sheet) continue;
-          const sheetData = XLSX.utils.sheet_to_json<any[]>(sheet, { header: 1, defval: '' });
-          if (sheetData && sheetData.length > 0) {
-            rawRows = rawRows.concat(sheetData);
-          }
-        }
-      } else {
-        // CSV or Text fallback
-        const text = await uploadedFile.text();
-        const parsed = Papa.parse<any[]>(text, { header: false, skipEmptyLines: true });
-        rawRows = parsed.data || [];
-      }
-
-      if (!rawRows || rawRows.length === 0) {
-        throw new Error("Не удалось прочитать строки из файла. Проверьте формат .xlsm/.xlsx");
-      }
-
-      // Extract items from table rows
-      const extractedItems: BazisSpecItem[] = [];
-      let headerFound = false;
-      let nameCol = -1;
-      let artCol = -1;
-      let qtyCol = -1;
-      let unitCol = -1;
-      let catCol = -1;
-      let priceCol = -1;
-
-      for (let r = 0; r < Math.min(rawRows.length, 50); r++) {
-        const row = rawRows[r];
-        if (!row || !Array.isArray(row)) continue;
-        const strRow = row.map(c => String(c || '').trim().toLowerCase());
-
-        strRow.forEach((cell, idx) => {
-          if (nameCol === -1 && (cell.includes('наименов') || cell.includes('номенклатур') || cell.includes('материал') || cell.includes('фурнитура') || cell === 'товар' || cell === 'изделие')) {
-            nameCol = idx;
-          }
-          if (artCol === -1 && (cell.includes('артикул') || cell === 'код' || cell === 'обозначение' || cell === 'арт')) {
-            artCol = idx;
-          }
-          if (qtyCol === -1 && (cell.includes('кол') || cell.includes('потреб') || cell.includes('расход') || cell === 'шт' || cell === 'qty')) {
-            qtyCol = idx;
-          }
-          if (unitCol === -1 && (cell.includes('ед') || cell.includes('изм') || cell === 'unit')) {
-            unitCol = idx;
-          }
-          if (catCol === -1 && (cell.includes('категор') || cell.includes('групп') || cell.includes('раздел'))) {
-            catCol = idx;
-          }
-          if (priceCol === -1 && (cell.includes('цена') || cell.includes('стоим') || cell.includes('сумма'))) {
-            priceCol = idx;
-          }
-        });
-
-        if (nameCol !== -1 || artCol !== -1 || qtyCol !== -1) {
-          headerFound = true;
-          // Process data rows below header
-          for (let dr = r + 1; dr < rawRows.length; dr++) {
-            const dataRow = rawRows[dr];
-            if (!dataRow || !Array.isArray(dataRow)) continue;
-
-            const nameVal = nameCol !== -1 ? String(dataRow[nameCol] || '').trim() : '';
-            const artVal = artCol !== -1 ? String(dataRow[artCol] || '').trim() : '';
-            const rawQty = qtyCol !== -1 ? dataRow[qtyCol] : '';
-            const unitVal = unitCol !== -1 ? String(dataRow[unitCol] || '').trim() : 'шт';
-            const catVal = catCol !== -1 ? String(dataRow[catCol] || '').trim() : '';
-            const rawPrice = priceCol !== -1 ? dataRow[priceCol] : '';
-
-            // Clean quantity number
-            const parsedQty = parseFloat(String(rawQty).replace(',', '.')) || 0;
-            const parsedPrice = parseFloat(String(rawPrice).replace(',', '.')) || 0;
-
-            if (!nameVal && !artVal) continue;
-            // Ignore rows where quantity <= 0 (technical headers / column names / empty counts)
-            if (parsedQty <= 0) continue;
-
-            // Exclude summary and technical column headers
-            if (/^(итого|всего|страница|page|подпись|составил|проверил|лист|заказчик|руководитель|наименование|название|номенклатура|значение|обозначение|тип|параметр|кол-во|количество|ед\.?\s*изм\.?|цена|сумма|артикул)\b/i.test(nameVal || artVal)) {
-              continue;
-            }
-
-            const itemName = nameVal || artVal;
-            if (itemName.length < 2) continue;
-
-            const categoryName = detectCategoryName(itemName, catVal);
-            const targetCatObj = categories.find(c => c.name === categoryName) || categories[0];
-
-            // Match with warehouse catalog by Article/SKU or Name
-            const targetArtLower = artVal.toLowerCase().trim();
-            const targetNameLower = itemName.toLowerCase().trim();
-
-            const exactWarehouseMatch = warehouseItems.find(w => {
-              const wArt = (w.article || (w as any).sku || '').toLowerCase().trim();
-              const wName = (w.name || '').toLowerCase().trim();
-
-              if (targetArtLower && wArt && targetArtLower === wArt) return true;
-              if (targetNameLower && wName && (wName === targetNameLower || wName.includes(targetNameLower) || targetNameLower.includes(wName))) return true;
-              return false;
-            });
-
-            extractedItems.push({
-              id: `spec_${Date.now()}_${Math.random().toString(36).substr(2, 6)}`,
-              article: artVal,
-              name: itemName,
-              quantity: parsedQty,
-              unit: unitVal || 'шт',
-              rawCategory: catVal || 'Базис-Спецификация',
-              matchedCategoryId: targetCatObj?.id,
-              matchedCategoryName: categoryName,
-              matchedWarehouseItemId: exactWarehouseMatch?.id,
-              matchedWarehouseItemName: exactWarehouseMatch?.name,
-              price: parsedPrice || 0,
-              totalAmount: parsedQty * (parsedPrice || 0),
-              status: exactWarehouseMatch ? 'matched' : 'unmatched',
-              procurementStatus: 'Не заказано'
-            });
-          }
-          break;
-        }
-      }
-
-      // Fallback if no specific table columns found: extract reasonable non-empty rows
-      if (extractedItems.length === 0) {
-        rawRows.slice(1).forEach((row, idx) => {
-          if (!row || !Array.isArray(row)) return;
-          const nonEmpties = row.map(c => String(c || '').trim()).filter(Boolean);
-          if (nonEmpties.length >= 2) {
-            const name = nonEmpties[0];
-            const qty = parseFloat(nonEmpties.find(c => /^\d+([.,]\d+)?$/.test(c)) || '1') || 1;
-            const catName = detectCategoryName(name);
-
-            extractedItems.push({
-              id: `spec_fallback_${idx}`,
-              article: '',
-              name,
-              quantity: qty,
-              unit: 'шт',
-              rawCategory: 'Базис XLSM',
-              matchedCategoryName: catName,
-              status: 'unmatched',
-              procurementStatus: 'Не заказано'
-            });
-          }
-        });
-      }
-
-      if (extractedItems.length === 0) {
-        throw new Error("Файл не содержит распознанных позиций материалов или фурнитуры");
-      }
-
-      const totalQty = extractedItems.reduce((sum, item) => sum + item.quantity, 0);
+      const totalQty =
+        Math.round(extractedItems.reduce((sum, item) => sum + item.quantity, 0) * 1000) / 1000;
 
       const newBazisData: OrderBazisData = {
         fileName: uploadedFile.name,
@@ -510,7 +315,7 @@ export const OrderBazisSpecificationModal: React.FC<OrderBazisSpecificationModal
                   <span>Выбрать спецификацию xlsm / xlsx</span>
                   <input 
                     type="file" 
-                    accept=".xlsm,.xlsx,.xls,.csv,.txt" 
+                    accept=".xlsm,.xlsx,.xls,.csv,.txt,.xml" 
                     onChange={handleFileUploadInput}
                     className="hidden" 
                   />

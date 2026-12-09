@@ -46,7 +46,9 @@ import { formatDeadlineDate, orderRequiresEdging, getNextRequiredStage, getStage
 import { CuttingOffcutsModal } from '../components/CuttingOffcutsModal';
 import { EdgingRemainsModal } from '../components/EdgingRemainsModal';
 import { RemainsLabelPrintModal } from '../components/RemainsLabelPrintModal';
-import { detailRequiresPrisadka, getDetailAvailabilityForStage, getScannedCountForDetail, isDetailFullyScanned } from '../utils/stageReadiness';
+import { detailRequiresPrisadka, getDetailAvailabilityForStage, getScannedCountForDetail, isDetailFullyScanned, arePrecedingStagesCompleted, getPackagingReadinessStats } from '../utils/stageReadiness';
+import { checkFileMatchesOrder, FileOrderCheckResult } from '../utils/fileOrderValidator';
+import { OrderMismatchConfirmModal } from '../components/OrderMismatchConfirmModal';
 import { FinishedPartNoticeModal } from '../components/FinishedPartNoticeModal';
 import { MobileCameraScannerModal } from '../components/MobileCameraScannerModal';
 import { ReportDefectModal } from '../components/ReportDefectModal';
@@ -185,6 +187,10 @@ export const ERPOrderWorkspaceView: React.FC<ERPOrderWorkspaceViewProps> = ({
 
   const [isUploading, setIsUploading] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [pendingMismatchUpload, setPendingMismatchUpload] = useState<{
+    check: FileOrderCheckResult;
+    file: File;
+  } | null>(null);
 
   // Modals for material residuals on stage completion
   const [showOffcutsModal, setShowOffcutsModal] = useState<boolean>(false);
@@ -326,19 +332,7 @@ export const ERPOrderWorkspaceView: React.FC<ERPOrderWorkspaceViewProps> = ({
     return null;
   };
 
-  // Upload or Replace Birka File Handler
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (localOrder.birkaData) {
-      const confirmReplace = window.confirm(`К заказу уже загружен файл "${localOrder.birkaData.fileName}". Перезаписать спецификацию новыми данными?`);
-      if (!confirmReplace) {
-        e.target.value = '';
-        return;
-      }
-    }
-
+  const processVerifiedBirkaFile = async (file: File) => {
     setIsUploading(true);
     setUploadError(null);
 
@@ -408,8 +402,29 @@ export const ERPOrderWorkspaceView: React.FC<ERPOrderWorkspaceViewProps> = ({
       playSoundEffect('error');
     } finally {
       setIsUploading(false);
-      e.target.value = '';
     }
+  };
+
+  // Upload or Replace Birka File Handler
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+
+    const mismatchCheck = await checkFileMatchesOrder(file, localOrder);
+    if (mismatchCheck.hasMismatch) {
+      setPendingMismatchUpload({ check: mismatchCheck, file });
+      return;
+    }
+
+    if (localOrder.birkaData) {
+      const confirmReplace = window.confirm(`К заказу уже загружен файл "${localOrder.birkaData.fileName}". Перезаписать спецификацию новыми данными?`);
+      if (!confirmReplace) {
+        return;
+      }
+    }
+
+    await processVerifiedBirkaFile(file);
   };
 
   // Stage scanning state for current active scanning stage
@@ -1265,164 +1280,168 @@ export const ERPOrderWorkspaceView: React.FC<ERPOrderWorkspaceViewProps> = ({
   const isStageFullyScanned = totalStageScannedParts >= totalOrderParts && totalOrderParts > 0;
   const missingPartsCount = Math.max(0, totalOrderParts - totalStageScannedParts);
 
+  const isKittingStage = currentStage === 'kitting';
+  const kittingOnlineReadyStats = isKittingStage && !arePrecedingStagesCompleted(order, settings)
+    ? getPackagingReadinessStats(order, settings)
+    : null;
+
   return (
-    <div className="space-y-6 animate-fade-in pb-12">
-      {/* Top Header Bar: Dedicated Workstation Focus */}
-      <div className="bg-slate-900 text-white rounded-3xl p-5 sm:p-6 border border-slate-800 shadow-xl flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="flex items-center gap-4">
+    <div className={isKittingStage ? "space-y-3 animate-fade-in pb-10" : "space-y-4 animate-fade-in pb-12"}>
+      {/* Top Header Bar: Compact Dedicated Workstation Focus */}
+      <div className={`bg-slate-900 text-white rounded-2xl ${isKittingStage ? 'px-3.5 py-2.5' : 'p-4 sm:px-5 sm:py-3.5'} border border-slate-800 shadow-lg flex flex-col lg:flex-row lg:items-center justify-between gap-2.5`}>
+        <div className="flex items-center gap-2.5 min-w-0 flex-wrap">
           <button
             onClick={onBack}
-            className="px-4 py-2.5 rounded-2xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center gap-2 transition-all cursor-pointer shrink-0 border border-slate-700 shadow-sm hover:text-white"
+            className="px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold flex items-center gap-1.5 transition-all cursor-pointer shrink-0 border border-slate-700 hover:text-white whitespace-nowrap"
             title="Вернуться к списку заказов на участке"
           >
-            <ArrowLeft className="w-4 h-4 text-blue-400" />
+            <ArrowLeft className="w-3.5 h-3.5 text-blue-400" />
             <span>Назад в цех</span>
           </button>
 
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 flex-wrap mb-1">
-              <span className={`px-3 py-1 rounded-xl text-xs font-black flex items-center gap-1.5 shadow-sm ${stageMeta.badge}`}>
-                <StageIcon className="w-4 h-4" />
-                <span>{stageMeta.name}</span>
-              </span>
+          <span className={`px-2.5 py-1 rounded-xl text-xs font-black flex items-center gap-1.5 shrink-0 ${stageMeta.badge}`}>
+            <StageIcon className="w-3.5 h-3.5" />
+            <span>{isKittingStage ? stageMeta.shortName : stageMeta.name}</span>
+          </span>
 
-              {(() => {
-                const smartDisplay = getSmartOrderDisplay(order);
-                return (
-                  <>
-                    {!smartDisplay.isBitrixIdAsNumber && (
-                      <span className="px-3 py-1 rounded-xl bg-slate-800 text-white text-xs font-black font-mono border border-slate-700">
-                        № {smartDisplay.orderNumber}
-                      </span>
-                    )}
-                    <span className="px-3 py-1 rounded-xl bg-slate-800 text-white text-xs font-black border border-slate-700">
-                      {smartDisplay.displayTitle}
-                    </span>
-                  </>
-                );
-              })()}
-
-              <a
-                href={getBitrixDealUrl(order, settings)}
-                target="_blank"
-                rel="noopener noreferrer"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const dealUrl = getBitrixDealUrl(order, settings);
-                  if (dealUrl === '#') {
-                    e.preventDefault();
-                    const dealId = extractBitrixDealId(order);
-                    const val = prompt('Введите URL или ID сделки в Битрикс24:', dealId || '');
-                    if (val) {
-                      const url = val.startsWith('http') ? val : `https://b24.ru/crm/deal/details/${val}/`;
-                      const updated = {
-                        ...order,
-                        bitrixUrl: url,
-                        bitrixDealId: val
-                      };
-                      setLocalOrder(updated);
-                      onUpdateOrder(updated);
-                      window.open(url, '_blank');
-                    }
-                  }
-                }}
-                className="px-2.5 py-1 rounded-xl bg-cyan-500 hover:bg-cyan-600 active:bg-cyan-700 text-white font-extrabold text-[11px] shadow-sm transition-all flex items-center gap-1 shrink-0 cursor-pointer"
-                title="Открыть сделку в Битрикс24"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>B24{(() => {
-                  const dealId = extractBitrixDealId(order);
-                  return dealId ? ` #${dealId}` : '';
-                })()}</span>
-              </a>
-
-              {order.birkaData && (
-                <span className="px-2.5 py-1 rounded-xl bg-emerald-950/90 text-emerald-300 border border-emerald-800 text-[11px] font-bold flex items-center gap-1">
-                  <Check className="w-3 h-3 text-emerald-400" /> {order.birkaData.fileName}
-                </span>
-              )}
-            </div>
-
-            <div className="text-xs text-slate-300">
-              {(() => {
-                const smart = getSmartOrderDisplay(order);
-                return (
-                  <>
-                    <strong className="text-white font-bold">{smart.displayTitle}</strong>
-                  </>
-                );
-              })()}
-              {order.plannedCuttingDate && (
-                <> • План сдачи: <strong className="text-amber-400">{order.plannedCuttingDate}</strong></>
-              )}
-            </div>
-
-            {/* Active workers indicator in workspace */}
-            {(() => {
-              const activeOthers = (order.activeWorkers || []).filter(w => 
-                w.employeeName.trim().toLowerCase() !== empName.trim().toLowerCase()
-              );
-              if (activeOthers.length === 0) return null;
-              return (
-                <div className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-950/80 border border-emerald-800 rounded-xl text-xs text-emerald-300 font-medium select-none animate-pulse mt-2 max-w-fit">
-                  <span className="relative flex h-2 w-2 shrink-0">
-                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span>
-                    <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span>
+          {(() => {
+            const smartDisplay = getSmartOrderDisplay(order);
+            return (
+              <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                {!smartDisplay.isBitrixIdAsNumber && (
+                  <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-white text-xs font-black font-mono border border-slate-700 shrink-0">
+                    № {smartDisplay.orderNumber}
                   </span>
-                  <span>Над заказом сейчас работают:</span>
-                  <div className="flex items-center gap-1.5 flex-wrap text-white">
-                    {activeOthers.map((w, idx) => (
-                      <span key={idx} className="font-extrabold text-emerald-100 bg-emerald-900/60 px-2 py-0.5 rounded-lg border border-emerald-800">
-                        {w.employeeName} {w.role ? `(${w.role})` : ''}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-              );
-            })()}
-          </div>
+                )}
+                <span className="px-2.5 py-1 rounded-lg bg-slate-800 text-white text-xs font-bold border border-slate-700 truncate max-w-[260px] sm:max-w-[360px]" title={smartDisplay.displayTitle}>
+                  {smartDisplay.displayTitle}
+                </span>
+              </div>
+            );
+          })()}
+
+          {order.plannedCuttingDate && (
+            <span className="text-[11px] text-slate-400 whitespace-nowrap hidden sm:inline">
+              Сдача: <strong className="text-amber-400 font-mono">{order.plannedCuttingDate}</strong>
+            </span>
+          )}
+
+          <a
+            href={getBitrixDealUrl(order, settings)}
+            target="_blank"
+            rel="noopener noreferrer"
+            onClick={(e) => {
+              e.stopPropagation();
+              const dealUrl = getBitrixDealUrl(order, settings);
+              if (dealUrl === '#') {
+                e.preventDefault();
+                const dealId = extractBitrixDealId(order);
+                const val = prompt('Введите URL или ID сделки в Битрикс24:', dealId || '');
+                if (val) {
+                  const url = val.startsWith('http') ? val : `https://b24.ru/crm/deal/details/${val}/`;
+                  const updated = {
+                    ...order,
+                    bitrixUrl: url,
+                    bitrixDealId: val
+                  };
+                  setLocalOrder(updated);
+                  onUpdateOrder(updated);
+                  window.open(url, '_blank');
+                }
+              }
+            }}
+            className="px-2 py-1 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white font-bold text-[11px] transition-all flex items-center gap-1 shrink-0 cursor-pointer whitespace-nowrap"
+            title="Открыть сделку в Битрикс24"
+          >
+            <ExternalLink className="w-3 h-3" />
+            <span>B24{(() => {
+              const dealId = extractBitrixDealId(order);
+              return dealId ? ` #${dealId}` : '';
+            })()}</span>
+          </a>
+
+          {order.birkaData && !isKittingStage && (
+            <span className="px-2 py-1 rounded-lg bg-emerald-950/90 text-emerald-300 border border-emerald-800 text-[11px] font-bold flex items-center gap-1 truncate max-w-[180px]">
+              <Check className="w-3 h-3 text-emerald-400 shrink-0" />
+              <span className="truncate">{order.birkaData.fileName}</span>
+            </span>
+          )}
         </div>
 
-        {/* Right Actions: Finish Stage & Return to Production (only for standard machine/part stages) */}
-        {currentStage !== 'packing' && currentStage !== 'kitting' && currentStage !== 'shipping' && (
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0 self-end md:self-auto">
-            {/* Main regular Finish Stage button (enabled when 100% or warning if not) */}
-            <button
-              onClick={handleCompleteCurrentStageAndExit}
-              disabled={!isStageFullyScanned}
-              className={`px-5 py-2.5 rounded-2xl font-black text-xs shadow-lg transition-all flex items-center justify-center gap-2 cursor-pointer ${
-                isStageFullyScanned 
-                  ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/30 ring-2 ring-emerald-400/40 animate-pulse' 
-                  : 'bg-slate-800 text-slate-400 border border-slate-700 cursor-not-allowed opacity-60'
-              }`}
-              title={isStageFullyScanned ? "Все детали отмечены. Завершить этап и передать дальше" : `Не все детали отмечены (${totalStageScannedParts}/${totalOrderParts})`}
+        {/* Right Side: Online Kitting inline indicator OR Stage Completion buttons OR Active workers */}
+        <div className="flex items-center gap-2 flex-wrap shrink-0 justify-end">
+          {kittingOnlineReadyStats && (
+            <div
+              className="px-2.5 py-1 rounded-xl bg-indigo-950/90 border border-indigo-500/60 text-indigo-100 text-[11px] font-semibold flex items-center gap-2 whitespace-nowrap"
+              title="Кромление/Присадка ещё в процессе — фурнитуру можно комплектовать параллельно в онлайн-режиме"
             >
-              <CheckCircle2 className="w-4 h-4" />
-              <span>Завершить {stageMeta.shortName} и передать</span>
-            </button>
+              <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+              <span className="font-bold text-white">Онлайн-комплектация</span>
+              <span className="text-indigo-300">•</span>
+              <span className="font-mono font-bold text-emerald-400 tabular-nums">
+                Станки: {kittingOnlineReadyStats.readyCount}/{kittingOnlineReadyStats.totalCount}
+              </span>
+            </div>
+          )}
 
-            {/* Small Force Complete Button if not all parts scanned */}
-            {!isStageFullyScanned && (
+          {(() => {
+            const activeOthers = (order.activeWorkers || []).filter(w =>
+              w.employeeName.trim().toLowerCase() !== empName.trim().toLowerCase()
+            );
+            if (activeOthers.length === 0) return null;
+            return (
+              <div className="flex items-center gap-1.5 px-2.5 py-1 bg-emerald-950/80 border border-emerald-800 rounded-xl text-[11px] text-emerald-300 font-medium select-none">
+                <span>В работе:</span>
+                {activeOthers.map((w, idx) => (
+                  <span key={idx} className="font-bold text-emerald-100 bg-emerald-900/60 px-1.5 py-0.5 rounded-md border border-emerald-800">
+                    {w.employeeName}
+                  </span>
+                ))}
+              </div>
+            );
+          })()}
+
+          {/* Finish Stage & Return to Production (only for standard machine/part stages) */}
+          {currentStage !== 'packing' && currentStage !== 'kitting' && currentStage !== 'shipping' && (
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0">
               <button
-                onClick={() => setShowForceCompleteModal(true)}
-                className="px-3.5 py-2 rounded-xl bg-rose-950/80 hover:bg-rose-900/90 text-rose-300 hover:text-rose-100 font-bold text-[11px] border border-rose-800 transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm"
-                title="Принудительно передать заказ дальше. Неотмеченные детали будут подсвечены на следующем этапе"
+                onClick={handleCompleteCurrentStageAndExit}
+                disabled={!isStageFullyScanned}
+                className={`px-4 py-2 rounded-xl font-black text-xs shadow-lg transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
+                  isStageFullyScanned
+                    ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/30 ring-2 ring-emerald-400/40'
+                    : 'bg-slate-800 text-slate-400 border border-slate-700 cursor-not-allowed opacity-60'
+                }`}
+                title={isStageFullyScanned ? "Все детали отмечены. Завершить этап и передать дальше" : `Не все детали отмечены (${totalStageScannedParts}/${totalOrderParts})`}
               >
-                <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
-                <span>Всё равно завершить этап ({missingPartsCount} не отсканировано)</span>
+                <CheckCircle2 className="w-4 h-4" />
+                <span>Завершить {stageMeta.shortName} и передать</span>
               </button>
-            )}
-          </div>
-        )}
+
+              {!isStageFullyScanned && (
+                <button
+                  onClick={() => setShowForceCompleteModal(true)}
+                  className="px-3 py-1.5 rounded-xl bg-rose-950/80 hover:bg-rose-900/90 text-rose-300 hover:text-rose-100 font-bold text-[11px] border border-rose-800 transition-all flex items-center justify-center gap-1.5 cursor-pointer shadow-sm whitespace-nowrap"
+                  title="Принудительно передать заказ дальше. Неотмеченные детали будут подсвечены на следующем этапе"
+                >
+                  <AlertTriangle className="w-3.5 h-3.5 text-rose-400" />
+                  <span>Всё равно завершить ({missingPartsCount})</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* SPECIALIZED WORKSTATION VIEW SWITCHING */}
 
       {/* 1. KITTING WORKSTATION (Участок комплектовки фурнитуры и крепежа) */}
       {currentStage === 'kitting' && (
-        <div className="space-y-6">
-          <ERPKittingTab 
+        <div>
+          <ERPKittingTab
             order={order}
+            companyId={companyId}
+            catalogProducts={catalogProducts}
             settings={settings}
             currentUser={currentUser}
             onUpdateOrder={onUpdateOrder}
@@ -2293,6 +2312,19 @@ export const ERPOrderWorkspaceView: React.FC<ERPOrderWorkspaceViewProps> = ({
           </div>
         </div>
       )}
+
+      {/* Order Mismatch Confirmation Modal on File Upload */}
+      <OrderMismatchConfirmModal
+        mismatchInfo={pendingMismatchUpload?.check || null}
+        onCancel={() => setPendingMismatchUpload(null)}
+        onConfirm={async () => {
+          const item = pendingMismatchUpload;
+          setPendingMismatchUpload(null);
+          if (item) {
+            await processVerifiedBirkaFile(item.file);
+          }
+        }}
+      />
     </div>
   );
 };

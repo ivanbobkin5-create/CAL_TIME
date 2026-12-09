@@ -9,6 +9,7 @@ import {
   B2BOrderChatModal
 } from "../Bitrix24";
 import { buildProjectsSummary } from "../../lib/projectSummary";
+import { buildBitrixDealProductRows } from "../../services/bitrix24";
 
 export const Bitrix24Modal = ({
   project,
@@ -257,49 +258,26 @@ export const Bitrix24Modal = ({
         })
       });
 
-      // 2. Sync product rows in Bitrix24 deal
-      const itemsList: Array<{ name: string; price: number; quantity: number }> = [];
-      if (computedSummary.materials && computedSummary.materials.length > 0) {
-        computedSummary.materials.forEach((m: any) => {
-          itemsList.push({
-            name: m.name || "Материал корпуса",
-            price: Math.round(m.price || 0),
-            quantity: Math.round(m.quantity || 1)
-          });
-        });
-      }
-      if (computedSummary.hardware && computedSummary.hardware.length > 0) {
-        computedSummary.hardware.forEach((h: any) => {
-          itemsList.push({
-            name: h.name || "Фурнитура",
-            price: Math.round(h.price || 0),
-            quantity: Math.round(h.quantity || 1)
-          });
-        });
-      }
-      if (computedSummary.services && computedSummary.services.length > 0) {
-        computedSummary.services.forEach((s: any) => {
-          itemsList.push({
-            name: s.name || "Услуга",
-            price: Math.round(s.price || 0),
-            quantity: 1
-          });
-        });
-      }
-
-      if (itemsList.length === 0) {
-        itemsList.push({
-          name: project.name || "Изготовление мебели по проекту",
-          price: Math.round(totalS),
-          quantity: 1
-        });
-      }
-
-      const productRows = itemsList.map(item => ({
-        PRODUCT_NAME: item.name,
-        PRICE: item.price,
-        QUANTITY: item.quantity
-      }));
+      // 2. Sync product rows in Bitrix24 deal so their sum matches totalS
+      const liveSummaryRows = associatedProjects.flatMap((p: any) =>
+        Array.isArray(p?.data?.summaryRows) ? p.data.summaryRows : []
+      );
+      const fallbackSummaryRows = [
+        ...(computedSummary.materials || []).map((m: any) => ({ ...m, qty: m.qty || m.quantity || 1 })),
+        ...(computedSummary.hardware || []).map((h: any) => ({ ...h, qty: h.qty || h.quantity || 1 })),
+        ...(computedSummary.services || []).map((s: any) => ({ ...s, qty: s.qty || s.quantity || 1 })),
+        ...(computedSummary.totalDeliveryPrice > 0
+          ? [{ name: "Доставка на объект", qty: "1 усл", total: computedSummary.totalDeliveryPrice, netPaid: computedSummary.totalDeliveryPrice }]
+          : []),
+        ...(computedSummary.totalAssemblyPrice > 0
+          ? [{ name: "Сборка и монтаж", qty: "1 усл", total: computedSummary.totalAssemblyPrice, netPaid: computedSummary.totalAssemblyPrice }]
+          : []),
+      ];
+      const productRows = buildBitrixDealProductRows(
+        liveSummaryRows.length > 0 ? liveSummaryRows : fallbackSummaryRows,
+        totalS,
+        project.name || "Изготовление мебели по проекту"
+      );
 
       await fetch("/api/bitrix24/execute", {
         method: "POST",
@@ -309,6 +287,17 @@ export const Bitrix24Modal = ({
           method: "crm.deal.productrows.set",
           id: targetDealId,
           rows: productRows
+        })
+      }).catch(() => {});
+
+      await fetch("/api/bitrix24/execute", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          companyId,
+          method: "crm.deal.update",
+          id: targetDealId,
+          fields: { OPPORTUNITY: Math.round(totalS) }
         })
       }).catch(() => {});
 

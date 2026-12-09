@@ -264,10 +264,20 @@ export interface ConstructorCompanySettings {
   aventosHkProductName: string;       // Blum AVENTOS HK
 
   // Accessories & defaults
+  defaultSinkDripTrayProductId?: string;
   defaultSinkDripTrayName: string;   // Гигиенический алюминиевый поддон в мойку
+  defaultOvenThermalStripsProductId?: string;
   defaultOvenThermalStripsName: string; // Термопланки защитные для духового шкафа
   defaultWorktopJointType: 'plank' | 'eurojoint';
   defaultWorktopStockLength: 3000 | 4000;
+  ballBearingDrawerProductId?: string;
+  ballBearingDrawerProductName?: string;
+  pushOpenDrawerProductId?: string;
+  pushOpenDrawerProductName?: string;
+  defaultLegProductId?: string;
+  defaultLegProductName?: string;
+  defaultHandleProductId?: string;
+  defaultHandleProductName?: string;
 }
 
 export const DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS: ConstructorCompanySettings = {
@@ -351,6 +361,8 @@ export interface SketchCalloutItem {
   text: string;
   xMm?: number;
   yMm?: number;
+  labelDx?: number;
+  labelDy?: number;
 }
 
 export interface KitchenConfig {
@@ -1405,13 +1417,18 @@ export function computeKitchenWorktopCut(scene: ConstructorSceneData): ComputedK
  */
 export function generateSceneBOM(
   scene: ConstructorSceneData,
-  catalogProducts: any[] = []
+  catalogProducts: any[] = [],
+  companySettings?: Partial<ConstructorCompanySettings>
 ): {
   panels: ConstructorPanelItem[];
   hardware: ConstructorHardwareItem[];
   totalAreaM2: number;
   facadeAreaM2: number;
 } {
+  const cfg: ConstructorCompanySettings = {
+    ...DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS,
+    ...(companySettings || {}),
+  };
   const panels: ConstructorPanelItem[] = [];
   const hardwareMap = new Map<string, ConstructorHardwareItem>();
   let posCounter = 1;
@@ -1650,10 +1667,10 @@ export function generateSceneBOM(
         });
 
         addHardware(
-          sec.drawerSlideProductName || scene.materials.defaultDrawerProductName,
+          sec.drawerSlideProductName || cfg.concealedDrawerProductName || scene.materials.defaultDrawerProductName,
           sec.drawersCount,
           'компл.',
-          sec.drawerSlideProductId || scene.materials.defaultDrawerProductId,
+          sec.drawerSlideProductId || scene.materials.defaultDrawerProductId || cfg.concealedDrawerProductId,
           'Системы выдвижения'
         );
       }
@@ -1696,17 +1713,17 @@ export function generateSceneBOM(
         });
         const hingesPerDoor = doorH > 1900 ? 4 : doorH > 1000 ? 3 : 2;
         addHardware(
-          sec.hingeProductName || scene.materials.defaultHingeProductName,
+          sec.hingeProductName || cfg.overlayHingeProductName || scene.materials.defaultHingeProductName,
           doorCount * hingesPerDoor,
           'шт.',
-          sec.hingeProductId || scene.materials.defaultHingeProductId,
+          sec.hingeProductId || scene.materials.defaultHingeProductId || cfg.overlayHingeProductId,
           'Петли'
         );
         addHardware(
-          sec.handleProductName || scene.materials.defaultHandleProductName,
+          sec.handleProductName || cfg.defaultHandleProductName || scene.materials.defaultHandleProductName,
           doorCount,
           'шт.',
-          sec.handleProductId || scene.materials.defaultHandleProductId,
+          sec.handleProductId || scene.materials.defaultHandleProductId || cfg.defaultHandleProductId,
           'Ручки и крючки'
         );
       });
@@ -1738,10 +1755,12 @@ export function generateSceneBOM(
     const k = scene.kitchen;
     const isGlobalGola =
       scene.materials.defaultHandleType === 'gola' || Boolean(k.isGolaProfile);
-    const dynamicLegName = (scene.materials.defaultLegProductName || 'Опора кухонная регулируемая Н=100мм').replace(
-      /Н=\s*\d+\s*мм/i,
-      `Н=${k.plinthHeight || 100}мм`
-    );
+    const dynamicLegName = cfg.defaultLegProductId
+      ? (cfg.defaultLegProductName || scene.materials.defaultLegProductName || 'Опора кухонная регулируемая')
+      : (cfg.defaultLegProductName || scene.materials.defaultLegProductName || 'Опора кухонная регулируемая Н=100мм').replace(
+          /Н=\s*\d+\s*мм/i,
+          `Н=${k.plinthHeight || 100}мм`
+        );
 
     k.modules.forEach((mod) => {
       const modW = Math.round(mod.width);
@@ -1780,42 +1799,72 @@ export function generateSceneBOM(
         }
         if (activeHandleType === 'push_to_open') {
           addHardware(
-            'Механизм Push-to-Open (толкатель фасада от нажатия)',
+            cfg.pushOpenDrawerProductName || 'Механизм Push-to-Open (толкатель фасада от нажатия)',
             count,
             'шт.',
-            undefined,
+            cfg.pushOpenDrawerProductId,
             'Фурнитура и комплектующие'
           );
           return;
         }
         if (activeHandleType === 'edge' && !mod.handleProductId) {
           addHardware(
-            mod.handleProductName || 'Ручка профильная торцевая накладная',
+            mod.handleProductName || cfg.defaultHandleProductName || 'Ручка профильная торцевая накладная',
             count,
             'шт.',
-            mod.handleProductId || scene.materials.defaultHandleProductId,
+            mod.handleProductId || scene.materials.defaultHandleProductId || cfg.defaultHandleProductId,
             'Ручки и крючки'
           );
           return;
         }
         addHardware(
-          mod.handleProductName || scene.materials.defaultHandleProductName,
+          mod.handleProductName || cfg.defaultHandleProductName || scene.materials.defaultHandleProductName,
           count,
           'шт.',
-          mod.handleProductId || scene.materials.defaultHandleProductId,
+          mod.handleProductId || scene.materials.defaultHandleProductId || cfg.defaultHandleProductId,
           'Ручки и крючки'
         );
       };
 
-      const getDrawerHardwareLabel = (depthMm: number, sysType?: DrawerSystemType): string => {
-        if (mod.drawerSlideProductName) {
-          return mod.drawerSlideProductName.replace(/\d{3}\s*мм/i, `${depthMm}мм`);
+      const resolveDrawerHardware = (
+        depthMm: number,
+        sysType?: DrawerSystemType
+      ): { label: string; productId?: string } => {
+        if (mod.drawerSlideProductId || mod.drawerSlideProductName) {
+          return {
+            label: (mod.drawerSlideProductName || '').replace(/\d{3}\s*мм/i, `${depthMm}мм`),
+            productId: mod.drawerSlideProductId,
+          };
         }
         const st = sysType || mod.drawerSystemType || 'concealed';
-        if (st === 'tandembox') return `Система выдвижения Тандембокс с доводчиком L=${depthMm}мм`;
-        if (st === 'telescopic') return `Направляющие шариковые телескопические L=${depthMm}мм`;
-        if (st === 'metabox') return `Металлобокс роликовый L=${depthMm}мм`;
-        return `Направляющие скрытого монтажа BOYARD с доводчиком ${depthMm}мм`;
+        if (st === 'tandembox') {
+          return {
+            label: cfg.tandemboxDrawerProductName || `Система выдвижения Тандембокс с доводчиком L=${depthMm}мм`,
+            productId: cfg.tandemboxDrawerProductId || scene.materials.defaultDrawerProductId,
+          };
+        }
+        if (st === 'telescopic') {
+          return {
+            label:
+              cfg.ballBearingDrawerProductName ||
+              cfg.telescopicDrawerProductName ||
+              `Направляющие шариковые телескопические L=${depthMm}мм`,
+            productId:
+              cfg.ballBearingDrawerProductId ||
+              cfg.telescopicDrawerProductId ||
+              scene.materials.defaultDrawerProductId,
+          };
+        }
+        if (st === 'metabox') {
+          return {
+            label: cfg.metaboxDrawerProductName || `Металлобокс роликовый L=${depthMm}мм`,
+            productId: cfg.metaboxDrawerProductId || scene.materials.defaultDrawerProductId,
+          };
+        }
+        return {
+          label: cfg.concealedDrawerProductName || `Направляющие скрытого монтажа BOYARD с доводчиком ${depthMm}мм`,
+          productId: cfg.concealedDrawerProductId || scene.materials.defaultDrawerProductId,
+        };
       };
 
       // Outer side facade cladding ("Облицевать боковину фасадом")
@@ -1929,7 +1978,7 @@ export function generateSceneBOM(
           moduleName: mod.name,
         });
         // Kitchen adjustable legs (4 per lower module, height = plinthHeight)
-        addHardware(dynamicLegName, 4, 'шт.', undefined, 'Опоры и ножки');
+        addHardware(dynamicLegName, 4, 'шт.', cfg.defaultLegProductId, 'Крепежные элементы и цоколь');
       } else {
         // Upper or Tall or Anthresole: full Bottom + Top
         panels.push({
@@ -1946,7 +1995,7 @@ export function generateSceneBOM(
           moduleName: mod.name,
         });
         if (mod.category === 'tall') {
-          addHardware(dynamicLegName, 4, 'шт.', undefined, 'Опоры и ножки');
+          addHardware(dynamicLegName, 4, 'шт.', cfg.defaultLegProductId, 'Крепежные элементы и цоколь');
         } else {
           addHardware('Навес регулируемый для верхних шкафов', 2, 'шт.', undefined, 'Крепеж и метизы');
         }
@@ -2070,13 +2119,16 @@ export function generateSceneBOM(
           moduleName: mod.name,
         });
 
-        addHardware(
-          getDrawerHardwareLabel(drDepth),
-          1,
-          'компл.',
-          mod.drawerSlideProductId || scene.materials.defaultDrawerProductId,
-          'Системы выдвижения'
-        );
+        {
+          const drHw = resolveDrawerHardware(drDepth);
+          addHardware(
+            drHw.label,
+            1,
+            'компл.',
+            drHw.productId,
+            'Системы выдвижения'
+          );
+        }
         addModuleHandleHardware(1);
       } else if (mod.drawersCount > 0) {
         const drCount = mod.drawersCount;
@@ -2145,13 +2197,16 @@ export function generateSceneBOM(
           moduleName: mod.name,
         });
 
-        addHardware(
-          getDrawerHardwareLabel(drDepth),
-          drCount,
-          'компл.',
-          mod.drawerSlideProductId || scene.materials.defaultDrawerProductId,
-          'Системы выдвижения'
-        );
+        {
+          const drHw = resolveDrawerHardware(drDepth);
+          addHardware(
+            drHw.label,
+            drCount,
+            'компл.',
+            drHw.productId,
+            'Системы выдвижения'
+          );
+        }
         addModuleHandleHardware(drCount);
 
         // Inner hidden drawer behind the top facade ("Внутренний ящик за верхним фасадом", default 450mm)
@@ -2214,13 +2269,16 @@ export function generateSceneBOM(
             moduleId: mod.id,
             moduleName: mod.name,
           });
-          addHardware(
-            getDrawerHardwareLabel(innerDepth),
-            1,
-            'компл.',
-            mod.drawerSlideProductId || scene.materials.defaultDrawerProductId,
-            'Системы выдвижения'
-          );
+          {
+            const innerDrHw = resolveDrawerHardware(innerDepth);
+            addHardware(
+              innerDrHw.label,
+              1,
+              'компл.',
+              innerDrHw.productId,
+              'Системы выдвижения'
+            );
+          }
         }
       } else if (mod.fillingType === 'upper_lift_2' || mod.category === 'anthresole') {
         const liftDoors = mod.fillingType === 'upper_lift_2' ? 2 : 1;
@@ -2246,17 +2304,17 @@ export function generateSceneBOM(
           moduleName: mod.name,
         });
         addHardware(
-          mod.liftProductName || 'Подъемник газовый (газлифт) 80N',
+          mod.liftProductName || cfg.gasLiftProductName || 'Подъемник газовый (газлифт) 80N',
           liftDoors * 2,
           'шт.',
-          mod.liftProductId,
+          mod.liftProductId || cfg.gasLiftProductId,
           'Подъемные механизмы'
         );
         addHardware(
-          mod.hingeProductName || scene.materials.defaultHingeProductName,
+          mod.hingeProductName || cfg.overlayHingeProductName || scene.materials.defaultHingeProductName,
           liftDoors * 2,
           'шт.',
-          mod.hingeProductId || scene.materials.defaultHingeProductId,
+          mod.hingeProductId || scene.materials.defaultHingeProductId || cfg.overlayHingeProductId,
           'Петли'
         );
         addModuleHandleHardware(liftDoors);
@@ -2348,10 +2406,10 @@ export function generateSceneBOM(
             moduleName: mod.name,
           });
           addHardware(
-            mod.hingeProductName || scene.materials.defaultHingeProductName,
+            mod.hingeProductName || cfg.cornerHingeProductName || cfg.overlayHingeProductName || scene.materials.defaultHingeProductName,
             2,
             'шт.',
-            mod.hingeProductId || scene.materials.defaultHingeProductId,
+            mod.hingeProductId || cfg.cornerHingeProductId || scene.materials.defaultHingeProductId || cfg.overlayHingeProductId,
             'Петли'
           );
           addModuleHandleHardware(1);
@@ -2435,10 +2493,10 @@ export function generateSceneBOM(
           }
 
           addHardware(
-            mod.hingeProductName || scene.materials.defaultHingeProductName,
+            mod.hingeProductName || cfg.overlayHingeProductName || scene.materials.defaultHingeProductName,
             totalFridgeDoors * 2 + 1,
             'шт.',
-            mod.hingeProductId || scene.materials.defaultHingeProductId,
+            mod.hingeProductId || scene.materials.defaultHingeProductId || cfg.overlayHingeProductId,
             'Петли'
           );
           addModuleHandleHardware(totalFridgeDoors);
@@ -2479,10 +2537,10 @@ export function generateSceneBOM(
           });
           const hingesPerDoor = doorH > 1400 ? 3 : 2;
           addHardware(
-            mod.hingeProductName || scene.materials.defaultHingeProductName,
+            mod.hingeProductName || cfg.overlayHingeProductName || scene.materials.defaultHingeProductName,
             totalFacadePanels * hingesPerDoor,
             'шт.',
-            mod.hingeProductId || scene.materials.defaultHingeProductId,
+            mod.hingeProductId || scene.materials.defaultHingeProductId || cfg.overlayHingeProductId,
             'Петли'
           );
           addModuleHandleHardware(totalFacadePanels);
@@ -2507,19 +2565,19 @@ export function generateSceneBOM(
           'Мойки и аксессуары'
         );
         addHardware(
-          DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.defaultSinkDripTrayName,
+          cfg.defaultSinkDripTrayName,
           1,
           'шт.',
-          undefined,
+          cfg.defaultSinkDripTrayProductId,
           'Аксессуары и защита'
         );
       }
       if (mod.hasOven || mod.hasThermalStrips || mod.fillingType === 'oven_cooktop' || mod.fillingType.startsWith('tall_oven')) {
         addHardware(
-          DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.defaultOvenThermalStripsName,
+          cfg.defaultOvenThermalStripsName,
           1,
           'компл.',
-          undefined,
+          cfg.defaultOvenThermalStripsProductId,
           'Аксессуары и защита'
         );
       }

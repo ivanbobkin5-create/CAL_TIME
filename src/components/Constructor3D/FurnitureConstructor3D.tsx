@@ -85,6 +85,7 @@ interface FurnitureConstructor3DProps {
   initialScene?: ConstructorSceneData | null;
   catalogProducts?: any[];
   catalogMaterials?: any;
+  companyConstructorSettings?: Partial<ConstructorCompanySettings> | null;
   isWidgetMode?: boolean;
   onApplyToCalculator?: (payload: {
     rawData: any[][];
@@ -107,6 +108,7 @@ interface FurnitureConstructor3DProps {
     scene: ConstructorSceneData;
     worktopCutting?: ComputedKitchenWorktopCutting;
   }) => void;
+  onSaveConstructorSettings?: (newSettings: ConstructorCompanySettings) => Promise<void> | void;
   onClose?: () => void;
 }
 
@@ -116,10 +118,12 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
   initialScene,
   catalogProducts = [],
   catalogMaterials: rawCatalogMaterials = [],
+  companyConstructorSettings,
   isWidgetMode = false,
   onApplyToCalculator,
   onSaveProjectDirect,
   onAutoSaveProject,
+  onSaveConstructorSettings,
   onClose,
 }) => {
   const catalogMaterials = useMemo(() => {
@@ -200,9 +204,18 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
   const [showSketchesModal, setShowSketchesModal] = useState(false);
   // Company 3D constructor global settings modal state
   const [showConstructorSettingsModal, setShowConstructorSettingsModal] = useState(false);
-  const [constructorSettings, setConstructorSettings] = useState<ConstructorCompanySettings>(
-    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS
-  );
+  const [constructorSettings, setConstructorSettings] = useState<ConstructorCompanySettings>(() => ({
+    ...DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS,
+    ...(companyConstructorSettings || {}),
+  }));
+  useEffect(() => {
+    if (companyConstructorSettings) {
+      setConstructorSettings({
+        ...DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS,
+        ...companyConstructorSettings,
+      });
+    }
+  }, [companyConstructorSettings]);
   // Photorealistic 3D studio render mode (pure Three.js PBR lighting & reflections)
   const [photorealMode, setPhotorealMode] = useState(false);
   // Collapsible Planning & Walls card in left sidebar
@@ -260,8 +273,8 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
 
   // Live BOM & Worktop Cutting calculation
   const bom = useMemo(
-    () => generateSceneBOM(scene, catalogProducts),
-    [scene, catalogProducts]
+    () => generateSceneBOM(scene, catalogProducts, constructorSettings),
+    [scene, catalogProducts, constructorSettings]
   );
 
   const worktopCutting = useMemo(
@@ -5232,7 +5245,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
             )}
 
             {/* CASE 4: Selected Backsplash & LED Lighting Inspector */}
-            {(selectedKind === 'backsplash' || selectedId === 'backsplash') && (
+            {((selectedKind as string) === 'backsplash' || selectedId === 'backsplash') && (
               <div className="space-y-4 animate-in fade-in duration-200">
                 <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 space-y-1">
                   <div className="flex items-center gap-2 text-xs font-bold text-amber-950 uppercase tracking-wider">
@@ -5479,7 +5492,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
             {!selectedKitchenModule &&
               !selectedWardrobeSection &&
               !selectedObstacle &&
-              selectedKind !== 'backsplash' &&
+              (selectedKind as string) !== 'backsplash' &&
               selectedId !== 'backsplash' && (
                 <div className="p-4 rounded-2xl bg-slate-50 border border-dashed border-slate-300 text-center space-y-2">
                   <Maximize2 className="w-7 h-7 text-amber-500 mx-auto" />
@@ -5722,7 +5735,11 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
         isOpen={showConstructorSettingsModal}
         onClose={() => setShowConstructorSettingsModal(false)}
         settings={constructorSettings}
-        onSaveSettings={(newSettings) => setConstructorSettings(newSettings)}
+        catalogProducts={catalogProducts}
+        onSaveSettings={async (newSettings) => {
+          setConstructorSettings(newSettings);
+          await onSaveConstructorSettings?.(newSettings);
+        }}
       />
     </div>
   );

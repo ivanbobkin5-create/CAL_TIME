@@ -223,7 +223,14 @@ export const B24SidebarWidget: React.FC<B24SidebarWidgetProps> = ({
               </button>
 
               <button
-                onClick={() => setShowChat(true)}
+                onClick={() => {
+                  if (!dealId && typeof window !== "undefined" && window.BX24?.openSlider) {
+                    const currentUrl = window.location.href.split("?")[0];
+                    window.BX24.openSlider(`${currentUrl}?PLACEMENT=LEFT_MENU&tab=messenger`, { width: 1400 });
+                    return;
+                  }
+                  setShowChat(true);
+                }}
                 className="p-3 rounded-xl bg-white hover:bg-emerald-50/60 text-[#333333] border border-emerald-200 text-left transition-all cursor-pointer shadow-2xs space-y-1 relative"
               >
                 {dealUnreadChatCount > 0 && (
@@ -234,9 +241,13 @@ export const B24SidebarWidget: React.FC<B24SidebarWidgetProps> = ({
                 <div className="w-7 h-7 rounded-lg bg-emerald-100 text-emerald-700 flex items-center justify-center">
                   <MessageSquare className="w-4 h-4" />
                 </div>
-                <div className="font-extrabold text-[12px] text-emerald-800 leading-snug">B2B-Чат</div>
+                <div className="font-extrabold text-[12px] text-emerald-800 leading-snug">
+                  {dealId ? "B2B-Чат" : "Общий чат"}
+                </div>
                 <div className="text-[10px] text-[#535c69]">
-                  {dealUnreadChatCount > 0 ? `Новых: ${dealUnreadChatCount}` : "Диалог по заказу"}
+                  {dealId
+                    ? (dealUnreadChatCount > 0 ? `Новых: ${dealUnreadChatCount}` : "Диалог по заказу")
+                    : "Все диалоги"}
                 </div>
               </button>
             </div>

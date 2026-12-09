@@ -30,6 +30,10 @@ export interface SystemNewsItem {
   updatedAt?: string;
   authorName?: string;
   isActive: boolean;
+  actionType?: "open_general_chat";
+  actionPartnerCompanyId?: string;
+  actionPartnerCompanyName?: string;
+  actionLabel?: string;
 }
 
 interface NotificationCenterModalProps {
@@ -46,6 +50,7 @@ interface NotificationCenterModalProps {
   currentCompanyId?: string;
   onOpenChatThread?: (thread: B2BChatThread) => void;
   onOpenMessenger?: () => void;
+  onOpenGeneralChatWithPartner?: (partnerCompanyId: string, partnerCompanyName?: string) => void;
 }
 
 export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = ({
@@ -61,7 +66,8 @@ export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = (
   unreadChatCount = 0,
   currentCompanyId,
   onOpenChatThread,
-  onOpenMessenger
+  onOpenMessenger,
+  onOpenGeneralChatWithPartner
 }) => {
   const [section, setSection] = useState<"messages" | "news">("news");
   const [filter, setFilter] = useState<"all" | "unread" | "important">("all");
@@ -464,6 +470,28 @@ export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = (
                           >
                             {item.content}
                           </div>
+
+                          {item.actionType === "open_general_chat" && item.actionPartnerCompanyId && onOpenGeneralChatWithPartner && (
+                            <div className="pt-2">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (!isRead) onMarkAsRead(item.id);
+                                  onClose();
+                                  onOpenGeneralChatWithPartner(
+                                    item.actionPartnerCompanyId!,
+                                    item.actionPartnerCompanyName
+                                  );
+                                }}
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold transition-colors cursor-pointer"
+                              >
+                                <MessageSquare className="w-3.5 h-3.5" />
+                                <span>{item.actionLabel || "Открыть общий чат"}</span>
+                                <ArrowRight className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
                         </div>
 
                         <div className="shrink-0 pt-1 text-slate-400 group-hover:text-blue-600 transition-colors">

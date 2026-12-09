@@ -36,39 +36,12 @@ interface ImportCalculatorCatalogModalProps {
   currentUser?: any;
 }
 
-export const detectWarehouseCategory = (name: string, rawCat?: string): string => {
-  const text = `${name} ${rawCat || ''}`.toLowerCase();
+import {
+  buildWarehouseCategoriesList,
+  detectWarehouseCategory,
+} from '../../../lib/warehouseCategories';
 
-  if (/фасад|эмаль|шпон|пленка|пильн|заказн/i.test(text)) {
-    return 'Фасады';
-  }
-  if (/столешниц|стеновая|фартук|кедр|слотекс|компакт|камень/i.test(text)) {
-    return 'Столешницы';
-  }
-  if (/кромка|пвх|абс|кант|лента/i.test(text)) {
-    return 'Кромка';
-  }
-  if (/лдсп|дсп|плита/i.test(text)) {
-    return 'ЛДСП';
-  }
-  if (/мдф|хдф|двп|оргалит/i.test(text)) {
-    return 'МДФ';
-  }
-  if (/конфирмат|евровинт|эксцентрик|шкант|саморез|стяжка|уголок|винт|болт|гайка|футорка|полкодержател|метиз|крепеж/i.test(text)) {
-    return 'Метизы и крепеж';
-  }
-  if (/клей|герметик|скотч|очистител|воск|химия/i.test(text)) {
-    return 'Химия и клей';
-  }
-  if (/профиль|gola|гола|цоколь|рейка|штанга|рассеиватель|led|подсветк/i.test(text)) {
-    return 'Профили и цоколи';
-  }
-  if (/петл|направляющ|ручк|опор|ножк|подъемник|сушк|лоток|корзин|бутылочниц|демпфер|blum|hettich|boyard|hafele|firmax|фурнитур/i.test(text)) {
-    return 'Фурнитура';
-  }
-
-  return 'Другое';
-};
+export { detectWarehouseCategory };
 
 export const ImportCalculatorCatalogModal: React.FC<ImportCalculatorCatalogModalProps> = ({
   companyId,
@@ -546,16 +519,11 @@ export const ImportCalculatorCatalogModal: React.FC<ImportCalculatorCatalogModal
             </div>
 
             <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-hide">
-              {[
-                'Все категории',
-                'ЛДСП',
-                'МДФ',
-                'Кромка',
-                'Фурнитура',
-                'Столешницы',
-                'Фасады',
-                'Метизы и крепеж'
-              ].map(cat => (
+              {buildWarehouseCategoriesList(
+                candidateItems.map((c) => c.category),
+                true,
+                false
+              ).map(cat => (
                 <button
                   key={cat}
                   onClick={() => setSelectedCategory(cat)}

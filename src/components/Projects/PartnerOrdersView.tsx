@@ -7,15 +7,23 @@ function collection(db: any, ...pathParts: string[]) {
 function doc(db: any, ...pathParts: string[]) {
   return { path: pathParts.join('/') };
 }
+function quickPayloadSig(str: string): string {
+  const len = str.length;
+  if (len === 0) return "0";
+  let h = 0x811c9dc5;
+  const step = Math.max(1, Math.floor(len / 512));
+  for (let i = 0; i < len; i += step) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${len}:${(h >>> 0).toString(16)}`;
+}
 async function setDoc(docRef: any, data: any, options?: any) {
   await fetch(`/api/db/doc/${docRef.path}`, {
     method: options?.merge ? 'PATCH' : 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ data, merge: Boolean(options?.merge) })
   });
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("meb_sync_completed"));
-  }
 }
 async function updateDoc(docRef: any, data: any, options?: any) {
   await fetch(`/api/db/doc/${docRef.path}`, {
@@ -23,9 +31,6 @@ async function updateDoc(docRef: any, data: any, options?: any) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ data, merge: options?.merge })
   });
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("meb_sync_completed"));
-  }
 }
 function writeBatch(db: any) {
   const operations: any[] = [];
@@ -43,12 +48,19 @@ function writeBatch(db: any) {
 }
 function onSnapshot(ref: any, callback: (snap: any) => void, onError?: (err: any) => void) {
   const isCol = ref.path.split('/').length % 2 !== 0;
+  let lastSig: string | null = null;
+  let disposed = false;
   const fetchData = async () => {
+    if (disposed || document.hidden) return;
     try {
       const url = isCol ? `/api/db/col/${ref.path}` : `/api/db/doc/${ref.path}`;
       const res = await fetch(url);
-      if (res.ok) {
-        const data = await res.json();
+      if (res.ok && !disposed) {
+        const text = await res.text();
+        const sig = quickPayloadSig(text);
+        if (sig === lastSig) return;
+        lastSig = sig;
+        const data = JSON.parse(text);
         if (isCol) {
           callback({
             docs: data.map((d: any) => ({
@@ -65,7 +77,7 @@ function onSnapshot(ref: any, callback: (snap: any) => void, onError?: (err: any
             exists: () => true
           });
         }
-      } else {
+      } else if (!disposed) {
         if (onError) onError(new Error("Failed to fetch"));
       }
     } catch (e) {
@@ -78,12 +90,19 @@ function onSnapshot(ref: any, callback: (snap: any) => void, onError?: (err: any
   
   const interval = setInterval(fetchData, 45000);
   
-  const handleSync = () => fetchData();
+  const handleSync = (ev: Event) => {
+    const detailPath: string | null | undefined = (ev as CustomEvent)?.detail?.path;
+    if (detailPath && detailPath !== ref.path && !detailPath.startsWith(`${ref.path}/`) && !ref.path.startsWith(`${detailPath}/`)) {
+      return;
+    }
+    fetchData();
+  };
   if (typeof window !== "undefined") {
     window.addEventListener("meb_sync_completed", handleSync);
   }
 
   return () => {
+    disposed = true;
     clearInterval(interval);
     if (typeof window !== "undefined") {
       window.removeEventListener("meb_sync_completed", handleSync);

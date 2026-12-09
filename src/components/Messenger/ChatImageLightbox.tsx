@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   X,
@@ -8,6 +8,7 @@ import {
   ZoomIn,
   ZoomOut
 } from "lucide-react";
+import { computeBitrix24ModalTop, getBitrix24Context } from "../../services/bitrix24";
 
 export interface LightboxImageItem {
   src: string;
@@ -31,6 +32,29 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
     Math.max(0, Math.min(initialIndex, Math.max(0, images.length - 1)))
   );
   const [zoomed, setZoomed] = useState(false);
+
+  const isBitrix24 = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    return Boolean(
+      getBitrix24Context()?.isBitrix24 ||
+        (window as any).BX24 ||
+        document.body?.classList.contains("b24-mode")
+    );
+  }, []);
+
+  const b24Layout = useMemo(() => {
+    if (!isBitrix24 || typeof window === "undefined") {
+      return { paddingTop: 0, boxHeight: 0 };
+    }
+    const docH = Math.max(
+      document.documentElement?.scrollHeight || 0,
+      document.body?.scrollHeight || 0,
+      window.innerHeight || 0
+    );
+    const boxHeight = Math.min(580, Math.max(360, docH - 48));
+    const paddingTop = computeBitrix24ModalTop(undefined, boxHeight);
+    return { paddingTop, boxHeight };
+  }, [isBitrix24]);
 
   const current = images[index];
   const hasMultiple = images.length > 1;
@@ -83,18 +107,12 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
       })
     : "";
 
-  return createPortal(
-    <div
-      onClick={onClose}
-      className="fixed inset-0 z-[9999] bg-slate-950/92 backdrop-blur-xs flex flex-col select-none"
-      role="dialog"
-      aria-modal="true"
-      aria-label="Просмотр изображения"
-    >
+  const viewerContent = (
+    <>
       {/* Top Toolbar */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className="h-14 px-4 sm:px-6 flex items-center justify-between text-white border-b border-white/10 shrink-0"
+        className="h-13 px-4 sm:px-5 flex items-center justify-between text-white border-b border-white/10 shrink-0 bg-slate-950/90"
       >
         <div className="min-w-0 flex items-center gap-3">
           {hasMultiple && (
@@ -118,7 +136,7 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
           <button
             type="button"
             onClick={() => setZoomed((z) => !z)}
-            className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
+            className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
             title={zoomed ? "Уменьшить" : "Увеличить"}
           >
             {zoomed ? <ZoomOut className="w-4 h-4" /> : <ZoomIn className="w-4 h-4" />}
@@ -127,7 +145,7 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
           <button
             type="button"
             onClick={handleDownload}
-            className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
+            className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
             title="Скачать изображение"
           >
             <Download className="w-4 h-4" />
@@ -136,16 +154,21 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
           <button
             type="button"
             onClick={onClose}
-            className="w-9 h-9 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
+            className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 text-white flex items-center justify-center transition-colors cursor-pointer"
             title="Закрыть (Esc)"
           >
-            <X className="w-5 h-5" />
+            <X className="w-4.5 h-4.5" />
           </button>
         </div>
       </div>
 
       {/* Main Image Stage */}
-      <div className="flex-1 min-h-0 relative flex items-center justify-center p-4 sm:p-8 overflow-auto">
+      <div
+        onClick={(e) => {
+          if (isBitrix24) e.stopPropagation();
+        }}
+        className="flex-1 min-h-0 relative flex items-center justify-center p-3 sm:p-5 overflow-auto bg-slate-950"
+      >
         {hasMultiple && (
           <button
             type="button"
@@ -153,7 +176,7 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
               e.stopPropagation();
               goPrev();
             }}
-            className="fixed left-3 sm:left-6 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full bg-black/50 hover:bg-black/75 border border-white/15 text-white flex items-center justify-center transition-colors cursor-pointer"
+            className="absolute left-3 sm:left-4 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-black/60 hover:bg-black/85 border border-white/15 text-white flex items-center justify-center transition-colors cursor-pointer"
             title="Предыдущее (←)"
           >
             <ChevronLeft className="w-5 h-5" />
@@ -169,10 +192,16 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
           }}
           className={
             zoomed
-              ? "max-w-none max-h-none w-auto h-auto scale-100 rounded-lg shadow-2xl cursor-zoom-out transition-all"
-              : "max-w-full max-h-[80vh] rounded-lg shadow-2xl object-contain cursor-zoom-in transition-all"
+              ? "max-w-none max-h-none w-auto h-auto rounded-lg shadow-2xl cursor-zoom-out transition-all"
+              : isBitrix24
+                ? "max-w-full max-h-full w-auto h-auto rounded-lg shadow-2xl object-contain cursor-zoom-in transition-all"
+                : "max-w-full max-h-[80vh] w-auto h-auto rounded-lg shadow-2xl object-contain cursor-zoom-in transition-all"
           }
-          style={zoomed ? { minWidth: "min(1200px, 165vw)" } : undefined}
+          style={
+            zoomed
+              ? { minWidth: isBitrix24 ? "min(960px, 140%)" : "min(1200px, 165vw)" }
+              : undefined
+          }
         />
 
         {hasMultiple && (
@@ -182,7 +211,7 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
               e.stopPropagation();
               goNext();
             }}
-            className="fixed right-3 sm:right-6 top-1/2 -translate-y-1/2 z-20 w-10 h-10 rounded-full bg-black/50 hover:bg-black/75 border border-white/15 text-white flex items-center justify-center transition-colors cursor-pointer"
+            className="absolute right-3 sm:right-4 top-1/2 -translate-y-1/2 z-20 w-9 h-9 rounded-full bg-black/60 hover:bg-black/85 border border-white/15 text-white flex items-center justify-center transition-colors cursor-pointer"
             title="Следующее (→)"
           >
             <ChevronRight className="w-5 h-5" />
@@ -194,7 +223,7 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
       {hasMultiple && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className="px-4 py-2.5 border-t border-white/10 flex items-center justify-center gap-2 overflow-x-auto shrink-0"
+          className="px-4 py-2 border-t border-white/10 flex items-center justify-center gap-2 overflow-x-auto shrink-0 bg-slate-950/90"
         >
           {images.map((img, i) => (
             <button
@@ -204,7 +233,7 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
                 setZoomed(false);
                 setIndex(i);
               }}
-              className={`w-11 h-11 rounded-md overflow-hidden border-2 transition-opacity shrink-0 cursor-pointer ${
+              className={`w-10 h-10 rounded-md overflow-hidden border-2 transition-opacity shrink-0 cursor-pointer ${
                 i === index
                   ? "border-blue-400 opacity-100"
                   : "border-transparent opacity-50 hover:opacity-85"
@@ -215,6 +244,42 @@ export const ChatImageLightbox: React.FC<ChatImageLightboxProps> = ({
           ))}
         </div>
       )}
+    </>
+  );
+
+  if (isBitrix24) {
+    return createPortal(
+      <div
+        data-b24-lightbox="true"
+        onClick={onClose}
+        style={{ paddingTop: `${b24Layout.paddingTop}px` }}
+        className="fixed inset-0 z-[9999] bg-slate-950/75 backdrop-blur-xs flex items-start justify-center px-3 pb-4 select-none overflow-y-auto"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Просмотр изображения"
+      >
+        <div
+          onClick={(e) => e.stopPropagation()}
+          style={{ height: `${b24Layout.boxHeight}px`, maxHeight: `${b24Layout.boxHeight}px` }}
+          className="w-full max-w-4xl rounded-2xl bg-slate-950 border border-white/15 shadow-2xl flex flex-col overflow-hidden"
+        >
+          {viewerContent}
+        </div>
+      </div>,
+      document.body
+    );
+  }
+
+  return createPortal(
+    <div
+      data-b24-lightbox="true"
+      onClick={onClose}
+      className="fixed inset-0 z-[9999] bg-slate-950/92 backdrop-blur-xs flex flex-col select-none"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Просмотр изображения"
+    >
+      {viewerContent}
     </div>,
     document.body
   );

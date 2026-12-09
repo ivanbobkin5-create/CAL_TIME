@@ -29,6 +29,9 @@ interface B2BMessengerViewProps {
   threads: B2BChatThread[];
   isLoadingThreads?: boolean;
   initialThreadId?: string | null;
+  initialPartnerId?: string | null;
+  initialPartnerName?: string | null;
+  onConsumeInitialPartner?: () => void;
   projects?: any[];
   allCompanies?: any[];
   onOpenProject?: (project: any) => void;
@@ -135,6 +138,9 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
   threads,
   isLoadingThreads = false,
   initialThreadId,
+  initialPartnerId,
+  initialPartnerName,
+  onConsumeInitialPartner,
   projects = [],
   allCompanies = [],
   onOpenProject,
@@ -433,6 +439,38 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
       setSelectedThreadId(persisted.id);
     }
   }, [threads, virtualGeneralThread]);
+
+  // Deep-link directly into a partner's General Chat (e.g. from Notification Center)
+  useEffect(() => {
+    const targetPid = String(initialPartnerId || "").trim();
+    if (!targetPid || targetPid === companyId) return;
+
+    const existingPartner = enrichedPartners.find((p) => p.id === targetPid);
+    const meta = companyMetaById.get(targetPid);
+    const partnerToOpen: B2BChatPartner = existingPartner || {
+      id: targetPid,
+      name: String(initialPartnerName || meta?.name || `Компания ${targetPid.slice(0, 6)}`),
+      city: meta?.city || "",
+      role: isProduction ? "Салон" : "Производство",
+      logoUrl: meta?.logoUrl || "",
+      threadCount: 0,
+      unreadCount: 0,
+      generalThreadId: buildGeneralChatOrderId(companyId, targetPid),
+      stats: { totalOrders: 0, inWorkOrders: 0, completedOrders: 0, totalRevenue: 0 }
+    };
+
+    openGeneralChatWithPartner(partnerToOpen);
+    onConsumeInitialPartner?.();
+  }, [
+    initialPartnerId,
+    initialPartnerName,
+    companyId,
+    isProduction,
+    enrichedPartners,
+    companyMetaById,
+    openGeneralChatWithPartner,
+    onConsumeInitialPartner
+  ]);
 
   const filteredThreads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();

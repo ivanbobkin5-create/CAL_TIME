@@ -47,14 +47,6 @@ const ALL_MODULES: ModuleDef[] = [
     baseMonthlyPrice: 2990,
     availableFor: ['Мебельное производство', 'Салон'],
   },
-  {
-    id: 'constructor3d',
-    name: 'Онлайн 3D-Конструктор + Виджет',
-    desc: 'Проектирование кухонь, шкафов и гардеробных онлайн с выгрузкой .B3D, привязкой фурнитуры из базы и виджетом для сайта',
-    icon: Sparkles,
-    baseMonthlyPrice: 4990,
-    availableFor: ['Мебельное производство', 'Салон', 'Дизайнер'],
-  },
 ];
 
 interface ModuleSubscriptionModalProps {

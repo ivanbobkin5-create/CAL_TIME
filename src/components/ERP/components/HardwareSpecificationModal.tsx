@@ -17,6 +17,8 @@ import {
 import { ProductionOrder, OrderHardwareItem, ERPCompanySettings } from '../types';
 import { parseHardwareFile } from '../utils/kittingParser';
 import { applyOrderRequirementsAnalysis } from '../utils/stageReadiness';
+import { checkFileMatchesOrder, FileOrderCheckResult } from '../utils/fileOrderValidator';
+import { OrderMismatchConfirmModal } from './OrderMismatchConfirmModal';
 
 interface HardwareSpecificationModalProps {
   order: ProductionOrder;
@@ -46,8 +48,12 @@ export const HardwareSpecificationModal: React.FC<HardwareSpecificationModalProp
 
   const [pendingParsedData, setPendingParsedData] = useState<any | null>(null);
   const [selectedMaterialIds, setSelectedMaterialIds] = useState<Record<string, boolean>>({});
+  const [pendingMismatchUpload, setPendingMismatchUpload] = useState<{
+    check: FileOrderCheckResult;
+    file: File;
+  } | null>(null);
 
-  const handleFileUpload = async (file: File) => {
+  const executeVerifiedFileUpload = async (file: File) => {
     setIsUploading(true);
     setUploadError(null);
     try {
@@ -81,6 +87,15 @@ export const HardwareSpecificationModal: React.FC<HardwareSpecificationModalProp
     } finally {
       setIsUploading(false);
     }
+  };
+
+  const handleFileUpload = async (file: File) => {
+    const mismatchCheck = await checkFileMatchesOrder(file, order);
+    if (mismatchCheck.hasMismatch) {
+      setPendingMismatchUpload({ check: mismatchCheck, file });
+      return;
+    }
+    await executeVerifiedFileUpload(file);
   };
 
   const applyParsedDataToOrder = (finalItems: OrderHardwareItem[], fileName: string, uploadedAt: string) => {
@@ -503,6 +518,19 @@ export const HardwareSpecificationModal: React.FC<HardwareSpecificationModalProp
           </button>
         </div>
       </div>
+
+      {/* Order Mismatch Confirmation Modal */}
+      <OrderMismatchConfirmModal
+        mismatchInfo={pendingMismatchUpload?.check || null}
+        onCancel={() => setPendingMismatchUpload(null)}
+        onConfirm={async () => {
+          const item = pendingMismatchUpload;
+          setPendingMismatchUpload(null);
+          if (item) {
+            await executeVerifiedFileUpload(item.file);
+          }
+        }}
+      />
     </div>
   );
 };

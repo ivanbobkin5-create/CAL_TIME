@@ -1,29 +1,51 @@
 import React, { useState, useEffect, useMemo } from 'react';
-import { Users, Plus, Shield, Mail, User, Briefcase, Settings, Trash2, Edit2, X, Check, Loader2, Lock, Crown, Sparkles } from 'lucide-react';
-import { ModuleSubscriptionModal } from './ModuleSubscriptionModal';
+import { Users, Plus, Shield, Mail, User, Briefcase, Settings, Trash2, Edit2, X, Check, Loader2, Lock, Crown } from 'lucide-react';
 // TimeWeb DB Setup
 const db = {};
 function collection(db: any, ...pathParts: string[]) {
   return { path: pathParts.join('/') };
 }
+function quickPayloadSig(str: string): string {
+  const len = str.length;
+  if (len === 0) return "0";
+  let h = 0x811c9dc5;
+  const step = Math.max(1, Math.floor(len / 512));
+  for (let i = 0; i < len; i += step) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${len}:${(h >>> 0).toString(16)}`;
+}
 function onSnapshot(ref: any, callback: (snap: any) => void) {
   let isFirstLoad = true;
+  let lastSig: string | null = null;
+  let disposed = false;
   const fetchData = async () => {
+    if (disposed || document.hidden) return;
     try {
       if (ref.path.split('/').length % 2 === 0) {
         // Doc ref
         const res = await fetch(`/api/db/doc/${ref.path}`);
-        if (res.ok) {
-          const data = await res.json();
+        if (res.ok && !disposed) {
+          const text = await res.text();
+          const sig = quickPayloadSig(text);
+          if (sig === lastSig) return;
+          lastSig = sig;
+          const data = JSON.parse(text);
           callback({ exists: () => true, data: () => data, metadata: { fromCache: false } });
-        } else {
+        } else if (!disposed && lastSig !== "404") {
+          lastSig = "404";
           callback({ exists: () => false, metadata: { fromCache: false } });
         }
       } else {
         // Collection ref
         const res = await fetch(`/api/db/col/${ref.path}`);
-        if (res.ok) {
-          const data = await res.json();
+        if (res.ok && !disposed) {
+          const text = await res.text();
+          const sig = quickPayloadSig(text);
+          if (sig === lastSig) return;
+          lastSig = sig;
+          const data = JSON.parse(text);
           callback({
             docs: data.map((d: any) => ({
               id: d.id,
@@ -41,8 +63,24 @@ function onSnapshot(ref: any, callback: (snap: any) => void) {
     }
   };
   fetchData();
-  const interval = setInterval(fetchData, 10000);
-  return () => clearInterval(interval);
+  const interval = setInterval(fetchData, 30000);
+  const handleSync = (ev: Event) => {
+    const detailPath: string | null | undefined = (ev as CustomEvent)?.detail?.path;
+    if (detailPath && detailPath !== ref.path && !detailPath.startsWith(`${ref.path}/`) && !ref.path.startsWith(`${detailPath}/`)) {
+      return;
+    }
+    fetchData();
+  };
+  if (typeof window !== 'undefined') {
+    window.addEventListener('meb_sync_completed', handleSync);
+  }
+  return () => {
+    disposed = true;
+    clearInterval(interval);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('meb_sync_completed', handleSync);
+    }
+  };
 }
 function doc(db: any, ...pathParts: string[]) {
   return { path: pathParts.join('/') };
@@ -138,16 +176,6 @@ export const AdminSettingsView = ({
   const [newEmployee, setNewEmployee] = useState<Partial<Employee>>({
     accessLevel: 'worker'
   });
-  const [showTariffModal, setShowTariffModal] = useState(false);
-  const [tariffRequests, setTariffRequests] = useState<any[]>([]);
-  const [tariffRequest, setTariffRequest] = useState({
-    type: 'Мебельное производство',
-    period: 'month',
-    extraSalons: 0,
-    extraDesigners: 0,
-    extraEmployees: 0,
-    extraCities: 0
-  });
 
   const [b24Users, setB24Users] = useState<{ id: string; name: string }[]>([]);
 
@@ -197,38 +225,11 @@ export const AdminSettingsView = ({
       }
     });
 
-    const unsubscribeRequests = onSnapshot(
-      query(collection(db, 'tariffRequests'), where('companyId', '==', cid)),
-      (snapshot) => {
-        const reqs = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() } as any));
-        setTariffRequests(reqs.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()));
-      }
-    );
-
     return () => {
       unsubscribeEmployees();
       unsubscribeCompany();
-      unsubscribeRequests();
     };
   }, [effectiveCompanyId]);
-
-  const handleTariffRequest = async () => {
-    if (!companyId) return;
-    try {
-      await setDoc(doc(db, 'tariffRequests', Date.now().toString()), {
-        companyId,
-        companyName: companyData?.name,
-        request: tariffRequest,
-        createdAt: new Date().toISOString(),
-        status: 'pending'
-      });
-      setShowTariffModal(false);
-      showAlert('Заявка отправлена', 'Ваша заявка на продление тарифа отправлена администратору. Мы свяжемся с вами в ближайшее время.');
-    } catch (error) {
-      console.error("Error sending tariff request:", error);
-      showAlert('Ошибка', 'Не удалось отправить заявку');
-    }
-  };
 
   const handleAddEmployee = async (e: React.FormEvent) => {
     e.preventDefault();

@@ -1030,10 +1030,12 @@ export const ERPApp: React.FC<ERPAppProps> = ({
   useEffect(() => {
     if (!authUser || !company) return;
 
-    // Periodic sync every 15s to catch shifts started or ended on other devices
+    // Periodic sync every 30s (only when visible) to catch shifts started or ended on other devices
     const interval = setInterval(() => {
-      fetchAndApplyActiveShift();
-    }, 15000);
+      if (!document.hidden) {
+        fetchAndApplyActiveShift();
+      }
+    }, 30000);
 
     // Instant sync when user switches tabs or returns to app on mobile/desktop
     const handleVisibilityChange = () => {
@@ -1043,15 +1045,17 @@ export const ERPApp: React.FC<ERPAppProps> = ({
     };
 
     const handleFocus = () => {
-      fetchAndApplyActiveShift();
+      if (!document.hidden) {
+        fetchAndApplyActiveShift();
+      }
     };
 
-    window.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('focus', handleFocus);
 
     return () => {
       clearInterval(interval);
-      window.removeEventListener('visibilitychange', handleVisibilityChange);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('focus', handleFocus);
     };
   }, [authUser, company, employees]);
@@ -1139,14 +1143,18 @@ export const ERPApp: React.FC<ERPAppProps> = ({
     if (!targetCompId) return;
 
     let isSubscribed = true;
+    let lastTasksRaw = '';
 
     const pollTasks = async () => {
       if (document.hidden) return;
       try {
         const res = await fetch(`/api/erp/${targetCompId}/installation-tasks`);
         if (res.ok && isSubscribed) {
-          const data = await res.json();
+          const text = await res.text();
+          if (text === lastTasksRaw) return;
+          const data = JSON.parse(text);
           if (data.tasks && Array.isArray(data.tasks)) {
+            lastTasksRaw = text;
             setInstallationTasks(data.tasks);
             try {
               localStorage.setItem(`erp_installation_tasks_${targetCompId}`, JSON.stringify(data.tasks));
@@ -1156,16 +1164,16 @@ export const ERPApp: React.FC<ERPAppProps> = ({
       } catch (err) {}
     };
 
-    const interval = setInterval(pollTasks, 4000);
+    const interval = setInterval(pollTasks, 10000);
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') pollTasks();
     };
-    window.addEventListener('visibilitychange', handleVisibility);
+    document.addEventListener('visibilitychange', handleVisibility);
 
     return () => {
       isSubscribed = false;
       clearInterval(interval);
-      window.removeEventListener('visibilitychange', handleVisibility);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [company?.id, aliasOrId]);
 
@@ -1357,21 +1365,15 @@ export const ERPApp: React.FC<ERPAppProps> = ({
     if (targetCompId) {
       try {
         localStorage.setItem(`erp_settings_${targetCompId}`, JSON.stringify(newSettings));
-        localStorage.setItem('erp_settings_e5om9lzxh', JSON.stringify(newSettings));
         const updatedBitrix = {
           ...(company?.bitrix24 || {}),
-          webhookUrl: newSettings.bitrix24WebhookUrl || company?.bitrix24?.webhookUrl || '',
-          categoryId: newSettings.bitrix24CategoryId || company?.bitrix24?.categoryId || '0',
-          stageId: newSettings.bitrix24StartStageId || (newSettings as any).bitrix24StageId || company?.bitrix24?.stageId || '',
-          doneStageId: newSettings.bitrix24DoneStageId || company?.bitrix24?.doneStageId || '',
+          webhookUrl: newSettings.bitrix24WebhookUrl ?? company?.bitrix24?.webhookUrl ?? '',
+          categoryId: newSettings.bitrix24CategoryId ?? company?.bitrix24?.categoryId ?? '0',
+          stageId: newSettings.bitrix24StartStageId ?? (newSettings as any).bitrix24StageId ?? company?.bitrix24?.stageId ?? '',
+          doneStageId: newSettings.bitrix24DoneStageId ?? company?.bitrix24?.doneStageId ?? '',
         };
         await Promise.allSettled([
           fetch(`/api/erp/${targetCompId}/settings`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ settings: newSettings })
-          }),
-          fetch(`/api/erp/e5om9lzxh/settings`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ settings: newSettings })
@@ -1383,23 +1385,24 @@ export const ERPApp: React.FC<ERPAppProps> = ({
               data: {
                 erpConfig: newSettings,
                 erpSettings: newSettings,
-                bitrix24: updatedBitrix
+                bitrix24: updatedBitrix,
+                _allowEmptyValues: true,
               },
               merge: true
             })
           }),
-          fetch(`/api/db/doc/companies/e5om9lzxh`, {
+          fetch(`/api/db/doc/companies/${targetCompId}/settings/general`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               data: {
                 erpConfig: newSettings,
                 erpSettings: newSettings,
-                bitrix24: updatedBitrix
+                _allowEmptyValues: true,
               },
               merge: true
             })
-          })
+          }),
         ]);
         setCompany(prev => prev ? { ...prev, erpConfig: newSettings, erpSettings: newSettings, bitrix24: updatedBitrix } : prev);
         // Reload orders after settings change (e.g. stage or source changed)
@@ -2502,7 +2505,7 @@ export const ERPApp: React.FC<ERPAppProps> = ({
         </header>
 
         {/* Dynamic Section View with Adaptive Padding */}
-        <div className="p-3.5 sm:p-4 md:p-8 max-w-7xl w-full mx-auto space-y-5">
+        <div className={selectedOrderForWorkspace && !selectedOrderForWorkspace.isDeleted ? "p-2.5 sm:p-4 md:p-5 max-w-[1720px] w-full mx-auto space-y-3" : "p-3.5 sm:p-4 md:p-8 max-w-7xl w-full mx-auto space-y-5"}>
           {selectedOrderForWorkspace && !selectedOrderForWorkspace.isDeleted ? (
             <ERPOrderWorkspaceView 
               order={selectedOrderForWorkspace}

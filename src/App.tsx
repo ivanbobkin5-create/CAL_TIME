@@ -18,7 +18,7 @@ import { BazisHardwareImportModal } from "./components/BazisHardwareImportModal"
 import { ProductKitBuilder } from "./components/ProductKitBuilder";
 import { FastenersPriceTable } from "./components/FastenersPriceTable";
 import type { KitItem } from "./components/ProductKitPickerModal";
-import { initBitrix24, sendToBitrix24Deal, registerBitrix24Placement, fetchBitrix24DealTitle, fetchBitrix24DealDetails, openBitrix24Contact, updateBitrix24DealTitle, syncDealProductRows, resizeBitrix24WindowToContent, fetchBitrix24DealStageInfo, updateBitrixLeftMenuCounter, type Bitrix24Context, type B24DealStageInfo } from "./services/bitrix24";
+import { initBitrix24, sendToBitrix24Deal, registerBitrix24Placement, fetchBitrix24DealTitle, fetchBitrix24DealDetails, openBitrix24Contact, updateBitrix24DealTitle, syncDealProductRows, resizeBitrix24WindowToContent, fetchBitrix24DealStageInfo, updateBitrixLeftMenuCounter, computeBitrix24ModalTop, installBitrix24ReadingPositionTracker, type Bitrix24Context, type B24DealStageInfo } from "./services/bitrix24";
 
 import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "motion/react";
@@ -32,6 +32,13 @@ import { smartDecodeFile } from "./utils/fileEncodingDetector";
 import { isB3DFile, parseB3DFile, parseB3DFromZip, combineB3DResults } from "./utils/b3dReader";
 import { DEFAULT_SYSTEM_BRANDS, SystemBrandItem, parseFormatDimensions } from "./constants/systemBrands";
 import { PartnerCabinetView } from "./components/Partner/PartnerCabinetView";
+import {
+  CategorySchemaModal,
+  type CategoryFilterParam,
+  type CategorySchemasMap,
+  resolveProductCustomParamValue,
+  formatCustomParamValue,
+} from "./components/Products/CategorySchemaModal";
 
 let GLOBAL_SYSTEM_BRANDS: SystemBrandItem[] = [...DEFAULT_SYSTEM_BRANDS];
 
@@ -180,7 +187,6 @@ import { B3DTestView } from "./components/B3DTest/B3DTestView";
 import { LegalDocumentsView } from "./components/Legal/LegalDocumentsView";
 import { FurnitureConstructor3D } from "./components/Constructor3D/FurnitureConstructor3D";
 import { ConstructorSceneData } from "./components/Constructor3D/constructorPresets";
-import { ModuleSubscriptionModal } from "./components/Admin/ModuleSubscriptionModal";
 import {
   Menu,
   FlaskConical,
@@ -253,6 +259,7 @@ import {
   Layers,
   Target,
   Clock,
+  Calendar,
   Navigation,
   LayoutGrid,
   ShieldAlert,
@@ -624,50 +631,9 @@ const loadProductFullImages = async (product: any, companyId?: string, fallbackC
 };
 
 const hydrateCollectionWithImages = async (url: string, parsedList: any[]): Promise<any[]> => {
-  if (!Array.isArray(parsedList) || !url.includes("/products")) {
-    return parsedList;
-  }
-  const match = url.match(/\/companies\/([^/]+)\/products/);
-  const compId = match ? match[1] : "";
-  if (!compId) return parsedList;
-
-  const hydrated = await Promise.all(
-    parsedList.map(async (item: any) => {
-      if (!item || !item.id || !item.data) return item;
-      const direct = extractProductImages(item.data);
-      if (direct.length > 0) {
-        return {
-          ...item,
-          data: {
-            ...item.data,
-            images: direct,
-            image: item.data.image || direct[0],
-          },
-        };
-      }
-      if (!item.data.hasImage) return item;
-      try {
-        const docKey = `meb_cache:/api/db/doc/companies/${compId}/products/${item.id}`;
-        const cachedStr = await idbCache.get(docKey);
-        if (cachedStr) {
-          const parsedDoc = JSON.parse(cachedStr);
-          const imgs = extractProductImages(parsedDoc);
-          if (imgs.length > 0) {
-            return {
-              ...item,
-              data: {
-                ...item.data,
-                images: imgs,
-                image: imgs[0],
-              },
-            };
-          }
-        }
-      } catch (_) {}
-      return item;
-    })
-  );
-  return hydrated;
+  // Keep collection objects lightweight in React state; ProductImg & loadProductFullImages
+  // hydrate full base64 images on demand from IndexedDB or the product doc endpoint.
+  return Array.isArray(parsedList) ? parsedList : [];
 };
 
 const pruneDeep = (obj: any): any => {
@@ -1034,6 +1000,37 @@ const safeSetLocalStorage = async (key: string, value: string) => {
   }
 };
 
+const isPlainObj = (val: any): boolean =>
+  Boolean(val && typeof val === "object" && !Array.isArray(val));
+
+const stripInternalMetaFlags = (obj: any): any => {
+  if (!isPlainObj(obj)) return obj;
+  const clean: Record<string, any> = {};
+  for (const k of Object.keys(obj)) {
+    if (k === "_allowEmptyValues" || k === "_coefficientsExplicitSave" || k === "_allowEmptyExtraFacades") {
+      continue;
+    }
+    clean[k] = obj[k];
+  }
+  return clean;
+};
+
+const deepMergeForCache = (target: any, source: any): any => {
+  if (!isPlainObj(source)) return source;
+  const cleanSource = stripInternalMetaFlags(source);
+  const out: any = isPlainObj(target) ? { ...target } : {};
+  for (const key of Object.keys(cleanSource)) {
+    const srcVal = cleanSource[key];
+    if (srcVal === undefined) continue;
+    if (isPlainObj(srcVal) && isPlainObj(out[key])) {
+      out[key] = deepMergeForCache(out[key], srcVal);
+    } else {
+      out[key] = srcVal;
+    }
+  }
+  return out;
+};
+
 async function updateLocalCache(url: string, method: string, bodyStr: string | null) {
   try {
     const isDoc = url.includes("/api/db/doc/");
@@ -1055,7 +1052,7 @@ async function updateLocalCache(url: string, method: string, bodyStr: string | n
       try {
         const parsed = JSON.parse(bodyStr);
         requestData = parsed.data !== undefined ? parsed.data : parsed;
-        isMerge = parsed.merge || false;
+        isMerge = Boolean(parsed.merge);
       } catch (err) {}
     }
     
@@ -1065,6 +1062,8 @@ async function updateLocalCache(url: string, method: string, bodyStr: string | n
       const colPath = segments.slice(0, -1).join("/");
       const colUrl = `/api/db/col/${colPath}`;
       const docUrl = `/api/db/doc/${docPath}`;
+      const isSettingsOrCompany = docPath.includes("/settings/") || (segments[0] === "companies" && segments.length === 2);
+      const shouldMergeCache = method === "PATCH" || isMerge || isSettingsOrCompany;
       
       if (method === "DELETE") {
         localStorage.removeItem(`meb_cache:${docUrl}`);
@@ -1091,38 +1090,35 @@ async function updateLocalCache(url: string, method: string, bodyStr: string | n
           } catch (_) {}
         }
         
-        let updatedDoc: any;
-        if (method === "PATCH" || isMerge) {
-          updatedDoc = { ...currentDoc, ...requestData };
-        } else {
-          updatedDoc = requestData;
-        }
+        const updatedDoc = shouldMergeCache
+          ? deepMergeForCache(currentDoc, requestData)
+          : stripInternalMetaFlags(requestData);
         
         try {
           await safeSetLocalStorage(`meb_cache:${docUrl}`, JSON.stringify(updatedDoc));
         } catch (_) {}
         
         const cachedColStr = (await idbCache.get(`meb_cache:${colUrl}`)) || localStorage.getItem(`meb_cache:${colUrl}`);
-        let colData: any[] = [];
         if (cachedColStr) {
+          let colData: any[] = [];
           try {
             const parsed = JSON.parse(cachedColStr);
             if (Array.isArray(parsed)) {
               colData = parsed;
             }
           } catch (_) {}
+          
+          const idx = colData.findIndex((item: any) => item.id === docId);
+          if (idx !== -1) {
+            colData[idx] = { id: docId, data: updatedDoc };
+          } else {
+            colData.push({ id: docId, data: updatedDoc });
+          }
+          
+          try {
+            await safeSetLocalStorage(`meb_cache:${colUrl}`, JSON.stringify(colData));
+          } catch (_) {}
         }
-        
-        const idx = colData.findIndex((item: any) => item.id === docId);
-        if (idx !== -1) {
-          colData[idx] = { id: docId, data: updatedDoc };
-        } else {
-          colData.push({ id: docId, data: updatedDoc });
-        }
-        
-        try {
-          await safeSetLocalStorage(`meb_cache:${colUrl}`, JSON.stringify(colData));
-        } catch (_) {}
       }
     }
   } catch (err) {
@@ -1268,7 +1264,7 @@ async function triggerSync() {
     }
 
     if (syncedAny && typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("meb_sync_completed"));
+      window.dispatchEvent(new CustomEvent("meb_sync_completed", { detail: { path: null, method: "SYNC" } }));
     }
   } catch (err) {
     console.error("Sync error:", err);
@@ -1307,7 +1303,7 @@ function applyPendingWrites(url: string, data: any) {
     }
     const targetPath = fullPath.replace(baseApi, "");
 
-    let result = JSON.parse(JSON.stringify(data)); // Deep clone
+    let result = data == null ? (isCol ? [] : null) : JSON.parse(JSON.stringify(data));
 
     for (const req of queue) {
       const reqIsDoc = req.url.includes("/api/db/doc/");
@@ -1328,7 +1324,7 @@ function applyPendingWrites(url: string, data: any) {
         try {
           const parsed = JSON.parse(req.body);
           requestData = parsed.data !== undefined ? parsed.data : parsed;
-          isMerge = parsed.merge || false;
+          isMerge = Boolean(parsed.merge);
         } catch (_) {}
       }
 
@@ -1342,13 +1338,11 @@ function applyPendingWrites(url: string, data: any) {
             result = result.filter((item: any) => item.id !== docId);
           } else {
             const idx = result.findIndex((item: any) => item.id === docId);
-            let currentDocData = idx !== -1 ? result[idx].data : {};
-            let updatedDocData: any;
-            if (req.method === "PATCH" || isMerge) {
-              updatedDocData = { ...currentDocData, ...requestData };
-            } else {
-              updatedDocData = requestData;
-            }
+            const currentDocData = idx !== -1 ? result[idx].data : {};
+            const isSettingsOrComp = reqDocPath.includes("/settings/") || (segments[0] === "companies" && segments.length === 2);
+            const updatedDocData = (req.method === "PATCH" || isMerge || isSettingsOrComp)
+              ? deepMergeForCache(currentDocData, requestData)
+              : stripInternalMetaFlags(requestData);
 
             if (idx !== -1) {
               result[idx] = { id: docId, data: updatedDocData };
@@ -1362,10 +1356,12 @@ function applyPendingWrites(url: string, data: any) {
           if (req.method === "DELETE") {
             result = null;
           } else {
-            if (req.method === "PATCH" || isMerge) {
-              result = { ...result, ...requestData };
+            const segments = reqDocPath.split("/");
+            const isSettingsOrComp = reqDocPath.includes("/settings/") || (segments[0] === "companies" && segments.length === 2);
+            if (req.method === "PATCH" || isMerge || isSettingsOrComp) {
+              result = deepMergeForCache(result || {}, requestData);
             } else {
-              result = requestData;
+              result = stripInternalMetaFlags(requestData);
             }
           }
         }
@@ -1399,9 +1395,10 @@ const customFetch = async function (this: any, input: any, init?: any): Promise<
           try {
             const text = await res.text();
             try {
-              let parsed = JSON.parse(text);
-              parsed = applyPendingWrites(url, parsed);
-              const processedText = JSON.stringify(parsed);
+              const hasPending = inMemoryPendingWrites.length > 0;
+              const processedText = hasPending
+                ? JSON.stringify(applyPendingWrites(url, JSON.parse(text)))
+                : text;
               try {
                 await safeSetLocalStorage(`meb_cache:${url}`, processedText);
               } catch (_) {}
@@ -1457,6 +1454,26 @@ const customFetch = async function (this: any, input: any, init?: any): Promise<
             });
           }
         } else {
+          if (res.status === 404 && !url.includes("/col/")) {
+            const pendingCreated = inMemoryPendingWrites.length > 0 ? applyPendingWrites(url, null) : null;
+            if (pendingCreated) {
+              return new Response(JSON.stringify(pendingCreated), {
+                status: 200,
+                headers: { "Content-Type": "application/json" }
+              });
+            }
+            const cached = (await idbCache.get(`meb_cache:${url}`)) || localStorage.getItem(`meb_cache:${url}`);
+            if (cached) {
+              return new Response(cached, {
+                status: 200,
+                headers: { "Content-Type": "application/json" }
+              });
+            }
+            return new Response(JSON.stringify({ error: "Document not found" }), {
+              status: 404,
+              headers: { "Content-Type": "application/json" }
+            });
+          }
           const cached = (await idbCache.get(`meb_cache:${url}`)) || localStorage.getItem(`meb_cache:${url}`);
           if (cached) {
             try {
@@ -1511,6 +1528,13 @@ const customFetch = async function (this: any, input: any, init?: any): Promise<
           bodyStr = await init.body.text();
         }
       }
+
+      const mutatedPath = (() => {
+        const baseApi = url.includes("/api/db/doc/") ? "/api/db/doc/" : "/api/db/col/";
+        const idx = url.indexOf(baseApi);
+        if (idx === -1) return null;
+        return url.substring(idx + baseApi.length).split("?")[0];
+      })();
       
       const queue = [...(await getPendingWritesAsync())];
 
@@ -1523,7 +1547,7 @@ const customFetch = async function (this: any, input: any, init?: any): Promise<
           clearTimeout(timeoutId);
           if (res.ok) {
             await updateLocalCache(url, method, bodyStr);
-            window.dispatchEvent(new CustomEvent("meb_sync_completed"));
+            window.dispatchEvent(new CustomEvent("meb_sync_completed", { detail: { path: mutatedPath, method } }));
           }
           return res;
         } catch (err) {
@@ -1549,6 +1573,9 @@ const customFetch = async function (this: any, input: any, init?: any): Promise<
       });
       await persistPendingWrites(dedupedQueue);
 
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new CustomEvent("meb_sync_completed", { detail: { path: mutatedPath, method, offline: true } }));
+      }
       setTimeout(triggerSync, 150);
 
       return new Response(JSON.stringify({ success: true, offline: true }), {
@@ -1599,24 +1626,128 @@ enum OperationType { LIST = "LIST", UPDATE = "UPDATE", GET = "GET", DELETE = "DE
 const db = {};
 const auth: { currentUser: any } = { currentUser: null };
 
-// Global buffer for batch/debounced price saving to avoid DB race conditions and overwriting
+// Global buffers for batch/debounced price and edge-price saving outside React state updaters
 export let globalPriceBuffer: Record<string, number> = {};
 export let globalPriceSaveTimeout: any = null;
+export let globalEdgePriceBuffer: Record<string, number> = {};
+export let globalEdgePriceSaveTimeout: any = null;
+let latestPricesSnapshot: Record<string, any> = {};
+let latestEdgePricesSnapshot: Record<string, any> = {};
+let latestPriceSaveContext: {
+  companyId: string | null;
+  canWrite: boolean;
+  dbRef: any;
+  setPrices?: any;
+  setEdgePrices?: any;
+} = { companyId: null, canWrite: false, dbRef: db };
+
+const flushGlobalPriceSaves = async () => {
+  if (globalPriceSaveTimeout) {
+    clearTimeout(globalPriceSaveTimeout);
+    globalPriceSaveTimeout = null;
+  }
+  const bufferedKeys = Object.keys(globalPriceBuffer);
+  if (bufferedKeys.length === 0) {
+    window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: false } }));
+    return;
+  }
+  const { companyId, canWrite, dbRef } = latestPriceSaveContext;
+  if (!companyId || !canWrite) {
+    window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: false } }));
+    return;
+  }
+  const snapshotToWrite = { ...latestPricesSnapshot, ...globalPriceBuffer };
+  const sentSnapshot: Record<string, number> = {};
+  bufferedKeys.forEach((k) => { sentSnapshot[k] = globalPriceBuffer[k]; });
+  latestPricesSnapshot = snapshotToWrite;
+  try {
+    await setDoc(
+      doc(dbRef, "companies", companyId, "settings", "prices"),
+      { prices: snapshotToWrite, _allowEmptyValues: true },
+      { merge: true }
+    );
+    bufferedKeys.forEach((k) => {
+      if (globalPriceBuffer[k] === sentSnapshot[k]) {
+        delete globalPriceBuffer[k];
+      }
+    });
+  } catch (err) {
+    console.error("Error flushing buffered prices:", err);
+  } finally {
+    window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: Object.keys(globalPriceBuffer).length > 0 } }));
+  }
+};
+
+const flushGlobalEdgePriceSaves = async () => {
+  if (globalEdgePriceSaveTimeout) {
+    clearTimeout(globalEdgePriceSaveTimeout);
+    globalEdgePriceSaveTimeout = null;
+  }
+  const bufferedKeys = Object.keys(globalEdgePriceBuffer);
+  if (bufferedKeys.length === 0) return;
+  const { companyId, canWrite, dbRef } = latestPriceSaveContext;
+  if (!companyId || !canWrite) return;
+  const snapshotToWrite = { ...latestEdgePricesSnapshot, ...globalEdgePriceBuffer };
+  const sentSnapshot: Record<string, number> = {};
+  bufferedKeys.forEach((k) => { sentSnapshot[k] = globalEdgePriceBuffer[k]; });
+  latestEdgePricesSnapshot = snapshotToWrite;
+  window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: true } }));
+  try {
+    await setDoc(
+      doc(dbRef, "companies", companyId, "settings", "prices"),
+      { edgePrices: snapshotToWrite, _allowEmptyValues: true },
+      { merge: true }
+    );
+    bufferedKeys.forEach((k) => {
+      if (globalEdgePriceBuffer[k] === sentSnapshot[k]) {
+        delete globalEdgePriceBuffer[k];
+      }
+    });
+  } catch (err) {
+    console.error("Error flushing buffered edgePrices:", err);
+  } finally {
+    window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: false } }));
+  }
+};
+
+if (typeof window !== "undefined") {
+  const flushAllPendingPrices = () => {
+    if (Object.keys(globalPriceBuffer).length > 0) void flushGlobalPriceSaves();
+    if (Object.keys(globalEdgePriceBuffer).length > 0) void flushGlobalEdgePriceSaves();
+  };
+  window.addEventListener("pagehide", flushAllPendingPrices);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) flushAllPendingPrices();
+  });
+}
 
 function collection(db: any, path: string, ...rest: any[]) { 
   const fullPath = [path, ...rest].join('/');
   return { path: fullPath }; 
 }
 
+const computePayloadSignature = (str: string): string => {
+  let hash = 2166136261;
+  const step = str.length > 4096 ? Math.floor(str.length / 1024) : 1;
+  for (let i = 0; i < str.length; i += step) {
+    hash ^= str.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${str.length}:${hash >>> 0}`;
+};
+
 const activePollingSubscriptions = new Map<string, {
   url: string;
+  refPath: string;
   isCol: boolean;
   subscribers: Set<{
     callback: (snap: any) => void;
     errorCb?: (err: any) => void;
   }>;
   interval: any;
-  lastFetchedText: string | null;
+  lastSignature: string | null;
+  syncDebounceTimer: any;
+  cleanupListeners?: () => void;
 }>();
 
 function onSnapshot(ref: any, callback: (snap: any) => void, errorCb?: (err: any) => void, intervalMs: number = 45000) { 
@@ -1625,27 +1756,31 @@ function onSnapshot(ref: any, callback: (snap: any) => void, errorCb?: (err: any
   const docUrl = `/api/db/doc/${ref.path}`;
   const url = isCol ? colUrl : docUrl;
   
-  // 1. Immediately invoke callback with cached data if available (instant 0ms render from localStorage)
-  let initialCacheDataCalled = false;
+  let hasNotifiedFresh = false;
+  const safeCallback = (snap: any) => {
+    if (!snap.metadata?.fromCache) hasNotifiedFresh = true;
+    if (snap.metadata?.fromCache && hasNotifiedFresh) return;
+    callback(snap);
+  };
+  
+  const snapSubscriber = { callback: safeCallback, errorCb };
+
+  // 1. Immediately invoke callback from localStorage if available
   try {
     const cachedStr = localStorage.getItem(`meb_cache:${url}`);
     if (cachedStr) {
       const parsed = JSON.parse(cachedStr);
       if (isCol && Array.isArray(parsed)) {
-        initialCacheDataCalled = true;
-        hydrateCollectionWithImages(url, parsed).then((hydrated) => {
-          callback({
-            docs: hydrated.map((d: any) => ({
-              id: d.id,
-              data: () => d.data,
-              exists: () => true
-            })),
-            size: hydrated.length,
-            metadata: { fromCache: true }
-          });
+        callback({
+          docs: parsed.map((d: any) => ({
+            id: d.id,
+            data: () => d.data,
+            exists: () => true
+          })),
+          size: parsed.length,
+          metadata: { fromCache: true }
         });
       } else if (!isCol && parsed && typeof parsed === "object") {
-        initialCacheDataCalled = true;
         callback({
           exists: () => true,
           data: () => parsed,
@@ -1658,31 +1793,20 @@ function onSnapshot(ref: any, callback: (snap: any) => void, errorCb?: (err: any
     console.warn("Error loading cached snapshot:", e);
   }
   
-  let hasNotifiedFresh = false;
-  const safeCallback = (snap: any) => {
-    if (!snap.metadata?.fromCache) hasNotifiedFresh = true;
-    if (snap.metadata?.fromCache && hasNotifiedFresh) return;
-    callback(snap);
-  };
-  
-  const snapSubscriber = { callback: safeCallback, errorCb };
-  
-  // 1b. Asynchronously query IndexedDB cache for robust, un-truncated full dataset (loads all 613 products instantly)
+  // 1b. Query IndexedDB cache for complete cached dataset
   idbCache.get(`meb_cache:${url}`).then((cachedStr) => {
     if (cachedStr && !hasNotifiedFresh) {
       try {
         const parsed = JSON.parse(cachedStr);
         if (isCol && Array.isArray(parsed)) {
-          hydrateCollectionWithImages(url, parsed).then((hydrated) => {
-            safeCallback({
-              docs: hydrated.map((d: any) => ({
-                id: d.id,
-                data: () => d.data,
-                exists: () => true
-              })),
-              size: hydrated.length,
-              metadata: { fromCache: true }
-            });
+          safeCallback({
+            docs: parsed.map((d: any) => ({
+              id: d.id,
+              data: () => d.data,
+              exists: () => true
+            })),
+            size: parsed.length,
+            metadata: { fromCache: true }
           });
         } else if (!isCol && parsed && typeof parsed === "object") {
           safeCallback({
@@ -1701,36 +1825,32 @@ function onSnapshot(ref: any, callback: (snap: any) => void, errorCb?: (err: any
   const isNewGroup = !group;
   
   if (isNewGroup) {
+    const lsCached = localStorage.getItem(`meb_cache:${url}`);
     group = {
       url,
+      refPath: ref.path,
       isCol,
       subscribers: new Set(),
       interval: null,
-      lastFetchedText: localStorage.getItem(`meb_cache:${url}`)
+      lastSignature: lsCached ? computePayloadSignature(lsCached) : null,
+      syncDebounceTimer: null,
     };
-    idbCache.get(`meb_cache:${url}`).then((cachedStr) => {
-      if (group && cachedStr && !group.lastFetchedText) {
-        group.lastFetchedText = cachedStr;
-      }
-    });
     activePollingSubscriptions.set(url, group);
   }
   
   group!.subscribers.add(snapSubscriber);
   
-  const fetchGroupSnapshot = async () => {
-    if (!group) return;
+  const fetchGroupSnapshot = async (forceRefresh: boolean = false) => {
+    if (!group || group.subscribers.size === 0) return;
     try {
       const res = await fetch(url);
       if (res.ok) {
         const text = await res.text();
-        
-        // Prevent duplicate callback invocations if data hasn't changed
-        if (text === group.lastFetchedText) {
+        const sig = computePayloadSignature(text);
+        if (!forceRefresh && sig === group.lastSignature) {
           return;
         }
         
-        // JSON validation
         let parsed: any;
         try {
           parsed = JSON.parse(text);
@@ -1739,44 +1859,37 @@ function onSnapshot(ref: any, callback: (snap: any) => void, errorCb?: (err: any
           return;
         }
         
-        group.lastFetchedText = text;
-        try {
-          safeSetLocalStorage(`meb_cache:${url}`, text);
-        } catch (_) {}
+        group.lastSignature = sig;
         
-        // Hydrate the collection with cached product images
-        hydrateCollectionWithImages(url, parsed).then((hydrated) => {
-          // Notify all subscribers of the collection or document
-          for (const sub of group.subscribers) {
-            try {
-              if (isCol && Array.isArray(hydrated)) {
-                sub.callback({
-                  docs: hydrated.map((d: any) => ({
-                    id: d.id,
-                    data: () => d.data,
-                    exists: () => true
-                  })),
-                  size: hydrated.length,
-                  metadata: { fromCache: false }
-                });
-              } else if (!isCol && parsed && typeof parsed === "object") {
-                sub.callback({
-                  exists: () => true,
-                  data: () => parsed,
-                  id: ref.path.split('/').pop(),
-                  metadata: { fromCache: false }
-                });
-              }
-            } catch (cbErr) {
-              console.error("Error in subscriber callback:", cbErr);
-            }
-          }
-        });
-      } else if (res.status === 404 && !isCol) {
-        group.lastFetchedText = "null";
         for (const sub of group.subscribers) {
           try {
-            sub.callback({ exists: () => false, data: () => null });
+            if (isCol && Array.isArray(parsed)) {
+              sub.callback({
+                docs: parsed.map((d: any) => ({
+                  id: d.id,
+                  data: () => d.data,
+                  exists: () => true
+                })),
+                size: parsed.length,
+                metadata: { fromCache: false }
+              });
+            } else if (!isCol && parsed && typeof parsed === "object") {
+              sub.callback({
+                exists: () => true,
+                data: () => parsed,
+                id: ref.path.split('/').pop(),
+                metadata: { fromCache: false }
+              });
+            }
+          } catch (cbErr) {
+            console.error("Error in subscriber callback:", cbErr);
+          }
+        }
+      } else if (res.status === 404 && !isCol) {
+        group.lastSignature = "404:0";
+        for (const sub of group.subscribers) {
+          try {
+            sub.callback({ exists: () => false, data: () => null, metadata: { fromCache: false } });
           } catch (_) {}
         }
       }
@@ -1791,65 +1904,45 @@ function onSnapshot(ref: any, callback: (snap: any) => void, errorCb?: (err: any
     }
   };
   
-  // Only register one interval/fetch per path
+  // Attach ONE timer and ONE path-filtered listener per polling group (not per subscriber)
   if (isNewGroup) {
-    fetchGroupSnapshot();
-    group!.interval = setInterval(fetchGroupSnapshot, intervalMs);
-  }
-  
-  const handleSyncComplete = () => {
-    fetchGroupSnapshot();
-  };
-  
-  let imageCachedTimeout: any = null;
-  const handleImageCached = (e: Event) => {
-    const customEvent = e as CustomEvent;
-    const { productId, companyId } = customEvent.detail || {};
-    
-    if (group && group.lastFetchedText && isCol && url.includes(`/companies/${companyId}/products`)) {
-      if (imageCachedTimeout) clearTimeout(imageCachedTimeout);
-      imageCachedTimeout = setTimeout(async () => {
-        try {
-          if (!group || !group.lastFetchedText) return;
-          const parsed = JSON.parse(group.lastFetchedText);
-          if (Array.isArray(parsed) && parsed.some((item: any) => item.id === productId)) {
-            const hydrated = await hydrateCollectionWithImages(url, parsed);
-            for (const sub of group.subscribers) {
-              try {
-                sub.callback({
-                  docs: hydrated.map((d: any) => ({
-                    id: d.id,
-                    data: () => d.data,
-                    exists: () => true
-                  })),
-                  size: hydrated.length,
-                  metadata: { fromCache: true }
-                });
-              } catch (_) {}
-            }
-          }
-        } catch (_) {}
-      }, 500);
+    fetchGroupSnapshot(true);
+    group!.interval = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      fetchGroupSnapshot(false);
+    }, intervalMs);
+
+    const handleSyncComplete = (e: Event) => {
+      if (!group) return;
+      const detail = (e as CustomEvent)?.detail;
+      const changedPath: string | null | undefined = detail?.path;
+      if (changedPath) {
+        const matches = group.isCol
+          ? (changedPath === group.refPath || changedPath.startsWith(group.refPath + "/"))
+          : changedPath === group.refPath;
+        if (!matches) return;
+      }
+      if (group.syncDebounceTimer) clearTimeout(group.syncDebounceTimer);
+      group.syncDebounceTimer = setTimeout(() => {
+        fetchGroupSnapshot(true);
+      }, 150);
+    };
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("meb_sync_completed", handleSyncComplete);
+      group!.cleanupListeners = () => {
+        window.removeEventListener("meb_sync_completed", handleSyncComplete);
+      };
     }
-  };
-  
-  if (typeof window !== "undefined") {
-    window.addEventListener("meb_sync_completed", handleSyncComplete);
-    window.addEventListener("meb_image_cached", handleImageCached);
   }
   
   return () => {
-    if (imageCachedTimeout) clearTimeout(imageCachedTimeout);
     if (!group) return;
     group.subscribers.delete(snapSubscriber);
-    
-    if (typeof window !== "undefined") {
-      window.removeEventListener("meb_sync_completed", handleSyncComplete);
-      window.removeEventListener("meb_image_cached", handleImageCached);
-    }
-    
     if (group.subscribers.size === 0) {
       clearInterval(group.interval);
+      if (group.syncDebounceTimer) clearTimeout(group.syncDebounceTimer);
+      group.cleanupListeners?.();
       activePollingSubscriptions.delete(url);
     }
   };
@@ -1878,9 +1971,6 @@ async function setDoc(docRef: any, data: any, options?: { merge?: boolean }) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ data, merge: options?.merge })
   });
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("meb_sync_completed"));
-  }
 }
 
 async function updateDoc(docRef: any, data: any, options?: any) { 
@@ -1889,18 +1979,12 @@ async function updateDoc(docRef: any, data: any, options?: any) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ data, merge: options?.merge })
   });
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("meb_sync_completed"));
-  }
 }
 
 async function deleteDoc(docRef: any) { 
   await fetch(`/api/db/doc/${docRef.path}`, {
     method: 'DELETE'
   });
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("meb_sync_completed"));
-  }
 }
 
 const reportPriceChange = async (companyId: string, userId: string, userName: string, materialId: string, oldPrice: number, newPrice: number) => {
@@ -1957,9 +2041,6 @@ async function addDoc(colRef: any, data: any) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ data })
   });
-  if (typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("meb_sync_completed"));
-  }
   return { id, path, data };
 }
 
@@ -2247,8 +2328,16 @@ interface WorktopCut {
 interface FacadeSettings {
   displayName?: string;
   minOrderVolume?: number;
+  ourProductionDays?: number;
+  clientProductionDays?: number;
   thicknesses?: string[];
-  categories: { id: string; name: string; purchasePrice: number }[];
+  categories: {
+    id: string;
+    name: string;
+    purchasePrice: number;
+    ourProductionDays?: number;
+    clientProductionDays?: number;
+  }[];
   millings: { id: string; name: string; purchasePrice: number }[];
   thicknessPrices: Record<string, number>;
   priceGrid?: Record<string, number>; // "categoryId:millingId" -> price
@@ -4465,7 +4554,7 @@ const FacadePriceGrid = ({
 
   return (
     <section className="bg-white p-6 rounded-2xl border border-gray-200 overflow-hidden shadow-sm">
-      <div className="flex items-center justify-between mb-8">
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
         <div className="flex items-center gap-3">
           <div className="w-10 h-10 bg-indigo-50 rounded-xl flex items-center justify-center">
             <Icon className="w-5 h-5 text-indigo-600" />
@@ -4495,26 +4584,90 @@ const FacadePriceGrid = ({
           </div>
         </div>
 
-        <div className="flex items-center gap-3 px-4 py-2 bg-amber-50 border border-amber-100 rounded-xl">
-          <div className="flex flex-col">
-            <span className="text-[10px] font-bold text-amber-700 uppercase tracking-wider">
-              Мин. объем заказа
-            </span>
-            <div className="flex items-center gap-1">
-              <input
-                type="number"
-                step="0.1"
-                value={currentSettings.minOrderVolume ?? 0}
-                onChange={(e) =>
-                  onUpdate((prev) => ({
-                    ...prev,
-                    minOrderVolume: parseFloat(e.target.value) || 0,
-                  }))
-                }
-                onBlur={() => onSaveConfig?.()}
-                className="w-16 px-1.5 py-0.5 bg-white border border-amber-200 rounded text-sm font-bold text-amber-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
-              />
-              <span className="text-xs font-black text-amber-600">м²</span>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div
+            className="flex items-center gap-2 px-3 py-2 bg-blue-50 border border-blue-100 rounded-xl"
+            title="Реальный срок изготовления фасадов для производства/снабженца. Используется в разделе Снабжение для предупреждения о крайнем сроке заказа."
+          >
+            <Clock className="w-4 h-4 text-blue-600 shrink-0" />
+            <div className="flex flex-col">
+              <span className="text-[10px] font-bold text-blue-700 uppercase tracking-wider leading-tight">
+                Срок пр-ва (для нас)
+              </span>
+              <div className="flex items-center gap-1 mt-0.5">
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  placeholder="0"
+                  value={currentSettings.ourProductionDays ?? ""}
+                  onChange={(e) => {
+                    const val = e.target.value === "" ? undefined : Math.max(0, parseInt(e.target.value, 10) || 0);
+                    onUpdate((prev) => ({
+                      ...prev,
+                      ourProductionDays: val,
+                    }));
+                  }}
+                  onBlur={() => onSaveConfig?.()}
+                  className="w-14 px-1.5 py-0.5 bg-white border border-blue-200 rounded text-sm font-bold text-blue-900 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+                <span className="text-xs font-black text-blue-600">дн.</span>
+              </div>
+            </div>
+          </div>
+
+          <div
+            className="flex items-center gap-2 px-3 py-2 bg-emerald-50 border border-emerald-100 rounded-xl"
+            title="Срок изготовления фасадов, который объявляется вашему клиенту (с учетом запаса на логистику и приемку)."
+          >
+            <Calendar className="w-4 h-4 text-emerald-600 shrink-0" />
+            <div className="flex flex-col">
+              <span className="text-[10px] font-bold text-emerald-700 uppercase tracking-wider leading-tight">
+                Срок (для клиента)
+              </span>
+              <div className="flex items-center gap-1 mt-0.5">
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  placeholder="0"
+                  value={currentSettings.clientProductionDays ?? ""}
+                  onChange={(e) => {
+                    const val = e.target.value === "" ? undefined : Math.max(0, parseInt(e.target.value, 10) || 0);
+                    onUpdate((prev) => ({
+                      ...prev,
+                      clientProductionDays: val,
+                    }));
+                  }}
+                  onBlur={() => onSaveConfig?.()}
+                  className="w-14 px-1.5 py-0.5 bg-white border border-emerald-200 rounded text-sm font-bold text-emerald-900 focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                />
+                <span className="text-xs font-black text-emerald-600">дн.</span>
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-3 px-3 py-2 bg-amber-50 border border-amber-100 rounded-xl">
+            <div className="flex flex-col">
+              <span className="text-[10px] font-bold text-amber-700 uppercase tracking-wider leading-tight">
+                Мин. объем заказа
+              </span>
+              <div className="flex items-center gap-1 mt-0.5">
+                <input
+                  type="number"
+                  step="0.1"
+                  value={currentSettings.minOrderVolume ?? 0}
+                  onChange={(e) =>
+                    onUpdate((prev) => ({
+                      ...prev,
+                      minOrderVolume: parseFloat(e.target.value) || 0,
+                    }))
+                  }
+                  onBlur={() => onSaveConfig?.()}
+                  className="w-16 px-1.5 py-0.5 bg-white border border-amber-200 rounded text-sm font-bold text-amber-900 focus:outline-none focus:ring-2 focus:ring-amber-500"
+                />
+                <span className="text-xs font-black text-amber-600">м²</span>
+              </div>
             </div>
           </div>
         </div>
@@ -4687,41 +4840,87 @@ const FacadePriceGrid = ({
                 key={catItem.id}
                 className="group hover:bg-blue-50/5 transition-colors"
               >
-                <td className="sticky left-0 z-10 p-4 border border-gray-200 bg-white group-hover:bg-blue-50/20 shadow-[2px_0_5px_rgba(0,0,0,0.01)]">
-                  <div className="flex flex-col gap-1">
-                    <input
-                      value={catItem.name || ""}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        onUpdate((prev) => ({
-                          ...prev,
-                          categories: prev.categories.map((c) =>
-                            c.id === catItem.id ? { ...c, name: val } : c,
-                          ),
-                        }));
-                      }}
-                      onBlur={() => onSaveConfig?.()}
-                      className="bg-transparent font-bold text-gray-800 text-xs outline-none focus:ring-1 focus:ring-blue-500 rounded px-1 w-full"
-                    />
-                    <button
-                      onClick={() => {
-                        showConfirm(
-                          "Удалить категорию",
-                          `Удалить категорию "${catItem.name}"?`,
-                          () => {
+                <td className="sticky left-0 z-10 p-3 border border-gray-200 bg-white group-hover:bg-blue-50/20 shadow-[2px_0_5px_rgba(0,0,0,0.01)]">
+                  <div className="flex flex-col gap-1.5">
+                    <div className="flex items-center justify-between gap-1">
+                      <input
+                        value={catItem.name || ""}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          onUpdate((prev) => ({
+                            ...prev,
+                            categories: prev.categories.map((c) =>
+                              c.id === catItem.id ? { ...c, name: val } : c,
+                            ),
+                          }));
+                        }}
+                        onBlur={() => onSaveConfig?.()}
+                        className="bg-transparent font-bold text-gray-800 text-xs outline-none focus:ring-1 focus:ring-blue-500 rounded px-1 w-full"
+                      />
+                      <button
+                        onClick={() => {
+                          showConfirm(
+                            "Удалить категорию",
+                            `Удалить категорию "${catItem.name}"?`,
+                            () => {
+                              onUpdate((prev) => ({
+                                ...prev,
+                                categories: prev.categories.filter(
+                                  (c) => c.id !== catItem.id,
+                                ),
+                              }));
+                            },
+                          );
+                        }}
+                        className="text-[10px] text-gray-400 hover:text-red-500 transition-colors uppercase font-bold px-1 shrink-0"
+                        title="Удалить категорию"
+                      >
+                        ×
+                      </button>
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10px] text-gray-500 px-1">
+                      <label className="flex items-center gap-1" title="Срок производства для нас (дн.) для этой категории">
+                        <span className="text-blue-600 font-semibold">Нам:</span>
+                        <input
+                          type="number"
+                          min={0}
+                          placeholder={currentSettings.ourProductionDays != null ? String(currentSettings.ourProductionDays) : "—"}
+                          value={catItem.ourProductionDays ?? ""}
+                          onChange={(e) => {
+                            const val = e.target.value === "" ? undefined : Math.max(0, parseInt(e.target.value, 10) || 0);
                             onUpdate((prev) => ({
                               ...prev,
-                              categories: prev.categories.filter(
-                                (c) => c.id !== catItem.id,
+                              categories: prev.categories.map((c) =>
+                                c.id === catItem.id ? { ...c, ourProductionDays: val } : c,
                               ),
                             }));
-                          },
-                        );
-                      }}
-                      className="text-[10px] text-left text-gray-400 hover:text-red-500 transition-colors uppercase font-bold px-1"
-                    >
-                      Удалить
-                    </button>
+                          }}
+                          onBlur={() => onSaveConfig?.()}
+                          className="w-10 px-1 py-0.5 bg-blue-50/50 border border-blue-200/70 rounded text-[10px] font-bold text-blue-900 text-center focus:outline-none focus:ring-1 focus:ring-blue-500"
+                        />
+                      </label>
+                      <label className="flex items-center gap-1" title="Срок производства для клиента (дн.) для этой категории">
+                        <span className="text-emerald-600 font-semibold">Кл:</span>
+                        <input
+                          type="number"
+                          min={0}
+                          placeholder={currentSettings.clientProductionDays != null ? String(currentSettings.clientProductionDays) : "—"}
+                          value={catItem.clientProductionDays ?? ""}
+                          onChange={(e) => {
+                            const val = e.target.value === "" ? undefined : Math.max(0, parseInt(e.target.value, 10) || 0);
+                            onUpdate((prev) => ({
+                              ...prev,
+                              categories: prev.categories.map((c) =>
+                                c.id === catItem.id ? { ...c, clientProductionDays: val } : c,
+                              ),
+                            }));
+                          }}
+                          onBlur={() => onSaveConfig?.()}
+                          className="w-10 px-1 py-0.5 bg-emerald-50/50 border border-emerald-200/70 rounded text-[10px] font-bold text-emerald-900 text-center focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                        />
+                      </label>
+                      <span className="text-[9px] text-gray-400">дн.</span>
+                    </div>
                   </div>
                 </td>
                 {millings.map((mill) => {
@@ -5135,14 +5334,29 @@ const PriceView = ({
     new Set(),
   );
   const [expandedBrands, setExpandedBrands] = useState<Set<string>>(new Set());
+  const priceListContentRef = useRef<HTMLDivElement | null>(null);
 
-  const toggleCategory = (title: string) => {
+  const toggleCategory = (title: string, multiSelect = false) => {
     setExpandedCategories((prev) => {
-      const next = new Set(prev);
-      if (next.has(title)) next.delete(title);
-      else next.add(title);
-      return next;
+      if (multiSelect) {
+        const next = new Set(prev);
+        if (next.has(title)) next.delete(title);
+        else next.add(title);
+        return next;
+      }
+      if (prev.has(title) && prev.size === 1) {
+        return new Set();
+      }
+      return new Set([title]);
     });
+    setTimeout(() => {
+      if (priceListContentRef.current) {
+        const rect = priceListContentRef.current.getBoundingClientRect();
+        if (rect.top > window.innerHeight - 120 || rect.top < 0) {
+          priceListContentRef.current.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
+      }
+    }, 50);
   };
 
   const toggleBrand = (brand: string) => {
@@ -5212,12 +5426,22 @@ const PriceView = ({
   };
 
   const categoriesToDisplay = useMemo(() => {
-    const predefinedTitles = new Set(PRICE_LIST_CATEGORIES.map((c) => c.title));
+    const normalizeCatKey = (s: string) =>
+      String(s || "")
+        .trim()
+        .toLowerCase()
+        .replace(/ё/g, "е");
 
-    // Standard categories
+    const predefinedNormalized = new Set(
+      PRICE_LIST_CATEGORIES.map((c) => normalizeCatKey(c.title)),
+    );
+
+    // Standard categories (merging е/ё spelling variants like Подъемные/Подъёмные механизмы)
     const baseCats = PRICE_LIST_CATEGORIES.map((cat) => {
-      // Find products in this category
-      const products = catalogProducts.filter((p) => p.category === cat.title);
+      const catNorm = normalizeCatKey(cat.title);
+      const products = catalogProducts.filter(
+        (p) => normalizeCatKey(p.category || "") === catNorm,
+      );
 
       // If it's the "Materials" category, also include any custom brands from catalogMaterials
       if (cat.title === "Материалы") {
@@ -5245,28 +5469,42 @@ const PriceView = ({
       return { ...cat, products };
     });
 
-    // Custom categories created by user or present in products
-    const allCustomCatTitles = Array.from(
-      new Set([
-        ...(productCategories || []),
-        ...(catalogProducts || []).map((p: any) => p.category).filter(Boolean),
-      ]),
-    ).filter(
-      (catTitle) =>
-        catTitle &&
-        typeof catTitle === "string" &&
-        !predefinedTitles.has(catTitle) &&
-        catTitle !== "Кромочные материалы" &&
-        catTitle !== "Фасады заказные" &&
-        catTitle !== "Услуги производства" &&
-        catTitle !== "Материалы",
-    );
+    // Custom categories created by user or present in products (deduplicated by normalized key)
+    const seenExtraNorm = new Set<string>();
+    const allCustomCatTitles: string[] = [];
+    const rawCandidates = [
+      ...(productCategories || []),
+      ...(catalogProducts || []).map((p: any) => p.category).filter(Boolean),
+    ];
 
-    const extraCategoryBlocks = allCustomCatTitles.map((catTitle) => ({
-      title: catTitle,
-      brands: [],
-      products: catalogProducts.filter((p) => p.category === catTitle),
-    }));
+    rawCandidates.forEach((catTitle) => {
+      if (!catTitle || typeof catTitle !== "string") return;
+      const norm = normalizeCatKey(catTitle);
+      if (
+        !norm ||
+        predefinedNormalized.has(norm) ||
+        seenExtraNorm.has(norm) ||
+        norm === normalizeCatKey("Кромочные материалы") ||
+        norm === normalizeCatKey("Фасады заказные") ||
+        norm === normalizeCatKey("Услуги производства") ||
+        norm === normalizeCatKey("Материалы")
+      ) {
+        return;
+      }
+      seenExtraNorm.add(norm);
+      allCustomCatTitles.push(catTitle.trim());
+    });
+
+    const extraCategoryBlocks = allCustomCatTitles.map((catTitle) => {
+      const norm = normalizeCatKey(catTitle);
+      return {
+        title: catTitle,
+        brands: [],
+        products: catalogProducts.filter(
+          (p) => normalizeCatKey(p.category || "") === norm,
+        ),
+      };
+    });
 
     return [...baseCats, ...extraCategoryBlocks];
   }, [catalogProducts, catalogMaterials, ownProductionConfig, productCategories]);
@@ -6045,55 +6283,56 @@ const PriceView = ({
         </p>
       </div>
 
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 mb-8">
-        {categoriesToDisplay.map((cat) => {
-          const totalItems = cat.brands.length + cat.products.length;
-          return (
-            <button
-              key={cat.title}
-              onClick={() => toggleCategory(cat.title)}
-              className={cn(
-                "p-4 rounded-xl border-2 transition-all text-left flex flex-col justify-between h-24 group",
-                expandedCategories.has(cat.title)
-                  ? "border-blue-500 bg-blue-50/50 shadow-md"
-                  : "border-gray-100 bg-white hover:border-blue-200 hover:shadow-sm",
-              )}
-            >
-              <div className="flex justify-between items-start">
+      <div className="bg-slate-50/90 border border-slate-200/80 rounded-2xl p-2.5 mb-5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {categoriesToDisplay.map((cat) => {
+            const totalItems = cat.brands.length + cat.products.length;
+            const isActive = expandedCategories.has(cat.title);
+            return (
+              <button
+                key={cat.title}
+                type="button"
+                onClick={(e) => toggleCategory(cat.title, e.ctrlKey || e.metaKey)}
+                className={cn(
+                  "px-3 py-1.5 rounded-lg border text-xs font-semibold transition-all inline-flex items-center gap-1.5 cursor-pointer select-none",
+                  isActive
+                    ? "bg-blue-600 text-white border-blue-600 shadow-sm"
+                    : "bg-white text-slate-700 border-slate-200 hover:border-blue-300 hover:text-blue-700 hover:bg-blue-50/40",
+                )}
+                title={`${cat.title} (${totalItems}). Нажмите, чтобы открыть раздел.`}
+              >
+                <span className="leading-tight">{cat.title}</span>
                 <span
                   className={cn(
-                    "font-bold text-base leading-tight",
-                    expandedCategories.has(cat.title)
-                      ? "text-blue-700"
-                      : "text-gray-700",
+                    "text-[10px] font-bold px-1.5 py-0.5 rounded tabular-nums leading-none",
+                    isActive
+                      ? "bg-white/20 text-white"
+                      : "bg-slate-100 text-slate-500",
                   )}
                 >
-                  {cat.title}
+                  {totalItems}
                 </span>
-                <div
-                  className={cn(
-                    "w-6 h-6 rounded-lg flex items-center justify-center transition-colors",
-                    expandedCategories.has(cat.title)
-                      ? "bg-blue-100 text-blue-600"
-                      : "bg-gray-50 text-gray-400 group-hover:bg-blue-50 group-hover:text-blue-500",
-                  )}
-                >
-                  {expandedCategories.has(cat.title) ? (
-                    <ChevronDown className="w-4 h-4" />
-                  ) : (
-                    <ChevronRight className="w-4 h-4" />
-                  )}
-                </div>
-              </div>
-              <span className="text-[10px] text-gray-400 font-medium uppercase tracking-wider">
-                {totalItems} разделов
-              </span>
+              </button>
+            );
+          })}
+          {expandedCategories.size > 0 && (
+            <button
+              type="button"
+              onClick={() => setExpandedCategories(new Set())}
+              className="ml-auto px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-slate-500 hover:text-slate-800 hover:bg-slate-200/60 transition-colors cursor-pointer"
+            >
+              Свернуть
             </button>
-          );
-        })}
+          )}
+        </div>
+        {expandedCategories.size === 0 && (
+          <p className="text-[11px] text-slate-400 mt-2 px-1">
+            Выберите раздел выше — его содержимое сразу откроется ниже.
+          </p>
+        )}
       </div>
 
-      <div className="space-y-6">
+      <div ref={priceListContentRef} className="space-y-6">
         {categoriesToDisplay
           .filter((cat) => expandedCategories.has(cat.title))
           .map((cat) => {
@@ -7546,12 +7785,34 @@ const CalculatorView = ({
   unreadNotificationsCount = 0,
   onOpenConstructor3D,
   currentConstructorScene,
+  furnitureType = "",
+  setFurnitureType,
+  checklistRefused = {},
+  setChecklistRefused,
+  summaryRows = [],
+  addedProducts = [],
+  addedServices = [],
+  serviceData,
+  isModularProgram = false,
+  setActiveTab,
+  b24Context,
 }: {
   customEdgeMapping?: Record<string, { edgeBrand?: string; edgeDecor?: string }>;
   onOpenNotifications?: () => void;
   unreadNotificationsCount?: number;
   onOpenConstructor3D?: () => void;
   currentConstructorScene?: ConstructorSceneData | null;
+  furnitureType?: string;
+  setFurnitureType?: (t: string) => void;
+  checklistRefused?: Record<string, boolean>;
+  setChecklistRefused?: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
+  summaryRows?: any[];
+  addedProducts?: any[];
+  addedServices?: any[];
+  serviceData?: any;
+  isModularProgram?: boolean;
+  setActiveTab?: (tab: any) => void;
+  b24Context?: any;
   handleFileUpload: (event: React.ChangeEvent<HTMLInputElement>) => void;
   handlePro100FileUpload?: (event: React.ChangeEvent<HTMLInputElement>) => void;
   handleBazisFileUpload?: (event: React.ChangeEvent<HTMLInputElement>) => void;
@@ -7611,7 +7872,7 @@ const CalculatorView = ({
   setFacadeThicknessOverride: React.Dispatch<
     React.SetStateAction<Record<string, string>>
   >;
-  onSaveProject: (name: string) => void;
+  onSaveProject: (name: string, silent?: boolean, overrideData?: any) => Promise<void> | void;
   currentProjectId: string | null;
   currentProjectName: string | null;
   onNewProject: () => void;
@@ -7640,6 +7901,76 @@ const CalculatorView = ({
   getAvailableThicknessesForBrand: (brandName: string) => string[];
 }) => {
   const [showInstructionHelp, setShowInstructionHelp] = useState(false);
+  const [showChecklistWindow, setShowChecklistWindow] = useState(false);
+  const [isManualSaving, setIsManualSaving] = useState(false);
+
+  const effectiveChecklistType: FurnitureType = (
+    furnitureType && furnitureType in FURNITURE_CHECKLISTS
+      ? furnitureType
+      : isModularProgram
+        ? "Кухня"
+        : "Кухня"
+  ) as FurnitureType;
+  const activeChecklistCategories = FURNITURE_CHECKLISTS[effectiveChecklistType] || [];
+
+  const isCalcChecklistItemPresent = (itemName: string) => {
+    const lowerItemName = itemName.toLowerCase();
+    const LOCAL_ALIASES: Record<string, string[]> = {
+      Петли: ["петля", "петли", "hinge", "sensys", "intermat", "modul", "clip top"],
+      Ящики: ["ящик", "направляющие", "drawer", "m-tech", "tandembox", "legrabox", "modern box", "бокс", "направляющая", "направл"],
+      Ручки: ["ручка", "ручки", "handle"],
+      Опоры: ["опора", "ножка", "leg", "подпятник"],
+      Подъемники: ["подъемник", "подъёмник", "aventos", "lift", "gaz-lift", "газлифт"],
+      "Подъемные механизмы": ["подъемник", "подъёмник", "подъемный", "aventos", "lift", "gaz-lift", "газлифт"],
+      Сушки: ["сушка", "посудосушитель", "dish"],
+      "Сушилка для посуды": ["сушка", "посудосушитель", "dish"],
+      Цоколь: ["цоколь", "plinth"],
+      Столешница: ["столешниц", "worktop", "постформинг"],
+      "Стеновая панель": ["стеновая панель", "скинали", "backsplash", "фартук"],
+      "Ответные планки для петель": ["планка", "планки", "монтажная планка", "ответная планка", "plate", "cruciform"],
+      "Смягчители удара": ["демпфер", "демпферы", "смягчитель", "амортизатор", "damper", "bumper"],
+    };
+    const searchTerms = [lowerItemName];
+    Object.entries(LOCAL_ALIASES).forEach(([key, list]) => {
+      if (key.toLowerCase() === lowerItemName || list.includes(lowerItemName)) {
+        searchTerms.push(key.toLowerCase(), ...list);
+      }
+    });
+    if (Array.isArray(summaryRows) && summaryRows.some((row: any) => {
+      const n = String(row?.name || "").toLowerCase();
+      const s = String(row?.sub || "").toLowerCase();
+      return searchTerms.some((term) => n.includes(term) || s.includes(term));
+    })) {
+      return true;
+    }
+    if (Array.isArray(addedProducts) && addedProducts.some((p: any) => {
+      const n = String(p?.name || "").toLowerCase();
+      const c = String(p?.category || "").toLowerCase();
+      const d = String(p?.description || "").toLowerCase();
+      return searchTerms.some((term) => n.includes(term) || c.includes(term) || d.includes(term));
+    })) {
+      return true;
+    }
+    if (Array.isArray(addedServices) && addedServices.some((s: any) => {
+      const n = String(s?.name || "").toLowerCase();
+      return searchTerms.some((term) => n.includes(term));
+    })) {
+      return true;
+    }
+    if (results && typeof results === "object") {
+      const matMatch = Object.values(results).some((mat: any) => {
+        const n = String(mat?.name || "").toLowerCase();
+        const t = String(mat?.type || "").toLowerCase();
+        return searchTerms.some((term) => n.includes(term) || t.includes(term));
+      });
+      if (matMatch) return true;
+    }
+    if (serviceData && typeof serviceData === "object") {
+      const hasWorktopWork = Boolean(serviceData.hasWorktopCutouts || serviceData.hasHobCutout || serviceData.hasSinkCutout);
+      if (hasWorktopWork && lowerItemName.includes("столешниц")) return true;
+    }
+    return false;
+  };
 
   const checkMaterialMergeCompatibility = (k1: string, k2: string) => {
     const item1 = results[k1];
@@ -7879,7 +8210,38 @@ const CalculatorView = ({
               </button>
             </h1>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              onClick={() => setShowChecklistWindow(true)}
+              className="flex items-center gap-2 px-3.5 py-2 bg-gradient-to-r from-blue-500 to-indigo-500 text-white rounded-xl shadow-sm hover:shadow-md transition-all font-bold text-sm cursor-pointer"
+              title="Чек-лист продаж"
+            >
+              <ClipboardList className="w-4 h-4" />
+              <span>Чек-лист</span>
+              {furnitureType && (
+                <span className="text-[11px] font-semibold bg-white/20 px-1.5 py-0.5 rounded-md">
+                  {furnitureType}
+                </span>
+              )}
+            </button>
+            {(results || addedProducts.length > 0 || addedServices.length > 0 || currentProjectId) && (
+              <button
+                disabled={isManualSaving}
+                onClick={async () => {
+                  setIsManualSaving(true);
+                  try {
+                    await onSaveProject(currentProjectName || "Новый проект");
+                  } finally {
+                    setIsManualSaving(false);
+                  }
+                }}
+                className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white rounded-xl shadow-sm transition-all font-bold text-sm cursor-pointer"
+                title="Сохранить текущее состояние проекта"
+              >
+                {isManualSaving ? <Loader2 className="w-4 h-4 animate-spin" /> : <Save className="w-4 h-4" />}
+                <span>Сохранить</span>
+              </button>
+            )}
             {onOpenNotifications && (
               <button
                 onClick={onOpenNotifications}
@@ -7919,6 +8281,162 @@ const CalculatorView = ({
           </div>
         </div>
 
+        {/* Floating Checklist button in CalculatorView */}
+        {!showChecklistWindow && (
+          <button
+            onClick={() => setShowChecklistWindow(true)}
+            className="fixed right-6 bottom-24 z-50 flex items-center justify-center p-3 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-full shadow-lg shadow-blue-500/30 hover:shadow-xl hover:-translate-y-1 transition-all duration-300 group cursor-pointer"
+            title="Открыть чек-лист"
+          >
+            <ClipboardList className="w-6 h-6 flex-shrink-0" />
+            <span className="font-bold text-sm transition-all duration-300 overflow-hidden max-w-0 group-hover:max-w-[150px] group-hover:ml-2 opacity-0 group-hover:opacity-100 whitespace-nowrap">
+              Чек-лист
+            </span>
+          </button>
+        )}
+
+        {/* Slide-over Checklist drawer in CalculatorView */}
+        {showChecklistWindow && (
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-end p-4 sm:p-6 pb-20 sm:pb-6 bg-black/20 backdrop-blur-sm pointer-events-auto"
+            onClick={(e) => e.target === e.currentTarget && setShowChecklistWindow(false)}
+          >
+            <div className="w-full max-w-sm h-full max-h-[85vh] bg-white rounded-3xl shadow-2xl flex flex-col overflow-hidden animate-in slide-in-from-right-8 duration-300">
+              <div className="p-5 border-b border-gray-100 flex items-center justify-between bg-white relative z-10">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center text-blue-600">
+                    <ClipboardList className="w-5 h-5" />
+                  </div>
+                  <div>
+                    <h3 className="font-bold text-gray-900 leading-tight">
+                      Чек-лист продаж
+                    </h3>
+                    <p className="text-xs text-gray-500">
+                      {furnitureType || `Предпросмотр: ${effectiveChecklistType}`}
+                    </p>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setShowChecklistWindow(false)}
+                  className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition-colors cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+
+              {setFurnitureType && !isModularProgram && (
+                <div className="px-5 py-3 bg-slate-50 border-b border-gray-100">
+                  <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500 mb-1.5">
+                    Тип мебели
+                  </label>
+                  <select
+                    value={furnitureType}
+                    onChange={(e) => setFurnitureType(e.target.value)}
+                    className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  >
+                    <option value="">Кухня (по умолчанию)</option>
+                    {Object.keys(FURNITURE_CHECKLISTS).map((type) => (
+                      <option key={type} value={type}>
+                        {type}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div className="flex-1 overflow-y-auto p-5 pb-10 space-y-6">
+                <p className="text-sm text-gray-500 mb-2">
+                  Проверьте, не забыли ли вы добавить и предложить клиенту следующие позиции:
+                </p>
+
+                {activeChecklistCategories.map((group, gIdx) => (
+                  <div key={gIdx} className="space-y-2">
+                    <div className="h-px w-full bg-gradient-to-r from-gray-200 to-transparent mb-3" />
+                    {group.items.map((item, idx) => {
+                      const refuseKey = `${effectiveChecklistType}_${item}`;
+                      const isRefused = checklistRefused?.[refuseKey];
+                      const isPresent = isCalcChecklistItemPresent(item);
+
+                      return (
+                        <div
+                          key={idx}
+                          className={cn(
+                            "flex items-center justify-between p-3 rounded-xl border transition-all group",
+                            isRefused
+                              ? "bg-gray-50/50 border-gray-100 opacity-60"
+                              : isPresent
+                                ? "bg-green-50/50 border-green-200"
+                                : "bg-white border-gray-100 hover:border-gray-200 hover:shadow-sm",
+                          )}
+                        >
+                          <div className="flex items-center gap-3 flex-1 min-w-0">
+                            <div
+                              className={cn(
+                                "flex-shrink-0 w-6 h-6 rounded-full flex items-center justify-center transition-colors",
+                                isRefused
+                                  ? "bg-gray-200 text-gray-500"
+                                  : isPresent
+                                    ? "bg-green-500 text-white"
+                                    : "bg-gray-100 text-gray-400",
+                              )}
+                            >
+                              {isRefused ? <UserX className="w-4 h-4" /> : <CheckCircle2 className="w-4 h-4" />}
+                            </div>
+                            <span
+                              className={cn(
+                                "text-sm font-medium truncate",
+                                isRefused
+                                  ? "text-gray-400 line-through"
+                                  : isPresent
+                                    ? "text-green-800"
+                                    : "text-gray-700",
+                              )}
+                            >
+                              {item}
+                            </span>
+                          </div>
+
+                          {!isPresent && !isRefused && setChecklistRefused && (
+                            <button
+                              onClick={() => {
+                                if (!furnitureType && setFurnitureType) {
+                                  setFurnitureType(effectiveChecklistType);
+                                }
+                                setChecklistRefused((prev) => ({
+                                  ...prev,
+                                  [refuseKey]: true,
+                                }));
+                              }}
+                              className="opacity-0 group-hover:opacity-100 ml-2 px-2 py-1 text-[10px] font-bold tracking-wider uppercase bg-gray-100 hover:bg-red-50 text-gray-500 hover:text-red-600 rounded flex-shrink-0 transition-all"
+                              title="Клиенту не надо"
+                            >
+                              Отказ
+                            </button>
+                          )}
+
+                          {isRefused && setChecklistRefused && (
+                            <button
+                              onClick={() => {
+                                const newRefused = { ...checklistRefused };
+                                delete newRefused[refuseKey];
+                                setChecklistRefused(newRefused);
+                              }}
+                              className="opacity-0 group-hover:opacity-100 ml-2 px-2 py-1 text-[10px] font-bold tracking-wider uppercase text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded flex-shrink-0 transition-all"
+                              title="Вернуть в список"
+                            >
+                              Вернуть
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
         {/* Instructions are now accessible via the HelpCircle icon next to the title */}
 
         {currentConstructorScene && onOpenConstructor3D && (
@@ -7948,7 +8466,7 @@ const CalculatorView = ({
 
         <div className="mb-8 p-6 bg-gray-50 rounded-2xl border border-gray-200 grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
           <div className="lg:col-span-2 flex flex-col justify-between gap-4">
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 items-stretch">
+            <div className={`grid grid-cols-1 gap-4 items-stretch ${onOpenConstructor3D ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}>
               {/* Online 3D Constructor dedicated button */}
               {onOpenConstructor3D && (
                 <div className="relative group flex flex-col h-full" onClick={onOpenConstructor3D}>
@@ -12284,6 +12802,9 @@ const SummaryView = ({
             key: key,
             isManual: true,
             isCustomFacade: true,
+            coeffKey: "facadeCustom",
+            coeffBrand: brand,
+            coeffBaseAmount: calculatedArea * rawPrice,
           });
         } else {
           const sheetW = (sheetConfigs[key]?.width || 2800) - trimming * 2;
@@ -12391,6 +12912,46 @@ const SummaryView = ({
             qtyText = `${sheetCount} л.`;
           }
 
+          const matUsesCoef =
+            effectiveCalcMode === "coefficients" ||
+            (effectiveCalcMode === "sheet" &&
+              (() => {
+                const sheetWorkCostsMap = configToUse?.sheetWorkCosts || ownProductionConfig?.sheetWorkCosts;
+                const workCostObj = sheetWorkCostsMap?.[matWorkKey];
+                let wcs = 0;
+                if (selectedSalonId && workCostObj?.salons?.[selectedSalonId] !== undefined) {
+                  wcs = workCostObj.salons[selectedSalonId];
+                } else if (selectedSalonId || customerType === "wholesale") {
+                  wcs = workCostObj?.salon ?? 0;
+                } else if (customerType === "designer") {
+                  wcs = workCostObj?.designer ?? 0;
+                } else {
+                  wcs = workCostObj?.retail ?? 0;
+                }
+                return wcs <= 0;
+              })());
+          const matCoeffKey = (() => {
+            if (!matUsesCoef) return null;
+            if (item.type === "ЛДСП" || item.type === "МДФ") return "ldsp";
+            if (item.type === "ХДФ") return "hdf";
+            if (isSheetFacade) {
+              const sheetBrandName = sheetConfigs[key]?.name || brand;
+              const sysItem = GLOBAL_SYSTEM_BRANDS.find(
+                (b) => b.brand.toLowerCase() === String(sheetBrandName).toLowerCase(),
+              );
+              const isLdspBrand =
+                sysItem
+                  ? sysItem.type === "ЛДСП"
+                  : (configToUse?.ldspBrands || ownProductionConfig?.ldspBrands || []).some(
+                      (b: any) =>
+                        String(b.brand).toLowerCase() === String(sheetBrandName).toLowerCase() &&
+                        (b.type || "ЛДСП") === "ЛДСП",
+                    );
+              return isLdspBrand ? "ldsp" : "facadeSheet";
+            }
+            return null;
+          })();
+
           rows.push({
             type: "material",
             name:
@@ -12407,6 +12968,9 @@ const SummaryView = ({
             coef: coef,
             key: key,
             isManual: isManualMaterial,
+            coeffKey: matCoeffKey,
+            coeffBrand: brand,
+            coeffBaseAmount: matUsesCoef ? sheetCount * price : undefined,
           });
 
           // Add spare sheet row
@@ -12424,6 +12988,7 @@ const SummaryView = ({
               coef: 1, // No markup
               key: key,
               isManual: isManualMaterial,
+              coeffKey: null,
             });
           }
 
@@ -12817,6 +13382,9 @@ const SummaryView = ({
               priceKey: finalEdgePriceKey,
               coef: effectiveCalcMode === "coefficients" ? group.coef : 1,
               thickness: thickness,
+              coeffKey: effectiveCalcMode === "coefficients" ? "edge" : null,
+              coeffBrand: pipeBrand || "",
+              coeffBaseAmount: effectiveCalcMode === "coefficients" ? buyLen * group.price : undefined,
             });
           });
 
@@ -12883,6 +13451,9 @@ const SummaryView = ({
       price: detailedFastenersMode && bazisFasteners && bazisFasteners.length > 0 ? detailedFastenerCost : currentHardwareKitPriceLocal,
       total: Math.round(kitCost * fastenerCoef),
       coef: fastenerCoef,
+      coeffKey: "fasteners",
+      coeffBrand: "",
+      coeffBaseAmount: kitCost,
     });
   }
 
@@ -13112,6 +13683,12 @@ const SummaryView = ({
 
     const isKitchenModule = product.category === "Кухонные модули";
 
+    const prodCoeffKey = isKitchen
+      ? "kitchen_set"
+      : (product.useCustomCoeffs && !(isFromProd && productionFormat === "contract" && manufacturerCoefficients))
+        ? null
+        : (product.category ? `cat_${product.category}` : "hardware");
+
     if (isKitchenModule && isModularProgram) {
       summaryRows.push({
         type: "material",
@@ -13131,6 +13708,11 @@ const SummaryView = ({
         vat: vatRate,
         includeVat: includeVat,
         vatAmount: vatDetails.vatAmount * product.quantity,
+        coeffKey: prodCoeffKey,
+        isProductPricingRow: true,
+        isKitchenSetRow: isKitchen,
+        productQty: product.quantity,
+        productSavedCoeff: savedProductCoeff,
       });
     } else {
       const isSkifWorktopOrPanel = (product.category === "Столешницы и стеновые") && (
@@ -13165,6 +13747,11 @@ const SummaryView = ({
         vat: vatRate,
         includeVat: includeVat,
         vatAmount: vatDetails.vatAmount * product.quantity,
+        coeffKey: prodCoeffKey,
+        isProductPricingRow: true,
+        isKitchenSetRow: isKitchen,
+        productQty: product.quantity,
+        productSavedCoeff: savedProductCoeff,
       });
     }
 
@@ -13335,6 +13922,14 @@ const SummaryView = ({
       (!configToUse.prices?.[service.name] ||
         configToUse.prices?.[service.name] === 0);
 
+    const serviceScalesWithCoeff = Boolean(
+      (isSalonOrDesigner && isFromProd && purchasePrice) ||
+      (service.purchasePrice && !service.price)
+    );
+    const serviceBaseUnit = (isSalonOrDesigner && isFromProd && purchasePrice)
+      ? purchasePrice
+      : (service.purchasePrice || 0);
+
     summaryRows.push({
       type: "service",
       name: service.name,
@@ -13349,6 +13944,9 @@ const SummaryView = ({
       isManual: isManualService,
       rawPrice: purchasePrice,
       isFromProduction: isFromProd,
+      coeffKey: serviceScalesWithCoeff ? "services" : null,
+      serviceQty: service.quantity || 1,
+      serviceBaseUnit: serviceScalesWithCoeff ? serviceBaseUnit : undefined,
     });
   });
 
@@ -13394,6 +13992,10 @@ const SummaryView = ({
       total: assemblyFee,
       coef: 1,
       isMinApplied: isMinAssemblyApplied,
+      coeffKey: null,
+      isAssemblyBaseRow: true,
+      assemblyEffectivePct: effectiveAssemblyPercentage,
+      assemblyMinFee: effectiveMinAssembly,
     });
     totalCost += assemblyFee;
 
@@ -13609,13 +14211,15 @@ const SummaryView = ({
         }
         if (applies) {
           if (promo.discountNeedMarkup) {
-            row.displayTotal = (row.displayTotal || row.total) * (1 + P / 100);
-            row.discountSum = (row.discountSum || 0) + (row.total * P / 100);
-            row.netPaid = row.total;
+            const markupVal = (row.total || 0) * (P / 100);
+            row.displayTotal = (row.displayTotal ?? row.total) + markupVal;
+            row.discountSum = (row.discountSum || 0) + markupVal;
+            row.netPaid = row.netPaid ?? row.total;
           } else {
-            row.displayTotal = row.displayTotal || row.total;
-            row.discountSum = (row.discountSum || 0) + (row.total * P / 100);
-            row.netPaid = (row.netPaid || row.total) - (row.total * P / 100);
+            const discVal = (row.total || 0) * (P / 100);
+            row.displayTotal = row.displayTotal ?? row.total;
+            row.discountSum = (row.discountSum || 0) + discVal;
+            row.netPaid = Math.max(0, (row.netPaid ?? row.total) - discVal);
           }
           row.promoApplied = promo.name;
         }
@@ -13655,6 +14259,7 @@ const SummaryView = ({
             row.displayTotal = row.total;
             row.discountSum = row.total - (singleCustomPrice * rowQty);
             row.netPaid = singleCustomPrice * rowQty;
+            row.isFixedPromoNetPaid = true;
             row.promoApplied = promo.name;
           }
         }
@@ -13678,6 +14283,7 @@ const SummaryView = ({
               row.displayTotal = row.total;
               row.discountSum = row.total - (singleCustomPrice * rowQty);
               row.netPaid = singleCustomPrice * rowQty;
+              row.isFixedPromoNetPaid = true;
               row.promoApplied = promo.name;
             }
           }
@@ -13705,13 +14311,15 @@ const SummaryView = ({
         const P = promo.bundleDiscountPercent || promo.discountPercent || 0;
         summaryRows.forEach(row => {
           if (promo.discountNeedMarkup) {
-            row.displayTotal = (row.displayTotal || row.total) * (1 + P / 100);
-            row.discountSum = (row.discountSum || 0) + (row.total * P / 100);
-            row.netPaid = row.total;
+            const markupVal = (row.total || 0) * (P / 100);
+            row.displayTotal = (row.displayTotal ?? row.total) + markupVal;
+            row.discountSum = (row.discountSum || 0) + markupVal;
+            row.netPaid = row.netPaid ?? row.total;
           } else {
-            row.displayTotal = row.displayTotal || row.total;
-            row.discountSum = (row.discountSum || 0) + (row.total * P / 100);
-            row.netPaid = (row.netPaid || row.total) - (row.total * P / 100);
+            const discVal = (row.total || 0) * (P / 100);
+            row.displayTotal = row.displayTotal ?? row.total;
+            row.discountSum = (row.discountSum || 0) + discVal;
+            row.netPaid = Math.max(0, (row.netPaid ?? row.total) - discVal);
           }
           row.promoApplied = promo.name;
         });
@@ -13722,6 +14330,7 @@ const SummaryView = ({
   totalPromoDiscount = summaryRows.reduce((sum, r) => sum + (r.discountSum || 0), 0);
   totalPromoCashback = summaryRows.reduce((sum, r) => sum + (r.cashbackSum || 0), 0);
 
+  const totalDisplayCost = summaryRows.reduce((sum, r) => sum + (r.displayTotal !== undefined ? r.displayTotal : r.total), 0);
   let promotionAdjustedTotal = summaryRows.reduce((sum, r) => sum + (r.netPaid !== undefined ? r.netPaid : r.total), 0) + totalPromoMarkup;
 
   const materialsSubtotalValue = summaryRows
@@ -13808,10 +14417,14 @@ const SummaryView = ({
     });
   };
 
-  const currentChecklist =
+  const activeChecklistType: FurnitureType = (
     furnitureType && furnitureType in FURNITURE_CHECKLISTS
-      ? FURNITURE_CHECKLISTS[furnitureType as FurnitureType]
-      : null;
+      ? furnitureType
+      : isModularProgram
+        ? "Кухня"
+        : "Кухня"
+  ) as FurnitureType;
+  const currentChecklist = FURNITURE_CHECKLISTS[activeChecklistType];
 
   const finalTotal = allDataEntered ? Math.round(promotionAdjustedTotal) : 0;
 
@@ -14057,15 +14670,13 @@ const SummaryView = ({
         </h2>
 
         <div className="flex items-center gap-3">
-          {currentChecklist && (
-            <button
-              onClick={() => setShowChecklistWindow(true)}
-              className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-blue-500 to-indigo-500 text-white rounded-xl shadow-md hover:shadow-lg transition-all transform hover:-translate-y-0.5"
-            >
-              <ClipboardList className="w-4 h-4" />
-              <span className="font-bold text-sm">Чек-лист</span>
-            </button>
-          )}
+          <button
+            onClick={() => setShowChecklistWindow(true)}
+            className="flex items-center gap-2 px-4 py-2 bg-gradient-to-r from-blue-500 to-indigo-500 text-white rounded-xl shadow-md hover:shadow-lg transition-all transform hover:-translate-y-0.5 cursor-pointer"
+          >
+            <ClipboardList className="w-4 h-4" />
+            <span className="font-bold text-sm">Чек-лист</span>
+          </button>
 
           <label className="text-sm font-bold text-gray-500 ml-4">
             Тип мебели:
@@ -14091,10 +14702,10 @@ const SummaryView = ({
         </div>
       </div>
 
-      {currentChecklist && !showChecklistWindow && (
+      {!showChecklistWindow && (
         <button
           onClick={() => setShowChecklistWindow(true)}
-          className="fixed right-6 bottom-24 z-50 flex items-center justify-center p-3 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-full shadow-lg shadow-blue-500/30 hover:shadow-xl hover:-translate-y-1 transition-all duration-300 animate-in slide-in-from-right-8 group"
+          className="fixed right-6 bottom-24 z-50 flex items-center justify-center p-3 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-full shadow-lg shadow-blue-500/30 hover:shadow-xl hover:-translate-y-1 transition-all duration-300 animate-in slide-in-from-right-8 group cursor-pointer"
         >
           <ClipboardList className="w-6 h-6 flex-shrink-0" />
           <span className="font-bold text-sm transition-all duration-300 overflow-hidden max-w-0 group-hover:max-w-[150px] group-hover:ml-2 opacity-0 group-hover:opacity-100 whitespace-nowrap">
@@ -14107,7 +14718,7 @@ const SummaryView = ({
         </button>
       )}
 
-      {showChecklistWindow && currentChecklist && (
+      {showChecklistWindow && (
         <div
           className="fixed inset-0 z-[100] flex items-center justify-end p-4 sm:p-6 pb-20 sm:pb-6 bg-black/20 backdrop-blur-sm pointer-events-auto"
           onClick={(e) =>
@@ -14124,16 +14735,38 @@ const SummaryView = ({
                   <h3 className="font-bold text-gray-900 leading-tight">
                     Чек-лист продаж
                   </h3>
-                  <p className="text-xs text-gray-500">{furnitureType}</p>
+                  <p className="text-xs text-gray-500">
+                    {furnitureType || `Предпросмотр: ${activeChecklistType}`}
+                  </p>
                 </div>
               </div>
               <button
                 onClick={() => setShowChecklistWindow(false)}
-                className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition-colors"
+                className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {!isModularProgram && (
+              <div className="px-5 py-3 bg-slate-50 border-b border-gray-100">
+                <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500 mb-1.5">
+                  Тип мебели
+                </label>
+                <select
+                  value={furnitureType}
+                  onChange={(e) => setFurnitureType(e.target.value)}
+                  className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <option value="">Кухня (по умолчанию)</option>
+                  {Object.keys(FURNITURE_CHECKLISTS).map((type) => (
+                    <option key={type} value={type}>
+                      {type}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div className="flex-1 overflow-y-auto p-5 pb-10 space-y-6">
               <p className="text-sm text-gray-500 mb-2">
@@ -14144,8 +14777,8 @@ const SummaryView = ({
                 <div key={gIdx} className="space-y-2">
                   <div className="h-px w-full bg-gradient-to-r from-gray-200 to-transparent mb-3" />
                   {group.items.map((item, idx) => {
-                    const isRefused =
-                      checklistRefused[`${furnitureType}_${item}`];
+                    const refuseKey = `${activeChecklistType}_${item}`;
+                    const isRefused = checklistRefused[refuseKey];
                     const isPresent = isItemPresent(item);
 
                     return (
@@ -14193,12 +14826,15 @@ const SummaryView = ({
 
                         {!isPresent && !isRefused && (
                           <button
-                            onClick={() =>
+                            onClick={() => {
+                              if (!furnitureType) {
+                                setFurnitureType(activeChecklistType);
+                              }
                               setChecklistRefused((prev) => ({
                                 ...prev,
-                                [`${furnitureType}_${item}`]: true,
-                              }))
-                            }
+                                [refuseKey]: true,
+                              }));
+                            }}
                             className="opacity-0 group-hover:opacity-100 ml-2 px-2 py-1 text-[10px] font-bold tracking-wider uppercase bg-gray-100 hover:bg-red-50 text-gray-500 hover:text-red-600 rounded flex-shrink-0 transition-all"
                             title="Клиенту не надо"
                           >
@@ -14210,7 +14846,7 @@ const SummaryView = ({
                           <button
                             onClick={() => {
                               const newRefused = { ...checklistRefused };
-                              delete newRefused[`${furnitureType}_${item}`];
+                              delete newRefused[refuseKey];
                               setChecklistRefused(newRefused);
                             }}
                             className="opacity-0 group-hover:opacity-100 ml-2 px-2 py-1 text-[10px] font-bold tracking-wider uppercase text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded flex-shrink-0 transition-all"
@@ -14481,79 +15117,226 @@ const SummaryView = ({
       )}
 
       {currentCoefficients && (() => {
-        const recalculateSummaryTotal = (rows: any[], targetCoeffs: any, sourceCoeffs: any): number => {
-          if (!rows || rows.length === 0 || !targetCoeffs) return 0;
-          const tgtNorm = normalizeCoefficients(targetCoeffs, customerType);
-          const srcNorm = normalizeCoefficients(sourceCoeffs, customerType);
-          let sum = 0;
-          rows.forEach((row) => {
-            let srcCoef = row.coef || 1;
-            let tgtCoef = 1;
-
-            const rowName = (row.name || '').toUpperCase();
-            const rowSub = (row.sub || '').toUpperCase();
-
-            if (row.type === 'material') {
-              if (rowName.includes('ХДФ') || rowName.includes('ДВП') || rowSub.includes('ХДФ') || rowSub.includes('ДВП') || rowSub.includes('ЗАДНЯЯ')) {
-                tgtCoef = tgtNorm.hdf ?? targetCoeffs.hdf ?? 1;
-                srcCoef = srcNorm.hdf ?? sourceCoeffs?.hdf ?? row.coef ?? 1;
-              } else if (rowName.includes('МЕТИЗ') || rowSub.includes('МЕТИЗ')) {
-                tgtCoef = tgtNorm.hardware ?? targetCoeffs.hardware ?? 1;
-                srcCoef = srcNorm.hardware ?? sourceCoeffs?.hardware ?? row.coef ?? 1;
-              } else {
-                tgtCoef = tgtNorm.ldsp ?? targetCoeffs.ldsp ?? 1;
-                srcCoef = srcNorm.ldsp ?? sourceCoeffs?.ldsp ?? row.coef ?? 1;
-              }
-            } else if (row.type === 'edge' || row.type === 'product_edge') {
-              tgtCoef = tgtNorm.edge ?? targetCoeffs.edge ?? 1;
-              srcCoef = srcNorm.edge ?? sourceCoeffs?.edge ?? row.coef ?? 1;
-            } else if (row.type === 'hardware' || row.type === 'product') {
-              const cat = row.category || row.rawProduct?.category || row.sub;
-              const rawCat = cat && cat.startsWith('cat_') ? cat.replace('cat_', '') : cat;
-              tgtCoef = tgtNorm.products?.[rawCat] ?? tgtNorm.products?.[cat] ?? targetCoeffs.products?.[rawCat] ?? targetCoeffs.products?.[cat] ?? tgtNorm.hardware ?? targetCoeffs.hardware ?? 1;
-              srcCoef = srcNorm.products?.[rawCat] ?? srcNorm.products?.[cat] ?? sourceCoeffs?.products?.[rawCat] ?? sourceCoeffs?.products?.[cat] ?? row.coef ?? srcNorm.hardware ?? sourceCoeffs?.hardware ?? 1;
-            } else if (row.type === 'facade') {
-              const isSheet = row.facadeType === 'sheet' || rowName.includes('ПЛИТН') || rowSub.includes('ПЛИТН');
-              tgtCoef = isSheet ? (tgtNorm.facadeSheet ?? targetCoeffs.facadeSheet ?? 1) : (tgtNorm.facadeCustom ?? targetCoeffs.facadeCustom ?? 1);
-              srcCoef = isSheet ? (srcNorm.facadeSheet ?? sourceCoeffs?.facadeSheet ?? row.coef ?? 1) : (srcNorm.facadeCustom ?? sourceCoeffs?.facadeCustom ?? row.coef ?? 1);
-            } else if (row.type === 'service') {
-              tgtCoef = tgtNorm.services ?? targetCoeffs.services ?? 1;
-              srcCoef = srcNorm.services ?? sourceCoeffs?.services ?? row.coef ?? 1;
-            } else {
-              tgtCoef = row.coef || 1;
-              srcCoef = row.coef || 1;
-            }
-
-            const rowBaseTotal = row.netPaid !== undefined ? row.netPaid : (row.total || 0);
-            if (srcCoef > 0 && tgtCoef > 0 && Math.abs(tgtCoef - srcCoef) > 0.001) {
-              sum += Math.round(rowBaseTotal * (tgtCoef / srcCoef));
-            } else {
-              sum += rowBaseTotal;
-            }
-          });
-          return sum;
-        };
-
         const savedSnapshotToUse = loadedProjectCoefficientsSnapshot || {
           savedAt: new Date().toISOString(),
           coefficients: currentCoefficients,
           resolvedCoefficients: currentCoefficients,
           customerType: customerType,
         };
-        const savedCoeffsForCalc = savedSnapshotToUse.resolvedCoefficients || savedSnapshotToUse.coefficients;
 
-        const savedTotalCalculated = selectedProjectCoefficientsMode === 'saved'
-          ? finalTotal
-          : (savedCoeffsForCalc && currentCoefficients ? recalculateSummaryTotal(summaryRows, savedCoeffsForCalc, currentCoefficients) : finalTotal);
+        // Resolve the saved coefficients object in the exact same shape as activeProjectCoefficients
+        const buildResolvedCoeffsObj = (snapshot: any) => {
+          if (!snapshot) return currentCoefficients;
+          if (snapshot.resolvedCoefficients) return snapshot.resolvedCoefficients;
+          if (snapshot.coefficients) {
+            const snapCust = snapshot.customerType || customerType;
+            const norm = normalizeCoefficients(snapshot.coefficients, snapCust);
+            return {
+              ...currentCoefficients,
+              ldsp: norm.ldsp ?? currentCoefficients.ldsp,
+              hdf: norm.hdf ?? currentCoefficients.hdf,
+              edge: norm.edge ?? currentCoefficients.edge,
+              facadeSheet: norm.facadeSheet ?? currentCoefficients.facadeSheet,
+              facadeCustom: norm.facadeCustom ?? currentCoefficients.facadeCustom,
+              hardware: norm.hardware ?? currentCoefficients.hardware,
+              services: norm.services ?? currentCoefficients.services,
+              products: {
+                ...(currentCoefficients.products || {}),
+                ...(norm.products || {}),
+              },
+            };
+          }
+          return currentCoefficients;
+        };
 
-        const currentTotalCalculated = selectedProjectCoefficientsMode === 'current'
-          ? finalTotal
-          : (savedCoeffsForCalc && currentCoefficients ? recalculateSummaryTotal(summaryRows, currentCoefficients, savedCoeffsForCalc) : finalTotal);
+        const savedResolvedCoeffs = buildResolvedCoeffsObj(savedSnapshotToUse);
+
+        // Mirrors App's resolveBrandCoefficient identically for any target coefficient set
+        const makeBrandCoeffResolver = (coeffsObj: any) => (categoryId: string, brand: string): number => {
+          const role: "retail" | "wholesale" | "designer" =
+            customerType === "retail"
+              ? "retail"
+              : customerType === "designer"
+                ? "designer"
+                : "wholesale";
+
+          const rawCat = categoryId.startsWith("cat_") ? categoryId.replace("cat_", "") : categoryId;
+          const baseMarkup =
+            coeffsObj?.products?.[rawCat] ??
+            (isDryerCategory(rawCat)
+              ? coeffsObj?.products?.["Посудосушитель"] ??
+                coeffsObj?.products?.["Посудосушители"]
+              : undefined) ??
+            coeffsObj?.[rawCat] ??
+            1.5;
+
+          if (ownProductionConfig?.brandCoefficients) {
+            const match = ownProductionConfig.brandCoefficients.find(
+              (bc: any) =>
+                bc.categoryId === categoryId &&
+                (brand || "").toLowerCase().includes((bc.brand || "").toLowerCase()),
+            );
+            if (match) {
+              if (
+                customerType === "wholesale" &&
+                (companyData?.type === "Мебельное производство" ||
+                  companyData?.type === "Производство" ||
+                  (typeof companyData?.type === "string" && companyData.type.toLowerCase().includes("производств")))
+              ) {
+                if (selectedSalonId && match.salonCoeffs?.[selectedSalonId]) {
+                  return match.salonCoeffs[selectedSalonId];
+                }
+                return match.standardSalon;
+              }
+              return match[role];
+            }
+          }
+
+          return baseMarkup;
+        };
+
+        // Exact, mode-invariant total calculation matching SummaryView's real engine ruble-for-ruble
+        const computeExactProjectTotal = (
+          rows: any[],
+          targetCoeffs: any,
+          targetMode: 'saved' | 'current'
+        ): number => {
+          if (!allDataEntered || !rows || rows.length === 0) return 0;
+          const targetResolver = makeBrandCoeffResolver(targetCoeffs);
+
+          const computedRowTotals: number[] = rows.map((row) => {
+            if (row.isAssemblyBaseRow) {
+              return 0; // Computed in second pass from recalculated productsSubtotal
+            }
+
+            if (row.isProductPricingRow && row.rawProduct) {
+              const product = row.rawProduct;
+              const qty = row.productQty ?? (parseFloat(row.qty) || 1);
+              const targetCoeff = getProductCoefficient(
+                product,
+                customerType,
+                targetResolver,
+                targetCoeffs,
+                manufacturerCoefficients,
+                productionFormat
+              );
+              const savedProdCoeff = row.productSavedCoeff ?? 1;
+              const unitDisplayPrice = row.isKitchenSetRow
+                ? calculateKitchenTotalPrice(
+                    product,
+                    catalogProducts,
+                    customerType,
+                    targetResolver,
+                    targetCoeffs,
+                    manufacturerCoefficients,
+                    productionFormat
+                  )
+                : (product.purchasePrice
+                    ? Math.round(product.purchasePrice * targetCoeff)
+                    : (targetMode === 'current' &&
+                        savedProdCoeff > 0 &&
+                        targetCoeff > 0 &&
+                        Math.abs(targetCoeff - savedProdCoeff) > 0.001)
+                      ? Math.round((product.price || 0) * (targetCoeff / savedProdCoeff))
+                      : (product.price || 0));
+
+              const vatRate = row.vat ?? product.vatRate ?? product.vat ?? 0;
+              const includeVat = row.includeVat ?? product.includeVat ?? true;
+              const vatDetails = calculateVatDetails(unitDisplayPrice, vatRate, includeVat);
+              return vatDetails.finalPrice * qty;
+            }
+
+            if (row.coeffKey === "services" && row.serviceBaseUnit !== undefined) {
+              const svcCoef = targetResolver("services", "");
+              const svcQty = row.serviceQty ?? 1;
+              return Math.round(row.serviceBaseUnit * svcCoef) * svcQty;
+            }
+
+            if (row.coeffKey && row.coeffBaseAmount !== undefined) {
+              const tgtCoef =
+                row.coeffKey === "fasteners"
+                  ? (targetResolver("fasteners", "") || targetResolver("Метизы", "") || 1.5)
+                  : targetResolver(row.coeffKey, row.coeffBrand || "");
+              return Math.round(row.coeffBaseAmount * tgtCoef);
+            }
+
+            return row.total || 0;
+          });
+
+          // Second pass: recalculate Base Assembly Fee from recalculated non-service subtotal
+          const recalculatedProductsSubtotal = rows.reduce((sum, row, idx) => {
+            if (row.type !== "service") return sum + computedRowTotals[idx];
+            return sum;
+          }, 0);
+
+          rows.forEach((row, idx) => {
+            if (row.isAssemblyBaseRow) {
+              const pct = row.assemblyEffectivePct ?? 0;
+              const minFee = row.assemblyMinFee ?? 0;
+              let fee = Math.round(recalculatedProductsSubtotal * (pct / 100));
+              if (minFee > 0 && fee < minFee) fee = minFee;
+              computedRowTotals[idx] = fee;
+            }
+          });
+
+          // Third pass: apply active promotion adjustments identically
+          const totalWithPromos = rows.reduce((sum, row, idx) => {
+            const newTotal = computedRowTotals[idx];
+            if (row.isFixedPromoNetPaid && row.netPaid !== undefined) {
+              return sum + row.netPaid;
+            }
+            if (row.total > 0 && row.netPaid !== undefined && Math.abs(row.netPaid - row.total) > 0.001) {
+              return sum + newTotal * (row.netPaid / row.total);
+            }
+            return sum + newTotal;
+          }, 0) + totalPromoMarkup;
+
+          return Math.round(totalWithPromos);
+        };
+
+        // Collect ONLY coefficient categories actually present in this project
+        const usedCoeffKeys = new Set<string>();
+        summaryRows.forEach((row) => {
+          if (!row.coeffKey) return;
+          if (row.coeffKey === "kitchen_set" && row.rawProduct) {
+            const kp = row.rawProduct;
+            (kp.kitchenModules || []).forEach((km: any) => {
+              const mod = (catalogProducts || []).find((cp: any) => String(cp.id) === String(km.id));
+              if (mod?.category) usedCoeffKeys.add(`cat_${mod.category}`);
+            });
+            (kp.kitchenHardware || []).forEach((hw: any) => {
+              const p = (catalogProducts || []).find((cp: any) => String(cp.id) === String(hw.productId));
+              usedCoeffKeys.add(p?.category ? `cat_${p.category}` : "hardware");
+            });
+            (kp.kitchenCountertops || []).forEach((ct: any) => {
+              const p = (catalogProducts || []).find((cp: any) => String(cp.id) === String(ct.productId));
+              usedCoeffKeys.add(p?.category ? `cat_${p.category}` : "cat_Столешницы и стеновые");
+            });
+            (kp.kitchenFacades || []).forEach((fac: any) => {
+              if (fac?.category) usedCoeffKeys.add(`cat_${fac.category}`);
+            });
+            return;
+          }
+          if ((row.total || 0) > 0 || (row.coeffBaseAmount || 0) > 0) {
+            usedCoeffKeys.add(row.coeffKey);
+          }
+        });
+
+        const savedTotalCalculated =
+          selectedProjectCoefficientsMode === 'saved'
+            ? finalTotal
+            : computeExactProjectTotal(summaryRows, savedResolvedCoeffs, 'saved');
+
+        const currentTotalCalculated =
+          selectedProjectCoefficientsMode === 'current'
+            ? finalTotal
+            : computeExactProjectTotal(summaryRows, currentCoefficients, 'current');
 
         return (
           <CoefficientDiffBanner
             savedSnapshot={savedSnapshotToUse}
             currentCoefficients={currentCoefficients}
+            usedCategoryKeys={Array.from(usedCoeffKeys)}
             activeMode={selectedProjectCoefficientsMode}
             savedTotal={savedTotalCalculated}
             currentTotal={currentTotalCalculated}
@@ -15086,10 +15869,10 @@ const SummaryView = ({
                         <span className="text-[11px] font-bold text-indigo-600">
                           Учтено в ЛДСП
                         </span>
-                      ) : row.displayTotal !== row.total ? (
+                      ) : Math.round(row.displayTotal ?? row.total) !== Math.round(row.netPaid ?? row.total) ? (
                         <div className="flex flex-col items-end">
-                          <span className="text-xs line-through text-gray-400 font-normal">{(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
-                          <span className="text-sm font-extrabold text-indigo-600">{(row.netPaid ?? row.total).toLocaleString()} ₽</span>
+                          <span className="text-xs line-through text-gray-400 font-normal">{Math.round(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
+                          <span className="text-sm font-extrabold text-indigo-600">{Math.round(row.netPaid ?? row.total).toLocaleString()} ₽</span>
                           {row.promoApplied && (
                             <span className="text-[9px] text-white bg-indigo-600 px-1.5 py-0.5 rounded font-black uppercase tracking-wider mt-1">{row.promoApplied}</span>
                           )}
@@ -15370,10 +16153,10 @@ const SummaryView = ({
                           {(row.price ?? 0).toLocaleString()} ₽
                         </td>
                         <td className="px-3 sm:px-4 py-2 text-right font-bold text-gray-900 whitespace-nowrap">
-                          {row.displayTotal !== row.total ? (
+                          {Math.round(row.displayTotal ?? row.total) !== Math.round(row.netPaid ?? row.total) ? (
                             <div className="flex flex-col items-end">
-                              <span className="text-xs line-through text-gray-400 font-normal">{(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
-                              <span className="text-sm font-extrabold text-indigo-600">{(row.netPaid ?? row.total).toLocaleString()} ₽</span>
+                              <span className="text-xs line-through text-gray-400 font-normal">{Math.round(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
+                              <span className="text-sm font-extrabold text-indigo-600">{Math.round(row.netPaid ?? row.total).toLocaleString()} ₽</span>
                               {row.promoApplied && (
                                 <span className="text-[9px] text-white bg-indigo-600 px-1.5 py-0.5 rounded font-black uppercase tracking-wider mt-1">{row.promoApplied}</span>
                               )}
@@ -15630,10 +16413,10 @@ const SummaryView = ({
                         )}
                       </td>
                       <td className="px-3 sm:px-4 py-2 text-right font-bold text-green-600 whitespace-nowrap">
-                        {row.displayTotal !== row.total ? (
+                        {Math.round(row.displayTotal ?? row.total) !== Math.round(row.netPaid ?? row.total) ? (
                           <div className="flex flex-col items-end">
-                            <span className="text-xs line-through text-gray-400 font-normal">{(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
-                            <span className="text-sm font-extrabold text-indigo-600">{(row.netPaid ?? row.total).toLocaleString()} ₽</span>
+                            <span className="text-xs line-through text-gray-400 font-normal">{Math.round(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
+                            <span className="text-sm font-extrabold text-indigo-600">{Math.round(row.netPaid ?? row.total).toLocaleString()} ₽</span>
                             {row.promoApplied && (
                               <span className="text-[9px] text-white bg-indigo-600 px-1.5 py-0.5 rounded font-black uppercase tracking-wider mt-1">{row.promoApplied}</span>
                             )}
@@ -15677,25 +16460,27 @@ const SummaryView = ({
               >
                 {(totalPromoDiscount > 0 || totalPromoCashback > 0 || totalPromoMarkup > 0) ? (
                   <div className="flex flex-col items-end space-y-1">
-                    <span className="text-sm line-through text-gray-400 font-bold">
-                      {Math.round(totalCost).toLocaleString()} ₽
-                    </span>
+                    {Math.round(totalDisplayCost + totalPromoMarkup) > finalTotal && (
+                      <span className="text-sm line-through text-gray-400 font-bold">
+                        {Math.round(totalDisplayCost + totalPromoMarkup).toLocaleString()} ₽
+                      </span>
+                    )}
                     <span className="text-2xl font-black text-blue-600">
                       {finalTotal > 0 ? `${(finalTotal ?? 0).toLocaleString()} ₽` : "0 ₽"}
                     </span>
                     {totalPromoDiscount > 0 && (
                       <span className="text-xs font-bold text-indigo-600 bg-indigo-50 px-2 py-1 rounded">
-                        Скидка: -{totalPromoDiscount.toLocaleString()} ₽
+                        Скидка: -{Math.round(totalPromoDiscount).toLocaleString()} ₽
                       </span>
                     )}
                     {totalPromoCashback > 0 && (
                       <span className="text-xs font-bold text-emerald-600 bg-emerald-50 px-2 py-1 rounded">
-                        Кэшбек: +{totalPromoCashback.toLocaleString()} ₽
+                        Кэшбек: +{Math.round(totalPromoCashback).toLocaleString()} ₽
                       </span>
                     )}
                     {totalPromoMarkup > 0 && (
                       <span className="text-xs font-bold text-amber-600 bg-amber-50 px-2 py-1 rounded">
-                        Наценка по условиям: +{totalPromoMarkup.toLocaleString()} ₽
+                        Наценка по условиям: +{Math.round(totalPromoMarkup).toLocaleString()} ₽
                       </span>
                     )}
                   </div>
@@ -15753,13 +16538,16 @@ const SummaryView = ({
               );
             })()}
             <button
-              onClick={() => {
+              onClick={async () => {
                 if (onSaveProject) {
-                  onSaveProject(currentProjectName || "Новый проект");
+                  await (onSaveProject as any)(currentProjectName || "Новый проект", false, {
+                    currentProjectTotal: finalTotal,
+                    currentSummaryRows: summaryRows,
+                  });
                 }
                 setActiveTab(b24Context?.isBitrix24 ? "b24_dashboard" : "projects");
               }}
-              className="flex items-center gap-2 px-6 py-4 bg-white border border-gray-200 text-gray-700 rounded-2xl font-bold shadow-sm hover:bg-gray-50 hover:border-gray-300 hover:scale-[1.02] transition-all"
+              className="flex items-center gap-2 px-6 py-4 bg-white border border-gray-200 text-gray-700 rounded-2xl font-bold shadow-sm hover:bg-gray-50 hover:border-gray-300 hover:scale-[1.02] transition-all cursor-pointer"
             >
               <FolderOpen className="w-5 h-5 text-blue-600" />
               Сохранить проект
@@ -17450,6 +18238,7 @@ const SettingsView = ({
   setB24LinkPassword,
   isLinkingB24Account,
   linkExistingWebAccount,
+  isConstructor3DAllowed,
 }: {
   b24EmailInput?: string;
   setB24EmailInput?: (val: string) => void;
@@ -17565,16 +18354,21 @@ const SettingsView = ({
   userData?: any;
   setUserData?: any;
   onLogout?: () => void;
+  isConstructor3DAllowed?: boolean;
 }) => {
   const isProcurementAllowed = companyData?.procurementAllowed !== undefined ? !!companyData.procurementAllowed : !!companyData?.procurementEnabled;
   const isErpActive = (companyData?.erpAllowed !== undefined ? !!companyData.erpAllowed : !!companyData?.erpEnabled);
+  const canUseConstructor3D = Boolean(isConstructor3DAllowed ?? (companyData?.id === "e5om9lzxh"));
   const [newCategory, setNewCategory] = useState("");
   const [activeSubTab, setActiveSubTabState] = useState<
-    "general" | "services" | "production" | "erp" | "account" | "facades" | "bitrix24" | "promotions" | "suppliers" | "specification" | "landing" | "catalog" | "mapping"
+    "general" | "services" | "production" | "erp" | "account" | "facades" | "bitrix24" | "promotions" | "suppliers" | "specification" | "landing" | "catalog" | "mapping" | "constructor3d"
   >(() => {
     try {
       const saved = localStorage.getItem("meb_settings_subtab");
-      const allowed = ["general", "services", "production", "erp", "account", "facades", "bitrix24", "promotions", "suppliers", "specification", "landing", "catalog", "mapping"];
+      const allowed = [
+        "general", "services", "production", "erp", "account", "facades", "bitrix24", "promotions", "suppliers", "specification", "landing", "catalog", "mapping",
+        ...(canUseConstructor3D ? ["constructor3d"] : []),
+      ];
       if (saved && allowed.includes(saved)) return saved as any;
     } catch (_) {}
     return "general";
@@ -17715,7 +18509,12 @@ const SettingsView = ({
     }
   }, [assemblyIncludes]);
 
-  // Auto-save settings on change (skip initial mount so opening Settings never fires a blind overwrite)
+  // Auto-save settings on change via latest callback ref (prevents stale closures)
+  const latestOnSaveSettingsRef = useRef(onSaveSettings);
+  useEffect(() => {
+    latestOnSaveSettingsRef.current = onSaveSettings;
+  }, [onSaveSettings]);
+
   const hasMountedSettingsAutoSaveRef = useRef(false);
   useEffect(() => {
     if (!hasMountedSettingsAutoSaveRef.current) {
@@ -17723,8 +18522,8 @@ const SettingsView = ({
       return;
     }
     const timer = setTimeout(() => {
-      onSaveSettings(true);
-    }, 2000);
+      latestOnSaveSettingsRef.current(true);
+    }, 1500);
     return () => clearTimeout(timer);
   }, [
     companyData,
@@ -18063,7 +18862,7 @@ const SettingsView = ({
           { id: "bitrix24", label: "Bitrix24", icon: Link },
           { id: "suppliers", label: "Поставщики", icon: Database },
           { id: "mapping", label: "Соответствие учета", icon: ArrowLeftRight },
-          { id: "constructor3d", label: "3D Конструктор и Виджет", icon: Box },
+          ...(canUseConstructor3D ? [{ id: "constructor3d", label: "3D Конструктор и Виджет", icon: Box }] : []),
           { id: "specification", label: "Настройки спецификаций и КП", icon: ClipboardList },
           { id: "account", label: "Профиль и сессии", icon: User },
         ].map((tab) => (
@@ -18084,10 +18883,11 @@ const SettingsView = ({
       </div>
 
       <div className="bg-white rounded-3xl border border-gray-100 shadow-sm p-8 space-y-12">
-        {activeSubTab === "constructor3d" && (
+        {activeSubTab === "constructor3d" && canUseConstructor3D && (
           <Constructor3DSettingsTab
             companyData={companyData}
             setCompanyData={setCompanyData}
+            catalogProducts={catalogProducts}
             onSaveSettings={onSaveSettings}
             showAlert={showAlert}
           />
@@ -18157,6 +18957,7 @@ const SettingsView = ({
                       categories: companyData?.readyMadeConfig?.categories || ["Кухни", "Шкафы", "Прихожие", "Столы", "Комоды"]
                     };
                     setCompanyData((prev: any) => ({ ...prev, readyMadeConfig: updated }));
+                    onSaveSettings(true, { readyMadeConfig: updated });
                   }}
                   className="w-5 h-5 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
                 />
@@ -18184,14 +18985,13 @@ const SettingsView = ({
                            const newDisabled = isDisabled
                              ? currentDisabled.filter((c: string) => c !== cat)
                              : [...currentDisabled, cat];
-                           setCompanyData((prev: any) => ({
-                             ...prev,
-                             readyMadeConfig: {
-                               ...(prev.readyMadeConfig || { enabled: true }),
-                               categories: prev.readyMadeConfig?.categories || ["Кухни", "Шкафы", "Прихожие", "Столы", "Комоды"],
-                               disabledCategories: newDisabled
-                             }
-                           }));
+                           const updated = {
+                             ...(companyData?.readyMadeConfig || { enabled: true }),
+                             categories: companyData?.readyMadeConfig?.categories || ["Кухни", "Шкафы", "Прихожие", "Столы", "Комоды"],
+                             disabledCategories: newDisabled,
+                           };
+                           setCompanyData((prev: any) => ({ ...prev, readyMadeConfig: updated }));
+                           onSaveSettings(true, { readyMadeConfig: updated });
                          }}
                        >
                          {isDisabled ? "Неактивна" : "Активна"}
@@ -18214,13 +19014,12 @@ const SettingsView = ({
                         if (val) {
                           const currentCats = companyData?.readyMadeConfig?.categories || ["Кухни", "Шкафы", "Прихожие", "Столы", "Комоды"];
                           if (!currentCats.includes(val)) {
-                            setCompanyData((prev: any) => ({
-                              ...prev,
-                              readyMadeConfig: {
-                                ...(prev.readyMadeConfig || { enabled: true }),
-                                categories: [...currentCats, val]
-                              }
-                            }));
+                            const updated = {
+                              ...(companyData?.readyMadeConfig || { enabled: true }),
+                              categories: [...currentCats, val],
+                            };
+                            setCompanyData((prev: any) => ({ ...prev, readyMadeConfig: updated }));
+                            onSaveSettings(true, { readyMadeConfig: updated });
                             (document.getElementById('newReadyMadeCategoryInput') as HTMLInputElement).value = '';
                           }
                         }
@@ -18234,13 +19033,12 @@ const SettingsView = ({
                       if (val) {
                         const currentCats = companyData?.readyMadeConfig?.categories || ["Кухни", "Шкафы", "Прихожие", "Столы", "Комоды"];
                         if (!currentCats.includes(val)) {
-                          setCompanyData((prev: any) => ({
-                            ...prev,
-                            readyMadeConfig: {
-                              ...(prev.readyMadeConfig || { enabled: true }),
-                              categories: [...currentCats, val]
-                            }
-                          }));
+                          const updated = {
+                            ...(companyData?.readyMadeConfig || { enabled: true }),
+                            categories: [...currentCats, val],
+                          };
+                          setCompanyData((prev: any) => ({ ...prev, readyMadeConfig: updated }));
+                          onSaveSettings(true, { readyMadeConfig: updated });
                           (document.getElementById('newReadyMadeCategoryInput') as HTMLInputElement).value = '';
                         }
                       }
@@ -25838,10 +26636,18 @@ const ProductsView = ({
   onHideProduct,
   onRestoreProduct,
   modalOnly = false,
+  categorySchemas = {},
+  onSaveCategoryWithSchema,
 }: {
   isTabActive?: boolean;
   ownProductionConfig?: OwnProductionConfig;
   modalOnly?: boolean;
+  categorySchemas?: CategorySchemasMap;
+  onSaveCategoryWithSchema?: (payload: {
+    oldName?: string | null;
+    name: string;
+    params: CategoryFilterParam[];
+  }) => Promise<void> | void;
   onAddProduct: (product: any, qty: number) => void;
   catalogProducts: any[];
   productCategories: string[];
@@ -25897,6 +26703,15 @@ const ProductsView = ({
   const [showChecklistWindow, setShowChecklistWindow] = useState(false);
   const [showHiddenOnly, setShowHiddenOnly] = useState(false);
   const [blockingSaleProduct, setBlockingSaleProduct] = useState<any>(null);
+  const [categorySchemaModalState, setCategorySchemaModalState] = useState<{
+    open: boolean;
+    editCategoryName: string | null;
+  }>({ open: false, editCategoryName: null });
+  const [customParamFilters, setCustomParamFilters] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    setCustomParamFilters({});
+  }, [selectedCategory]);
 
   const hiddenProductIds: string[] = useMemo(() => {
     return (companyData?.hiddenProductIds || []).map((id: any) => String(id));
@@ -25982,10 +26797,12 @@ const ProductsView = ({
     ],
   };
 
-  const currentChecklist =
+  const activeChecklistType: FurnitureType = (
     furnitureType && furnitureType in FURNITURE_CHECKLISTS
-      ? FURNITURE_CHECKLISTS[furnitureType as FurnitureType]
-      : null;
+      ? furnitureType
+      : "Кухня"
+  ) as FurnitureType;
+  const currentChecklist = FURNITURE_CHECKLISTS[activeChecklistType];
 
   const [search, setSearch] = useState("");
   const [filterOwnCatalog, setFilterOwnCatalog] = useState(true);
@@ -26543,6 +27360,7 @@ const ProductsView = ({
     fastenerPlinthColor: "",
     fastenerPlinthMaterial: "",
     brand: "",
+    customParams: {} as Record<string, string>,
   });
 
   const isKitchenProduct = newProduct.category === "Кухонные гарнитуры" || newProduct.category === "Кухонный гарнитур";
@@ -26970,6 +27788,7 @@ const ProductsView = ({
       facadeMezzanineProduct: "",
       facadeCaseMaterial: "",
       facadeCaseProduct: "",
+      customParams: {},
     });
     setEditingProduct(null);
     setIsAddingProduct(false);
@@ -27092,6 +27911,7 @@ const ProductsView = ({
       fastenerPlinthMaterial: product.fastenerPlinthMaterial || "",
       brand: product.brand || "",
       variations: product.variations || [],
+      customParams: product.customParams && typeof product.customParams === "object" ? { ...product.customParams } : {},
     });
     if (initialImages.length === 0 && product?.id) {
       loadProductFullImages(product, companyData?.id || companyData?.manufacturerId).then((loadedImgs) => {
@@ -27213,6 +28033,7 @@ const ProductsView = ({
       fastenerPlinthMaterial: product.fastenerPlinthMaterial || "",
       brand: product.brand || "",
       variations: product.variations || [],
+      customParams: product.customParams && typeof product.customParams === "object" ? { ...product.customParams } : {},
     });
     if (initialImages.length === 0 && product?.id) {
       loadProductFullImages(product, companyData?.id || companyData?.manufacturerId).then((loadedImgs) => {
@@ -27469,7 +28290,8 @@ const ProductsView = ({
         checkMatch(p.name) || 
         checkMatch(p.description) || 
         checkMatch(p.article) ||
-        (p.variations && Array.isArray(p.variations) && p.variations.some((v: any) => checkMatch(v.name) || checkMatch(v.article)));
+        (p.variations && Array.isArray(p.variations) && p.variations.some((v: any) => checkMatch(v.name) || checkMatch(v.article))) ||
+        (p.customParams && typeof p.customParams === "object" && Object.values(p.customParams).some((val: any) => checkMatch(String(val || ""))));
       
       let isPromo = false;
       if (promotions && Array.isArray(promotions)) {
@@ -27827,6 +28649,33 @@ const ProductsView = ({
         matchesWtEdge = (p.wtEdge || "") === wtEdgeFilter;
       }
 
+      let matchesCustomParams = true;
+      const activeCustomFilterEntries = Object.entries(customParamFilters).filter(
+        ([, val]) => String(val || "").trim() !== "",
+      );
+      if (activeCustomFilterEntries.length > 0 && selectedCategory) {
+        const schemaParams = categorySchemas?.[selectedCategory] || [];
+        matchesCustomParams = activeCustomFilterEntries.every(([paramId, filterVal]) => {
+          const paramDef = schemaParams.find((sp) => sp.id === paramId);
+          const rawProdVal = paramDef
+            ? resolveProductCustomParamValue(p, paramDef)
+            : String(p.customParams?.[paramId] || "").trim();
+          if (!rawProdVal) return false;
+          const cleanFilter = String(filterVal).trim().toLowerCase();
+          const cleanProd = rawProdVal.toLowerCase();
+          if (cleanProd === cleanFilter) return true;
+          if (paramDef?.type === "number") {
+            const nProd = parseFloat(cleanProd.replace(",", "."));
+            const nFilt = parseFloat(cleanFilter.replace(",", "."));
+            if (!isNaN(nProd) && !isNaN(nFilt)) return nProd === nFilt;
+          }
+          if (!paramDef?.options?.length && paramDef?.type === "text") {
+            return cleanProd.includes(cleanFilter);
+          }
+          return false;
+        });
+      }
+
       return (
         matchesSearch &&
         matchesCategory &&
@@ -27889,7 +28738,8 @@ const ProductsView = ({
         matchesWtEdge &&
         matchesKitchenType &&
         matchesKitchenStyle &&
-        matchesKitchenPrice
+        matchesKitchenPrice &&
+        matchesCustomParams
       );
     });
 
@@ -27980,6 +28830,8 @@ const ProductsView = ({
     coefficients,
     filterOwnCatalog,
     filterProductionCatalog,
+    customParamFilters,
+    categorySchemas,
   ]);
 
   const handleProductsInCatalog = useMemo(() => {
@@ -28061,10 +28913,10 @@ const ProductsView = ({
 
   return (
     <div className="p-6 max-w-7xl mx-auto">
-      {currentChecklist && !showChecklistWindow && (
+      {!showChecklistWindow && (
         <button
           onClick={() => setShowChecklistWindow(true)}
-          className="fixed right-6 bottom-24 z-50 flex items-center justify-center p-3 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-full shadow-lg shadow-blue-500/30 hover:shadow-xl hover:-translate-y-1 transition-all duration-300 animate-in slide-in-from-right-8 group"
+          className="fixed right-6 bottom-24 z-50 flex items-center justify-center p-3 bg-gradient-to-r from-blue-600 to-indigo-600 text-white rounded-full shadow-lg shadow-blue-500/30 hover:shadow-xl hover:-translate-y-1 transition-all duration-300 animate-in slide-in-from-right-8 group cursor-pointer"
         >
           <ClipboardList className="w-6 h-6 flex-shrink-0" />
           <span className="font-bold text-sm transition-all duration-300 overflow-hidden max-w-0 group-hover:max-w-[150px] group-hover:ml-2 opacity-0 group-hover:opacity-100 whitespace-nowrap">
@@ -28077,7 +28929,7 @@ const ProductsView = ({
         </button>
       )}
 
-      {showChecklistWindow && currentChecklist && (
+      {showChecklistWindow && (
         <div
           className="fixed inset-0 z-[100] flex items-center justify-end p-4 sm:p-6 pb-20 sm:pb-6 bg-black/20 backdrop-blur-sm pointer-events-auto"
           onClick={(e) =>
@@ -28094,16 +28946,38 @@ const ProductsView = ({
                   <h3 className="font-bold text-gray-900 leading-tight">
                     Чек-лист продаж
                   </h3>
-                  <p className="text-xs text-gray-500">{furnitureType}</p>
+                  <p className="text-xs text-gray-500">
+                    {furnitureType || `Предпросмотр: ${activeChecklistType}`}
+                  </p>
                 </div>
               </div>
               <button
                 onClick={() => setShowChecklistWindow(false)}
-                className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition-colors"
+                className="w-8 h-8 flex items-center justify-center rounded-full hover:bg-gray-100 text-gray-400 hover:text-gray-600 transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
+
+            {setFurnitureType && (
+              <div className="px-5 py-3 bg-slate-50 border-b border-gray-100">
+                <label className="block text-[11px] font-bold uppercase tracking-wider text-gray-500 mb-1.5">
+                  Тип мебели
+                </label>
+                <select
+                  value={furnitureType || ""}
+                  onChange={(e) => setFurnitureType(e.target.value)}
+                  className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500"
+                >
+                  <option value="">Кухня (по умолчанию)</option>
+                  {Object.keys(FURNITURE_CHECKLISTS).map((type) => (
+                    <option key={type} value={type}>
+                      {type}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             <div className="flex-1 overflow-y-auto p-5 pb-10 space-y-6">
               <p className="text-sm text-gray-500 mb-2">
@@ -28114,8 +28988,8 @@ const ProductsView = ({
                 <div key={gIdx} className="space-y-2">
                   <div className="h-px w-full bg-gradient-to-r from-gray-200 to-transparent mb-3" />
                   {group.items.map((item, idx) => {
-                    const isRefused =
-                      checklistRefused?.[`${furnitureType}_${item}`];
+                    const refuseKey = `${activeChecklistType}_${item}`;
+                    const isRefused = checklistRefused?.[refuseKey];
                     const isPresent = isItemPresent(item);
 
                     return (
@@ -28163,12 +29037,15 @@ const ProductsView = ({
 
                         {!isPresent && !isRefused && setChecklistRefused && (
                           <button
-                            onClick={() =>
+                            onClick={() => {
+                              if (!furnitureType && setFurnitureType) {
+                                setFurnitureType(activeChecklistType);
+                              }
                               setChecklistRefused((prev) => ({
                                 ...prev,
-                                [`${furnitureType}_${item}`]: true,
-                              }))
-                            }
+                                [refuseKey]: true,
+                              }));
+                            }}
                             className="opacity-0 group-hover:opacity-100 ml-2 px-2 py-1 text-[10px] font-bold tracking-wider uppercase bg-gray-100 hover:bg-red-50 text-gray-500 hover:text-red-600 rounded flex-shrink-0 transition-all"
                             title="Клиенту не надо"
                           >
@@ -28181,7 +29058,7 @@ const ProductsView = ({
                             onClick={() => {
                               if (!checklistRefused) return;
                               const newRefused = { ...checklistRefused };
-                              delete newRefused[`${furnitureType}_${item}`];
+                              delete newRefused[refuseKey];
                               setChecklistRefused(newRefused);
                             }}
                             className="opacity-0 group-hover:opacity-100 ml-2 px-2 py-1 text-[10px] font-bold tracking-wider uppercase text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded flex-shrink-0 transition-all"
@@ -28368,44 +29245,32 @@ const ProductsView = ({
           </button>
         ))}
         {(userRole === "admin" || !userRole || companyData?.ownerUid === userData?.uid) && (
-          <button
-            onClick={() => {
-              showPrompt(
-                "Новая категория",
-                "Введите название новой категории:",
-                "",
-                (newCat) => {
-                  if (newCat && newCat.trim()) {
-                    const trimmed = newCat.trim();
-                    const readyCats = companyData?.readyMadeConfig?.categories || DEFAULT_READY_MADE_CATEGORIES;
-                    if (isReadyMadeCategory(trimmed) || isReadyMadeCategoryName(trimmed, readyCats)) {
-                      showAlert(
-                        "Внимание",
-                        `Категория "${trimmed}" относится к разделу «Готовая мебель». В разделе «Товары» добавляются категории для фурнитуры, комплектующих и модулей.`
-                      );
-                      return;
-                    }
-                    if (isEdgeCategory(trimmed)) {
-                      showAlert(
-                        "Внимание",
-                        `Кромка и кромочные материалы настраиваются в разделе «Прайс-лист» (вкладка «Материалы»), так как являются материалом для расчёта изделий, а не отдельным товаром каталога.`
-                      );
-                      return;
-                    }
-                    if (!productCategories.includes(trimmed)) {
-                      const updated = [...productCategories, trimmed];
-                      setProductCategories(updated);
-                    }
-                    setSelectedCategory(trimmed);
-                  }
-                },
-              );
-            }}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-full text-sm font-bold text-blue-600 bg-blue-50 border border-blue-100 hover:bg-blue-100 transition-all ml-2"
-          >
-            <Plus className="w-4 h-4" />
-            Добавить категорию
-          </button>
+          <div className="flex items-center gap-2 ml-2">
+            <button
+              onClick={() =>
+                setCategorySchemaModalState({ open: true, editCategoryName: null })
+              }
+              className="flex items-center gap-1.5 px-4 py-2 rounded-full text-sm font-bold text-blue-600 bg-blue-50 border border-blue-100 hover:bg-blue-100 transition-all whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-4 h-4" />
+              Добавить категорию
+            </button>
+            {selectedCategory && selectedCategory !== "Акционные товары" && (
+              <button
+                onClick={() =>
+                  setCategorySchemaModalState({
+                    open: true,
+                    editCategoryName: selectedCategory,
+                  })
+                }
+                title={`Настроить параметры и фильтры категории «${selectedCategory}»`}
+                className="flex items-center gap-1.5 px-3.5 py-2 rounded-full text-sm font-bold text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 transition-all whitespace-nowrap cursor-pointer"
+              >
+                <Sliders className="w-3.5 h-3.5" />
+                Параметры категории
+              </button>
+            )}
+          </div>
         )}
       </div>
 
@@ -29582,6 +30447,124 @@ const ProductsView = ({
           )}
         </div>
       )}
+
+      {selectedCategory &&
+        selectedCategory !== "Акционные товары" &&
+        (() => {
+          const customFilterParams = (categorySchemas?.[selectedCategory] || []).filter(
+            (p) => p.useAsFilter !== false,
+          );
+          if (customFilterParams.length === 0) return null;
+          const hasActiveCustomFilter = Object.values(customParamFilters).some(
+            (v) => String(v || "").trim() !== "",
+          );
+          const isAdminUser =
+            userRole === "admin" || !userRole || companyData?.ownerUid === userData?.uid;
+
+          return (
+            <div className="flex flex-wrap items-center gap-3 mb-6 p-4 bg-indigo-50/60 rounded-2xl border border-indigo-100 text-xs animate-in fade-in slide-in-from-top-2">
+              <div className="flex items-center gap-2 mr-1">
+                <span className="text-[10px] font-black text-indigo-700 uppercase tracking-widest">
+                  Фильтры ({selectedCategory}):
+                </span>
+                {isAdminUser && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCategorySchemaModalState({
+                        open: true,
+                        editCategoryName: selectedCategory,
+                      })
+                    }
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white border border-indigo-200 text-[10px] font-bold text-indigo-700 hover:bg-indigo-100 transition-colors cursor-pointer"
+                  >
+                    <Sliders className="w-3 h-3" />
+                    Настроить
+                  </button>
+                )}
+              </div>
+
+              {customFilterParams.map((param) => {
+                const optionMap = new Map<string, string>();
+                (param.options || []).forEach((opt) => {
+                  const trimmed = String(opt || "").trim();
+                  if (trimmed && !optionMap.has(trimmed.toLowerCase())) {
+                    optionMap.set(trimmed.toLowerCase(), trimmed);
+                  }
+                });
+                catalogProducts.forEach((p: any) => {
+                  if (!matchProductCategory(p.category || "", selectedCategory)) return;
+                  const rawVal = resolveProductCustomParamValue(p, param);
+                  if (rawVal && !optionMap.has(rawVal.toLowerCase())) {
+                    optionMap.set(rawVal.toLowerCase(), rawVal);
+                  }
+                });
+
+                const sortedOptions = Array.from(optionMap.values()).sort((a, b) => {
+                  if (param.type === "number") {
+                    const na = parseFloat(a.replace(",", "."));
+                    const nb = parseFloat(b.replace(",", "."));
+                    if (!isNaN(na) && !isNaN(nb)) return na - nb;
+                  }
+                  return a.localeCompare(b, "ru");
+                });
+
+                const currentVal = customParamFilters[param.id] || "";
+
+                return (
+                  <div key={param.id} className="flex items-center gap-1.5">
+                    <span className="text-gray-600 font-bold">
+                      {param.label}
+                      {param.unit ? ` (${param.unit})` : ""}:
+                    </span>
+                    {sortedOptions.length > 0 ? (
+                      <select
+                        value={currentVal}
+                        onChange={(e) =>
+                          setCustomParamFilters((prev) => ({
+                            ...prev,
+                            [param.id]: e.target.value,
+                          }))
+                        }
+                        className="px-3 py-1.5 rounded-xl border border-indigo-200 bg-white font-semibold text-gray-800 outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
+                      >
+                        <option value="">Все</option>
+                        {sortedOptions.map((opt) => (
+                          <option key={opt} value={opt}>
+                            {formatCustomParamValue(opt, param)}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <input
+                        type={param.type === "number" ? "number" : "text"}
+                        value={currentVal}
+                        onChange={(e) =>
+                          setCustomParamFilters((prev) => ({
+                            ...prev,
+                            [param.id]: e.target.value,
+                          }))
+                        }
+                        placeholder="Любое..."
+                        className="w-28 px-2.5 py-1.5 rounded-xl border border-indigo-200 bg-white font-medium text-gray-800 outline-none focus:ring-2 focus:ring-indigo-500"
+                      />
+                    )}
+                  </div>
+                );
+              })}
+
+              {hasActiveCustomFilter && (
+                <button
+                  type="button"
+                  onClick={() => setCustomParamFilters({})}
+                  className="px-3 py-1.5 bg-indigo-100 hover:bg-indigo-200 text-indigo-800 font-bold rounded-xl transition-all ml-auto cursor-pointer"
+                >
+                  Сбросить фильтры
+                </button>
+              )}
+            </div>
+          );
+        })()}
         </>
       )}
 
@@ -29862,6 +30845,9 @@ const ProductsView = ({
                                   fastenerGroup: dm.fastenerGroup || prev.fastenerGroup,
                                   wardrobeGroup: dm.wardrobeGroup || prev.wardrobeGroup,
                                   variations: (dm.variations && dm.variations.length > 0) ? dm.variations : prev.variations,
+                                  customParams: dm.customParams && typeof dm.customParams === "object"
+                                    ? { ...(prev.customParams || {}), ...dm.customParams }
+                                    : (prev.customParams || {}),
                                 }));
                                 showAlert(
                                   "Данные карточки заполнены",
@@ -34087,6 +35073,144 @@ const ProductsView = ({
                     </div>
                   )}
 
+                  {(() => {
+                    const activeCatParams = categorySchemas?.[newProduct.category] || [];
+                    const isAdminUser =
+                      userRole === "admin" || !userRole || companyData?.ownerUid === userData?.uid;
+
+                    if (activeCatParams.length === 0) {
+                      if (!isAdminUser) return null;
+                      return (
+                        <div className="p-4 bg-indigo-50/40 border border-indigo-100 rounded-2xl flex items-center justify-between gap-3">
+                          <div className="text-xs text-indigo-900">
+                            <span className="font-bold">Параметры категории «{newProduct.category}»</span>
+                            <span className="text-indigo-700/80 block mt-0.5">
+                              Добавьте поля (высота, ширина, нагрузка и т.д.), чтобы они заполнялись в товарах и работали как фильтры.
+                            </span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setCategorySchemaModalState({
+                                open: true,
+                                editCategoryName: newProduct.category,
+                              })
+                            }
+                            className="px-3 py-2 rounded-xl bg-white border border-indigo-200 text-xs font-bold text-indigo-700 hover:bg-indigo-100 transition-colors flex-shrink-0 cursor-pointer"
+                          >
+                            + Настроить параметры
+                          </button>
+                        </div>
+                      );
+                    }
+
+                    return (
+                      <div className="p-5 bg-indigo-50/50 border border-indigo-100 rounded-2xl space-y-4">
+                        <div className="flex items-center justify-between gap-2 border-b border-indigo-200/70 pb-3">
+                          <h4 className="text-sm font-black text-indigo-900 uppercase tracking-wider flex items-center gap-2">
+                            <Sliders className="w-4 h-4 text-indigo-600" />
+                            Параметры категории «{newProduct.category}»
+                          </h4>
+                          {isAdminUser && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setCategorySchemaModalState({
+                                  open: true,
+                                  editCategoryName: newProduct.category,
+                                })
+                              }
+                              className="text-xs font-bold text-indigo-700 hover:text-indigo-900 bg-white px-2.5 py-1 rounded-lg border border-indigo-200 hover:bg-indigo-100 transition-colors cursor-pointer"
+                            >
+                              Настроить поля
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                          {activeCatParams.map((param) => {
+                            const val =
+                              (newProduct as any).customParams?.[param.id] ??
+                              (newProduct as any).customParams?.[param.label] ??
+                              "";
+                            const datalistId =
+                              param.options && param.options.length > 0 && param.type !== "select"
+                                ? `cat-param-dl-${param.id}`
+                                : undefined;
+
+                            const handleParamChange = (nextVal: string) => {
+                              setNewProduct((prev: any) => ({
+                                ...prev,
+                                customParams: {
+                                  ...(prev.customParams || {}),
+                                  [param.id]: nextVal,
+                                },
+                              }));
+                            };
+
+                            return (
+                              <div key={param.id}>
+                                <label className="block text-sm font-bold text-gray-700 mb-1.5">
+                                  {param.label}
+                                  {param.unit ? (
+                                    <span className="text-xs font-semibold text-gray-400 ml-1">
+                                      ({param.unit})
+                                    </span>
+                                  ) : null}
+                                </label>
+                                {param.type === "select" &&
+                                param.options &&
+                                param.options.length > 0 ? (
+                                  <select
+                                    value={val}
+                                    onChange={(e) => handleParamChange(e.target.value)}
+                                    className="w-full px-4 py-2.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none bg-white font-medium shadow-sm text-gray-800"
+                                  >
+                                    <option value="">Выберите значение</option>
+                                    {param.options.map((opt) => (
+                                      <option key={opt} value={opt}>
+                                        {formatCustomParamValue(opt, param)}
+                                      </option>
+                                    ))}
+                                    {val &&
+                                      !param.options.some(
+                                        (opt) =>
+                                          opt.toLowerCase() === String(val).trim().toLowerCase(),
+                                      ) && <option value={val}>{val}</option>}
+                                  </select>
+                                ) : (
+                                  <div className="relative">
+                                    <input
+                                      type={param.type === "number" ? "number" : "text"}
+                                      step={param.type === "number" ? "any" : undefined}
+                                      list={datalistId}
+                                      value={val}
+                                      onChange={(e) => handleParamChange(e.target.value)}
+                                      placeholder={`Введите: ${param.label.toLowerCase()}`}
+                                      className="w-full px-4 py-2.5 border border-gray-200 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none bg-white font-medium shadow-sm text-gray-800 pr-12"
+                                    />
+                                    {param.unit && (
+                                      <span className="absolute right-3.5 top-1/2 -translate-y-1/2 text-xs font-bold text-gray-400 pointer-events-none">
+                                        {param.unit}
+                                      </span>
+                                    )}
+                                    {datalistId && param.options && (
+                                      <datalist id={datalistId}>
+                                        {param.options.map((opt) => (
+                                          <option key={opt} value={opt} />
+                                        ))}
+                                      </datalist>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   <div className="p-5 bg-blue-50/50 border border-blue-100 rounded-2xl space-y-4">
                     {!(newProduct.variations && newProduct.variations.length > 0) ? (
                       <>
@@ -35797,6 +36921,48 @@ const ProductsView = ({
                         )}
                       </div>
                     )}
+                    {(() => {
+                      const schemaParams = categorySchemas?.[product.category] || [];
+                      const customEntries: Array<{ key: string; label: string; display: string }> = [];
+                      const seenIds = new Set<string>();
+                      schemaParams.forEach((param) => {
+                        const rawVal = resolveProductCustomParamValue(product, param);
+                        if (rawVal) {
+                          seenIds.add(param.id);
+                          seenIds.add(param.label);
+                          customEntries.push({
+                            key: param.id,
+                            label: param.label,
+                            display: formatCustomParamValue(rawVal, param),
+                          });
+                        }
+                      });
+                      if (product.customParams && typeof product.customParams === "object") {
+                        Object.entries(product.customParams).forEach(([k, v]) => {
+                          const sVal = String(v || "").trim();
+                          if (sVal && !seenIds.has(k)) {
+                            customEntries.push({
+                              key: k,
+                              label: k.startsWith("cp_") ? "Параметр" : k,
+                              display: sVal,
+                            });
+                          }
+                        });
+                      }
+                      if (customEntries.length === 0) return null;
+                      return (
+                        <div className="flex flex-wrap gap-1.5 mb-3">
+                          {customEntries.map((entry) => (
+                            <span
+                              key={entry.key}
+                              className="px-1.5 py-0.5 bg-indigo-50 text-indigo-700 text-[10px] font-bold rounded border border-indigo-100"
+                            >
+                              {entry.label}: {entry.display}
+                            </span>
+                          ))}
+                        </div>
+                      );
+                    })()}
                     {isKitchen && (
                       <div className="flex flex-col gap-1.5 text-xs text-gray-600 bg-gray-50/50 p-3 rounded-xl border border-gray-100/80 mb-3">
                         <div className="flex justify-between items-center pb-1 border-b border-gray-100/50">
@@ -36063,6 +37229,55 @@ const ProductsView = ({
           updateProduct(id, updates);
         }}
       />
+
+      <CategorySchemaModal
+        isOpen={categorySchemaModalState.open}
+        onClose={() =>
+          setCategorySchemaModalState({ open: false, editCategoryName: null })
+        }
+        initialCategoryName={categorySchemaModalState.editCategoryName}
+        initialParams={
+          categorySchemaModalState.editCategoryName
+            ? categorySchemas?.[categorySchemaModalState.editCategoryName] || []
+            : []
+        }
+        isBuiltInCategory={
+          !!categorySchemaModalState.editCategoryName &&
+          INITIAL_PRODUCT_CATEGORIES.includes(categorySchemaModalState.editCategoryName)
+        }
+        existingCategoryNames={Array.from(
+          new Set([...productCategories, ...displayProductCategories]),
+        )}
+        validateCategoryName={(name) => {
+          const readyCats =
+            companyData?.readyMadeConfig?.categories || DEFAULT_READY_MADE_CATEGORIES;
+          if (isReadyMadeCategory(name) || isReadyMadeCategoryName(name, readyCats)) {
+            return `Категория «${name}» относится к разделу «Готовая мебель». В разделе «Товары» добавляются категории для фурнитуры, комплектующих и модулей.`;
+          }
+          if (isEdgeCategory(name)) {
+            return "Кромка и кромочные материалы настраиваются в разделе «Прайс-лист» (вкладка «Материалы»).";
+          }
+          return null;
+        }}
+        onSave={async (payload) => {
+          if (onSaveCategoryWithSchema) {
+            await onSaveCategoryWithSchema(payload);
+          } else {
+            if (!productCategories.includes(payload.name)) {
+              setProductCategories([...productCategories, payload.name]);
+            }
+          }
+          if (!isAddingProduct) {
+            setSelectedCategory(payload.name);
+          } else if (
+            payload.oldName &&
+            newProduct.category === payload.oldName &&
+            payload.name !== payload.oldName
+          ) {
+            setNewProduct((prev: any) => ({ ...prev, category: payload.name }));
+          }
+        }}
+      />
     </div>
   );
 };
@@ -36158,6 +37373,38 @@ const PriceInputWithSave = ({
     setLocalVal(String(value || ""));
   }, [value]);
 
+  useEffect(() => {
+    latestPricesSnapshot = { ...(prices || {}), ...globalPriceBuffer };
+    latestPriceSaveContext = {
+      companyId: (auth?.currentUser as any)?.companyId || auth?.currentUser?.uid || null,
+      canWrite: userRole === "admin" || userRole === "manager" || userRole === "supervisor",
+      dbRef: db,
+      setPrices,
+    };
+  }, [prices, auth?.currentUser, userRole, db, setPrices]);
+
+  const queuePricePersist = (newPrice: number) => {
+    const companyId = (auth?.currentUser as any)?.companyId || auth?.currentUser?.uid || null;
+    if (newPrice !== value && companyId && auth?.currentUser) {
+      logPriceChange?.(priceKey, value, newPrice);
+    }
+    latestPricesSnapshot = { ...(prices || {}), ...globalPriceBuffer, [priceKey]: newPrice };
+    latestPriceSaveContext = {
+      companyId,
+      canWrite: userRole === "admin" || userRole === "manager" || userRole === "supervisor",
+      dbRef: db,
+      setPrices,
+    };
+    globalPriceBuffer[priceKey] = newPrice;
+    if (globalPriceSaveTimeout) {
+      clearTimeout(globalPriceSaveTimeout);
+    }
+    window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: true } }));
+    globalPriceSaveTimeout = setTimeout(() => {
+      void flushGlobalPriceSaves();
+    }, 900);
+  };
+
   return (
     <div className="flex items-center gap-1">
       <input
@@ -36169,11 +37416,12 @@ const PriceInputWithSave = ({
           const v = e.target.value.replace(",", ".");
           if (v === "" || /^\d*\.?\d*$/.test(v)) {
             setLocalVal(v);
-            // Still update parent state so calculator reacts, but we'll use onBlur for DB
+            const parsed = v === "" ? 0 : parseFloat(v);
             setPrices((prev: any) => ({
               ...prev,
-              [priceKey]: v === "" ? 0 : parseFloat(v),
+              [priceKey]: parsed,
             }));
+            queuePricePersist(parsed);
           }
         }}
         onKeyDown={(e) => {
@@ -36181,55 +37429,10 @@ const PriceInputWithSave = ({
             e.currentTarget.blur();
           }
         }}
-        onBlur={async () => {
+        onBlur={() => {
           const newPrice = localVal === "" ? 0 : parseFloat(localVal);
-          const companyId = (auth.currentUser as any)?.companyId || auth.currentUser?.uid;
-          if (newPrice !== value && companyId && auth.currentUser) {
-            logPriceChange?.(
-              priceKey, 
-              value, 
-              newPrice
-            );
-          }
-
-          // Buffer this price change
-          globalPriceBuffer[priceKey] = newPrice;
-
-          if (globalPriceSaveTimeout) {
-            clearTimeout(globalPriceSaveTimeout);
-          }
-
-          // Dispatch event that we are saving (or preparing to save)
-          window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: true } }));
-
-          globalPriceSaveTimeout = setTimeout(() => {
-            const currentCompanyId = (auth.currentUser as any)?.companyId || auth.currentUser?.uid;
-            if (currentCompanyId && (userRole === "admin" || userRole === "manager") && Object.keys(globalPriceBuffer).length > 0) {
-              setPrices((currentAllPrices: any) => {
-                const mergedPrices = { ...currentAllPrices, ...globalPriceBuffer };
-                
-                // Perform setDoc asynchronously
-                setDoc(
-                  doc(db, "companies", currentCompanyId, "settings", "prices"),
-                  { prices: mergedPrices },
-                  { merge: true }
-                ).then(() => {
-                  // Clear keys from the buffer that were successfully written
-                  Object.keys(mergedPrices).forEach(k => {
-                    delete globalPriceBuffer[k];
-                  });
-                  window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: false } }));
-                }).catch(err => {
-                  console.error("Error auto-saving prices:", err);
-                  window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: false } }));
-                });
-
-                return mergedPrices;
-              });
-            } else {
-              window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: false } }));
-            }
-          }, 1500);
+          queuePricePersist(newPrice);
+          void flushGlobalPriceSaves();
         }}
         placeholder="0"
         disabled={!canEdit}
@@ -36272,6 +37475,36 @@ const EdgePriceInputWithSave = ({
     setLocalVal(String(value || ""));
   }, [value]);
 
+  useEffect(() => {
+    latestEdgePricesSnapshot = { ...(edgePrices || {}), ...globalEdgePriceBuffer };
+    latestPriceSaveContext = {
+      ...latestPriceSaveContext,
+      companyId: (auth?.currentUser as any)?.companyId || auth?.currentUser?.uid || null,
+      canWrite: userRole === "admin" || userRole === "manager" || userRole === "supervisor",
+      dbRef: db,
+      setEdgePrices,
+    };
+  }, [edgePrices, auth?.currentUser, userRole, db, setEdgePrices]);
+
+  const queueEdgePricePersist = (newPrice: number) => {
+    const companyId = (auth?.currentUser as any)?.companyId || auth?.currentUser?.uid || null;
+    latestEdgePricesSnapshot = { ...(edgePrices || {}), ...globalEdgePriceBuffer, [priceKey]: newPrice };
+    latestPriceSaveContext = {
+      ...latestPriceSaveContext,
+      companyId,
+      canWrite: userRole === "admin" || userRole === "manager" || userRole === "supervisor",
+      dbRef: db,
+      setEdgePrices,
+    };
+    globalEdgePriceBuffer[priceKey] = newPrice;
+    if (globalEdgePriceSaveTimeout) {
+      clearTimeout(globalEdgePriceSaveTimeout);
+    }
+    globalEdgePriceSaveTimeout = setTimeout(() => {
+      void flushGlobalEdgePriceSaves();
+    }, 900);
+  };
+
   return (
     <div className="relative group/cell">
       <input
@@ -36283,24 +37516,25 @@ const EdgePriceInputWithSave = ({
           const v = e.target.value.replace(",", ".");
           if (v === "" || /^\d*\.?\d*$/.test(v)) {
             setLocalVal(v);
+            const parsed = v === "" ? 0 : parseFloat(v);
             setEdgePrices((prev: any) => ({
               ...prev,
-              [priceKey]: v === "" ? 0 : parseFloat(v),
+              [priceKey]: parsed,
             }));
+            queueEdgePricePersist(parsed);
           }
         }}
-        onBlur={async () => {
+        onKeyDown={(e) => {
+          if (e.key === "Enter") {
+            e.currentTarget.blur();
+          }
+        }}
+        onBlur={() => {
           const newPrice = localVal === "" ? 0 : parseFloat(localVal);
-          const companyId = (auth.currentUser as any)?.companyId || auth.currentUser?.uid;
-          if (companyId && (userRole === "admin" || userRole === "manager")) {
-             // Edge prices are shared in the same settings/prices doc
-             await setDoc(
-               doc(db, "companies", companyId, "settings", "prices"),
-               { edgePrices: { ...edgePrices, [priceKey]: newPrice } },
-               { merge: true }
-             );
-          }
+          queueEdgePricePersist(newPrice);
+          void flushGlobalEdgePriceSaves();
         }}
+        disabled={!canEdit}
         className="w-full h-14 p-4 text-center text-sm font-bold text-blue-600 bg-transparent outline-none focus:ring-2 focus:ring-blue-500 focus:bg-blue-50/30 transition-all"
         placeholder="0"
       />
@@ -36411,15 +37645,11 @@ export default function App() {
 
   const alignB24Viewport = useCallback(() => {
     if (typeof window !== "undefined") {
-      const b24 = (window as any).BX24;
-      if (b24 && typeof b24.getScrollSize === "function") {
-        try {
-          b24.getScrollSize((data: any) => {
-            if (data && typeof data.scrollTop === "number") {
-              setModalPaddingTop(Math.max(20, data.scrollTop + 80));
-            }
-          });
-        } catch (_) {}
+      const isB24 = Boolean((window as any).BX24 || document.body?.classList.contains("b24-mode"));
+      if (isB24) {
+        const top = computeBitrix24ModalTop(undefined, 320);
+        setModalPaddingTop(top);
+        document.documentElement.style.setProperty("--b24-modal-top", `${top}px`);
       } else {
         setModalPaddingTop(0);
       }
@@ -36525,11 +37755,11 @@ export default function App() {
     return false;
   });
   const [adminActiveTab, setAdminActiveTab] = useState<
-    "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "socials" | "users" | "notifications" | "requisites" | "database"
+    "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database"
   >(() => {
     try {
       const saved = localStorage.getItem('meb_admin_active_tab');
-      const allowed = ["overview", "companies", "applications", "brands", "partners", "news", "socials", "users", "notifications", "requisites", "database"];
+      const allowed = ["overview", "companies", "applications", "brands", "partners", "news", "changelog", "socials", "users", "notifications", "requisites", "database"];
       if (saved && allowed.includes(saved)) return saved as any;
     } catch (_) {}
     return "overview";
@@ -36624,6 +37854,7 @@ export default function App() {
 
   useEffect(() => {
     const loadNews = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       try {
         const res = await fetch("/api/system/news");
         if (res.ok) {
@@ -36635,7 +37866,7 @@ export default function App() {
       } catch (err) {}
     };
     loadNews();
-    const interval = setInterval(loadNews, 30000);
+    const interval = setInterval(loadNews, 60000);
     return () => clearInterval(interval);
   }, []);
 
@@ -36735,11 +37966,49 @@ export default function App() {
   const [showB24NotificationModal, setShowB24NotificationModal] = useState(false);
   const [showB2BChatModal, setShowB2BChatModal] = useState(false);
   const [activeMessengerThreadId, setActiveMessengerThreadId] = useState<string | null>(null);
+  const [activeMessengerPartner, setActiveMessengerPartner] = useState<{ id: string; name?: string } | null>(null);
   const [b2bChatOverrideThread, setB2bChatOverrideThread] = useState<B2BChatThread | null>(null);
   const b24AutoOpenedDealChatRef = useRef<string | null>(null);
   const [isConstructor3DOpen, setIsConstructor3DOpen] = useState(false);
   const [currentConstructorScene, setCurrentConstructorScene] = useState<ConstructorSceneData | null>(null);
-  const [showConstructorSubscriptionModal, setShowConstructorSubscriptionModal] = useState(false);
+  const [globalConstructor3DEnabled, setGlobalConstructor3DEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("meb_global_constructor3d_enabled") === "1";
+    } catch {
+      return false;
+    }
+  });
+
+  useEffect(() => {
+    let cancelled = false;
+    const fetchPublicFeatures = async () => {
+      try {
+        const res = await fetch("/api/system/public-features", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = await res.json();
+        if (cancelled) return;
+        const enabled = Boolean(data?.constructor3dEnabledForAll);
+        setGlobalConstructor3DEnabled(enabled);
+        try {
+          localStorage.setItem("meb_global_constructor3d_enabled", enabled ? "1" : "0");
+        } catch {}
+      } catch {}
+    };
+    fetchPublicFeatures();
+    const interval = setInterval(fetchPublicFeatures, 60000);
+    window.addEventListener("focus", fetchPublicFeatures);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      window.removeEventListener("focus", fetchPublicFeatures);
+    };
+  }, []);
+
+  const isConstructor3DAllowed = Boolean(
+    globalConstructor3DEnabled ||
+    companyData?.id === "e5om9lzxh" ||
+    b24Context?.domain?.toLowerCase().includes("mebelfaktura")
+  );
 
   const effectiveB2BCompanyId = useMemo(() => {
     if (companyData?.id) return String(companyData.id);
@@ -37396,23 +38665,35 @@ export default function App() {
 
     window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: true } }));
 
-    const delayDebounceFn = setTimeout(async () => {
+    const persistNow = async () => {
       try {
         await setDoc(
           doc(db, "companies", companyData.id, "settings", "production"),
-          ownProductionConfig,
+          { ...ownProductionConfig, _allowEmptyValues: true },
           { merge: true }
         );
         lastSavedProductionConfigRef.current = configStr;
+        lastSavedOwnConfig.current = ownProductionConfig;
         window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: false } }));
-        console.log("DEBUG: Autosaved ownProductionConfig successfully");
       } catch (err) {
         console.error("Autosave of ownProductionConfig failed:", err);
         window.dispatchEvent(new CustomEvent('price-saving-state', { detail: { saving: false } }));
       }
-    }, 1500);
+    };
 
-    return () => clearTimeout(delayDebounceFn);
+    const delayDebounceFn = setTimeout(persistNow, 1200);
+    const flushOnHide = () => {
+      if (lastSavedProductionConfigRef.current !== configStr) {
+        clearTimeout(delayDebounceFn);
+        void persistNow();
+      }
+    };
+    window.addEventListener("pagehide", flushOnHide);
+
+    return () => {
+      clearTimeout(delayDebounceFn);
+      window.removeEventListener("pagehide", flushOnHide);
+    };
   }, [ownProductionConfig, companyData?.id]);
 
   const [b24Categories, setB24Categories] = useState<{ id: string; name: string }[]>([]);
@@ -37604,6 +38885,9 @@ export default function App() {
             if (key.includes('categories')) {
               const loadedCats = mergeCategories(data.categories, undefined, companyData?.readyMadeConfig?.categories);
               setProductCategories(loadedCats);
+              if (data.categorySchemas && typeof data.categorySchemas === 'object') {
+                setCategorySchemas(data.categorySchemas);
+              }
               if (data.coefficients && Object.keys(data.coefficients).length > 0) {
                 setCoefficientsRaw((prev: any) => ({ ...prev, products: { ...(prev?.products || {}), ...data.coefficients } }));
               }
@@ -37677,8 +38961,21 @@ export default function App() {
               if (data.readyMadeConfig) {
                 setCompanyData((prev: any) => ({ ...prev, readyMadeConfig: data.readyMadeConfig }));
               }
+              if (data.constructor3dSettings) {
+                setCompanyData((prev: any) => ({ ...prev, constructor3dSettings: data.constructor3dSettings }));
+              }
+              if (data.erpConfig || data.erpSettings) {
+                setCompanyData((prev: any) => ({
+                  ...prev,
+                  erpConfig: data.erpConfig || data.erpSettings,
+                  erpSettings: data.erpConfig || data.erpSettings,
+                }));
+              }
             }
-            if (key.includes('prices') && data.prices) setPrices((curr: any) => ({ ...curr, ...data.prices }));
+            if (key.includes('prices')) {
+              if (data.prices) setPrices((curr: any) => ({ ...curr, ...data.prices }));
+              if (data.edgePrices) setEdgePrices((curr: any) => ({ ...curr, ...data.edgePrices }));
+            }
             if (key.includes('promotions') && Array.isArray(data.promotions)) setPromotions(data.promotions);
             if (key.includes('products')) setOwnProducts(data.map((d: any) => ({ id: d.id, ...d.data })));
             if (key.includes('projects') && Array.isArray(data)) {
@@ -37729,7 +39026,7 @@ export default function App() {
         ]);
       };
 
-      const [catRes, prodRes, genRes, priceRes, promoRes, empRes, prodColRes, projRes, setsColRes, compsColRes] = await Promise.allSettled([
+      const [catRes, prodRes, genRes, priceRes, promoRes, empRes, prodColRes, projRes, setsColRes, compsColRes, erpRes] = await Promise.allSettled([
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/categories`),
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/production`),
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/general`),
@@ -37739,7 +39036,8 @@ export default function App() {
         fetchWithTimeout(`/api/db/col/companies/${companyId}/products`),
         fetchWithTimeout(`/api/db/col/companies/${companyId}/projects`, 20000),
         fetchWithTimeout(`/api/db/col/companies/${companyId}/sets`, 20000),
-        fetchWithTimeout(`/api/db/col/companies`)
+        fetchWithTimeout(`/api/db/col/companies`),
+        fetchWithTimeout(`/api/erp/${companyId}/settings`)
       ]);
 
       // Process settled results
@@ -37753,10 +39051,11 @@ export default function App() {
         prodColRes.status === 'fulfilled' && prodColRes.value.ok ? prodColRes.value.json() : Promise.resolve(null),
         projRes.status === 'fulfilled' && projRes.value.ok ? projRes.value.json() : Promise.resolve(null),
         setsColRes.status === 'fulfilled' && setsColRes.value.ok ? setsColRes.value.json() : Promise.resolve(null),
-        compsColRes.status === 'fulfilled' && compsColRes.value.ok ? compsColRes.value.json() : Promise.resolve(null)
+        compsColRes.status === 'fulfilled' && compsColRes.value.ok ? compsColRes.value.json() : Promise.resolve(null),
+        erpRes.status === 'fulfilled' && erpRes.value.ok ? erpRes.value.json() : Promise.resolve(null)
       ]);
 
-      const [catData, prodData, genData, priceData, promoData, empData, prodColData, projData, setsColData, compsColData] = results;
+      const [catData, prodData, genData, priceData, promoData, empData, prodColData, projData, setsColData, compsColData, erpApiData] = results;
 
       if (compsColData && Array.isArray(compsColData)) {
         const compList = compsColData.map((d: any) => ({
@@ -37779,6 +39078,9 @@ export default function App() {
         const readyCats = genData?.readyMadeConfig?.categories || companyData?.readyMadeConfig?.categories;
         const loadedCats = mergeCategories(catData.categories, undefined, readyCats);
         setProductCategories(loadedCats);
+        if (catData.categorySchemas && typeof catData.categorySchemas === 'object') {
+          setCategorySchemas(catData.categorySchemas);
+        }
         if (catData.coefficients && Object.keys(catData.coefficients).length > 0) {
           setCoefficientsRaw((prev: any) => ({ ...prev, products: { ...(prev?.products || {}), ...catData.coefficients } }));
         }
@@ -37792,6 +39094,16 @@ export default function App() {
         (contractConfig?.productionId && contractConfig.productionId !== companyId ? contractConfig.productionId : undefined);
       if (mfgId) {
         activeManufacturerIdForImages = mfgId;
+        fetchWithTimeout(`/api/db/doc/companies/${mfgId}/settings/categories`)
+          .then(async (mfgCatRes) => {
+            if (mfgCatRes.ok) {
+              const mfgCatData = await mfgCatRes.json();
+              if (mfgCatData?.categorySchemas && typeof mfgCatData.categorySchemas === 'object') {
+                setManufacturerCategorySchemas(mfgCatData.categorySchemas);
+              }
+            }
+          })
+          .catch((e) => console.warn("MFG categorySchemas fetch failed", e));
         fetchWithTimeout(`/api/db/col/companies/${mfgId}/products`).then(async (mfgRes) => {
           if (mfgRes.ok) {
             const mfgData = await mfgRes.json();
@@ -37874,24 +39186,32 @@ export default function App() {
         if (genData.cutterDiameter !== undefined) setCutterDiameter(genData.cutterDiameter);
         if (genData.hardwareKitPrice !== undefined) setHardwareKitPrice(genData.hardwareKitPrice);
         if (genData.catalogMaterials) setCatalogMaterials(mergeCatalogMaterialsWithDefaults(genData.catalogMaterials));
-        if (genData.mapLink) setMapLink(genData.mapLink);
-        if (genData.readyMadeConfig) {
-          setCompanyData((prev: any) => ({ ...prev, readyMadeConfig: genData.readyMadeConfig }));
-        }
-        if (genData.erpConfig || genData.erpSettings) {
-          setCompanyData((prev: any) => ({
-            ...prev,
-            erpConfig: genData.erpConfig || genData.erpSettings,
-            erpSettings: genData.erpConfig || genData.erpSettings,
-          }));
-        }
-      } else if (genRes.status === "fulfilled" && genRes.value.status === 404) {
+        if (genData.mapLink !== undefined) setMapLink(genData.mapLink);
+        const resolvedErpSettings = erpApiData?.settings && Object.keys(erpApiData.settings).length > 0
+          ? erpApiData.settings
+          : (genData.erpConfig || genData.erpSettings);
+        setCompanyData((prev: any) => ({
+          ...prev,
+          ...(genData.readyMadeConfig !== undefined ? { readyMadeConfig: genData.readyMadeConfig } : {}),
+          ...(genData.landingPage !== undefined ? { landingPage: genData.landingPage } : {}),
+          ...(genData.constructor3dSettings !== undefined ? { constructor3dSettings: genData.constructor3dSettings } : {}),
+          ...(resolvedErpSettings ? { erpConfig: resolvedErpSettings, erpSettings: resolvedErpSettings } : {}),
+        }));
+      } else if (erpApiData?.settings && Object.keys(erpApiData.settings).length > 0) {
+        setCompanyData((prev: any) => ({
+          ...prev,
+          erpConfig: erpApiData.settings,
+          erpSettings: erpApiData.settings,
+        }));
+      }
+      if (!genData && genRes.status === "fulfilled" && genRes.value.status === 404) {
         isGeneralSettingsLoadedRef.current = true;
       }
 
       if (priceData) {
         await safeSetLocalStorage(`meb_cache:/api/db/doc/companies/${companyId}/settings/prices`, JSON.stringify(priceData));
         if (priceData.prices) setPrices((curr: any) => ({ ...curr, ...priceData.prices }));
+        if (priceData.edgePrices) setEdgePrices((curr: any) => ({ ...curr, ...priceData.edgePrices }));
       }
 
       if (promoData) {
@@ -37976,74 +39296,136 @@ export default function App() {
     const cid = companyData?.id;
     if (!cid) return;
     let isMounted = true;
+    let lastProjectsSig: string | null = null;
+    let lastSetsSig: string | null = null;
+    let isFetching = false;
+
+    const projPathPrefix = `companies/${cid}/projects`;
+    const setsPathPrefix = `companies/${cid}/sets`;
 
     const refreshCompanyProjectsAndSets = async () => {
+      if (!isMounted || isFetching || document.hidden) return;
+      isFetching = true;
       try {
         const [pRes, sRes] = await Promise.all([
-          fetch(`/api/db/col/companies/${cid}/projects`, { cache: "no-store" }).catch(() => null),
-          fetch(`/api/db/col/companies/${cid}/sets`, { cache: "no-store" }).catch(() => null),
+          fetch(`/api/db/col/${projPathPrefix}`, { cache: "no-store" }).catch(() => null),
+          fetch(`/api/db/col/${setsPathPrefix}`, { cache: "no-store" }).catch(() => null),
         ]);
         if (!isMounted) return;
 
         if (pRes && pRes.ok) {
-          const pList = await pRes.json().catch(() => null);
-          if (Array.isArray(pList) && isMounted) {
-            const seenIds = new Set<string>();
-            const uniqueProjs = pList.filter((d: any) => {
-              if (!d?.id || seenIds.has(d.id)) return false;
-              seenIds.add(d.id);
-              return true;
-            });
-            await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${cid}/projects`, JSON.stringify(uniqueProjs));
-            setProjects(uniqueProjs.map((d: any) => {
-              const item = { id: d.id, ...(d.data || d) };
-              if (!item.bitrix24DealId) {
-                const idMatch = String(item.id || "").match(/b24_deal_(\d+)/);
-                if (idMatch) {
-                  item.bitrix24DealId = idMatch[1];
-                  item.b24DealId = Number(idMatch[1]);
-                } else if (item.b24DealId) {
-                  item.bitrix24DealId = String(item.b24DealId);
-                } else if (item.dealId) {
-                  item.bitrix24DealId = String(item.dealId);
-                } else if (item.data?.b24DealId) {
-                  item.bitrix24DealId = String(item.data.b24DealId);
-                } else if (item.data?.bitrix24DealId) {
-                  item.bitrix24DealId = String(item.data.bitrix24DealId);
+          const pText = await pRes.text().catch(() => "");
+          const pSig = computePayloadSignature(pText);
+          if (pText && pSig !== lastProjectsSig && isMounted) {
+            const pList = JSON.parse(pText);
+            if (Array.isArray(pList)) {
+              lastProjectsSig = pSig;
+              const seenIds = new Set<string>();
+              const uniqueProjs = pList.filter((d: any) => {
+                if (!d?.id || seenIds.has(d.id)) return false;
+                seenIds.add(d.id);
+                return true;
+              });
+              await safeSetLocalStorage(`meb_cache:/api/db/col/${projPathPrefix}`, JSON.stringify(uniqueProjs));
+              const mappedServerProjs = uniqueProjs.map((d: any) => {
+                const item = { id: d.id, ...(d.data || d) };
+                if (!item.bitrix24DealId) {
+                  const idMatch = String(item.id || "").match(/b24_deal_(\d+)/);
+                  if (idMatch) {
+                    item.bitrix24DealId = idMatch[1];
+                    item.b24DealId = Number(idMatch[1]);
+                  } else if (item.b24DealId) {
+                    item.bitrix24DealId = String(item.b24DealId);
+                  } else if (item.dealId) {
+                    item.bitrix24DealId = String(item.dealId);
+                  } else if (item.data?.b24DealId) {
+                    item.bitrix24DealId = String(item.data.b24DealId);
+                  } else if (item.data?.bitrix24DealId) {
+                    item.bitrix24DealId = String(item.data.bitrix24DealId);
+                  }
                 }
-              }
-              return item;
-            }));
-            setIsProjectsLoading(false);
+                return item;
+              });
+              setProjects((prevProjs) => {
+                const nowTs = Date.now();
+                const prevById = new Map<string, any>();
+                (prevProjs || []).forEach((p: any) => {
+                  if (p?.id) prevById.set(String(p.id), p);
+                });
+                const merged = mappedServerProjs.map((srvItem: any) => {
+                  const pId = String(srvItem.id);
+                  const localItem = prevById.get(pId);
+                  const isActivelySaving = activeSavingProjectIdsRef.current.has(pId);
+                  const isRecentlySaved = nowTs - (recentProjectSaveAtRef.current[pId] || 0) < 6000;
+                  const isOpenDirty = pId === String(currentProjectId || "") && isDirtyRef.current;
+                  if (localItem && (isActivelySaving || isRecentlySaved || isOpenDirty)) {
+                    return localItem;
+                  }
+                  return srvItem;
+                });
+                const mergedIds = new Set(merged.map((m: any) => String(m.id)));
+                prevById.forEach((localItem, pId) => {
+                  if (!mergedIds.has(pId)) {
+                    const isActivelySaving = activeSavingProjectIdsRef.current.has(pId);
+                    const isRecentlySaved = nowTs - (recentProjectSaveAtRef.current[pId] || 0) < 6000;
+                    if (isActivelySaving || isRecentlySaved) {
+                      merged.push(localItem);
+                    }
+                  }
+                });
+                return merged;
+              });
+              setIsProjectsLoading(false);
+            }
           }
         }
 
         if (sRes && sRes.ok) {
-          const sList = await sRes.json().catch(() => null);
-          if (Array.isArray(sList) && isMounted) {
-            const seenSetIds = new Set<string>();
-            const uniqueSets = sList.filter((d: any) => {
-              if (!d?.id || seenSetIds.has(d.id)) return false;
-              seenSetIds.add(d.id);
-              return true;
-            });
-            await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${cid}/sets`, JSON.stringify(uniqueSets));
-            setProjectSets(uniqueSets.map((d: any) => ({ id: d.id, ...(d.data || d) })));
-            setIsSetsLoading(false);
+          const sText = await sRes.text().catch(() => "");
+          const sSig = computePayloadSignature(sText);
+          if (sText && sSig !== lastSetsSig && isMounted) {
+            const sList = JSON.parse(sText);
+            if (Array.isArray(sList)) {
+              lastSetsSig = sSig;
+              const seenSetIds = new Set<string>();
+              const uniqueSets = sList.filter((d: any) => {
+                if (!d?.id || seenSetIds.has(d.id)) return false;
+                seenSetIds.add(d.id);
+                return true;
+              });
+              await safeSetLocalStorage(`meb_cache:/api/db/col/${setsPathPrefix}`, JSON.stringify(uniqueSets));
+              setProjectSets(uniqueSets.map((d: any) => ({ id: d.id, ...(d.data || d) })));
+              setIsSetsLoading(false);
+            }
           }
         }
-      } catch (_) {}
+      } catch (_) {} finally {
+        isFetching = false;
+      }
+    };
+
+    const handleSyncEvent = (ev: Event) => {
+      const detailPath: string | null | undefined = (ev as CustomEvent)?.detail?.path;
+      if (detailPath && !detailPath.startsWith(projPathPrefix) && !detailPath.startsWith(setsPathPrefix)) {
+        return;
+      }
+      refreshCompanyProjectsAndSets();
+    };
+    const handleVisibility = () => {
+      if (!document.hidden) refreshCompanyProjectsAndSets();
     };
 
     refreshCompanyProjectsAndSets();
-    const intervalId = setInterval(refreshCompanyProjectsAndSets, 15000);
+    const intervalId = setInterval(refreshCompanyProjectsAndSets, 30000);
     window.addEventListener("focus", refreshCompanyProjectsAndSets);
-    window.addEventListener("meb_sync_completed", refreshCompanyProjectsAndSets);
+    window.addEventListener("meb_sync_completed", handleSyncEvent);
+    document.addEventListener("visibilitychange", handleVisibility);
     return () => {
       isMounted = false;
       clearInterval(intervalId);
       window.removeEventListener("focus", refreshCompanyProjectsAndSets);
-      window.removeEventListener("meb_sync_completed", refreshCompanyProjectsAndSets);
+      window.removeEventListener("meb_sync_completed", handleSyncEvent);
+      document.removeEventListener("visibilitychange", handleVisibility);
     };
   }, [companyData?.id]);
 
@@ -38660,6 +40042,21 @@ export default function App() {
   const isFirstLoad = React.useRef(true);
   const lastWriteAt = React.useRef<number>(0);
   const isDirtyRef = React.useRef<boolean>(false);
+  const activeSavingProjectIdsRef = React.useRef<Set<string>>(new Set());
+  const recentProjectSaveAtRef = React.useRef<Record<string, number>>({});
+  const [serviceData, setServiceData] = useState({
+    address: {
+      street: "",
+      house: "",
+      apartment: "",
+      floor: "",
+      elevator: "none" as "passenger" | "cargo" | "none",
+    },
+    delivery: false,
+    assembly: false,
+    distance: 0,
+    extraLoader: false,
+  });
 
   useEffect(() => {
     const handler = (event: BeforeUnloadEvent) => {
@@ -39001,6 +40398,7 @@ export default function App() {
 
     if (document.documentElement) document.documentElement.classList.add("b24-mode");
     if (document.body) document.body.classList.add("b24-mode");
+    installBitrix24ReadingPositionTracker();
 
     const resizeBitrixFrame = () => {
       try {
@@ -39303,11 +40701,17 @@ export default function App() {
     setEdgeDecor({});
     setAddedProducts([]);
     setAddedServices([]);
+    setUnmatchedBazisItems([]);
+    setBazisFasteners([]);
+    setDetailedFastenersMode(false);
     setFurnitureType("");
     setChecklistRefused({});
     setWorktopCuts({});
     setGluedEdgeDecor({});
     setCurrentSummaryRows([]);
+    setCurrentProjectTotal(0);
+    setLastSavedHash("");
+    isDirtyRef.current = false;
     setIsModularProgram(false);
     setModularAsked(false);
     setActiveSegment("Средний");
@@ -39876,91 +41280,23 @@ export default function App() {
   const [productCategories, setProductCategories] = useState<string[]>(
     INITIAL_PRODUCT_CATEGORIES,
   );
+  const [categorySchemas, setCategorySchemas] = useState<CategorySchemasMap>({});
+  const [manufacturerCategorySchemas, setManufacturerCategorySchemas] = useState<CategorySchemasMap>({});
+  const effectiveCategorySchemas = useMemo<CategorySchemasMap>(
+    () => ({
+      ...manufacturerCategorySchemas,
+      ...categorySchemas,
+    }),
+    [manufacturerCategorySchemas, categorySchemas],
+  );
   const [promotions, setPromotions] = useState<any[]>([]);
 
   const [showManufacturerCoeffs, setShowManufacturerCoeffs] = useState(false);
 
   const isSyncedRef = useRef(false);
   
-  // Background Sync for Product Images to IndexedDB (keeps server/DB load at near 0%)
-  const activeSyncFetches = useRef<Set<string>>(new Set());
-  useEffect(() => {
-    if (!isAuthenticated || !companyData?.id) return;
-    
-    let isCancelled = false;
-    
-    const runSync = async () => {
-      const companyId = companyData.id;
-      const mfgId = activeManufacturerId || companyData.manufacturerId;
-      
-      const allProds = [
-        ...ownProducts.map(p => ({ ...p, companyId })),
-        ...(mfgId ? manufacturerProducts.map(p => ({ ...p, companyId: mfgId })) : [])
-      ];
-      
-      if (allProds.length === 0) return;
-      
-      // Filter products that have hasImage === true but do not have cached full document in IndexedDB
-      const missing = [];
-      for (const product of allProds) {
-        if (!product.id || !product.hasImage) continue;
-        
-        const docKey = `meb_cache:/api/db/doc/companies/${product.companyId}/products/${product.id}`;
-        let alreadyCached = false;
-        try {
-          const cachedDocStr = await idbCache.get(docKey);
-          if (cachedDocStr) {
-            const parsed = JSON.parse(cachedDocStr);
-            if (parsed && (parsed.image || parsed.images)) {
-              alreadyCached = true;
-            }
-          }
-        } catch (_) {}
-        
-        if (!alreadyCached && !activeSyncFetches.current.has(`${product.companyId}:${product.id}`)) {
-          missing.push(product);
-        }
-      }
-      
-      if (missing.length === 0 || isCancelled) return;
-      
-      console.log(`[Sync] Triggering background sync for ${missing.length} missing product images`);
-      
-      // Process one-by-one sequentially with a 250ms delay
-      for (const product of missing) {
-        if (isCancelled) break;
-        const fetchKey = `${product.companyId}:${product.id}`;
-        if (activeSyncFetches.current.has(fetchKey)) continue;
-        activeSyncFetches.current.add(fetchKey);
-        
-        try {
-          const docUrl = `/api/db/doc/companies/${product.companyId}/products/${product.id}`;
-          const res = await fetch(docUrl);
-          if (res.ok && !isCancelled) {
-            const fullDoc = await res.json();
-            await safeSetLocalStorage(`meb_cache:${docUrl}`, JSON.stringify(fullDoc));
-            console.log(`[Sync] Successfully downloaded and cached image for product: ${product.id}`);
-            
-            // Dispatch sync event with product and company details to trigger dynamic collection re-hydration
-            window.dispatchEvent(new CustomEvent("meb_image_cached", {
-              detail: { productId: product.id, companyId: product.companyId }
-            }));
-          }
-        } catch (err) {
-          console.warn(`[Sync] Failed to background-sync image for product ${product.id}:`, err);
-        } finally {
-          await new Promise(resolve => setTimeout(resolve, 250));
-        }
-      }
-    };
-    
-    // Defer the background sync slightly after initial render to let UI load smoothly
-    const timer = setTimeout(runSync, 3000);
-    return () => {
-      isCancelled = true;
-      clearTimeout(timer);
-    };
-  }, [isAuthenticated, companyData?.id, activeManufacturerId, companyData?.manufacturerId, ownProducts.length, manufacturerProducts.length]);
+  // Product images load lazily per visible ProductImg or modal via IndexedDB / product doc endpoint
+  // (avoids caching hundreds of full Base64 product strings into React heap memory).
 
   // Own Products Synchronization (re-attaches cleanly if companyData.id changes, e.g. after Bitrix24 account linking)
   useEffect(() => {
@@ -40001,10 +41337,19 @@ export default function App() {
     if (!isAuthenticated || !isPreloaded) return;
     if (!activeManufacturerId || activeManufacturerId === companyData?.id) {
       setManufacturerProducts([]);
+      setManufacturerCategorySchemas({});
       return;
     }
 
     const mfgId = activeManufacturerId;
+    fetch(`/api/db/doc/companies/${mfgId}/settings/categories`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((mfgCatData) => {
+        if (mfgCatData?.categorySchemas && typeof mfgCatData.categorySchemas === 'object') {
+          setManufacturerCategorySchemas(mfgCatData.categorySchemas);
+        }
+      })
+      .catch((e) => console.warn("Failed fetching manufacturer category schemas", e));
     const manufacturerProductsUnsubscribe = onSnapshot(
       collection(db, "companies", mfgId, "products"),
       (snapshot) => {
@@ -40834,32 +42179,42 @@ export default function App() {
     setExpandedResults((prev) => new Set([...prev, ...initialExpanded]));
     setResults(grouped);
 
-    setUnmatchedBazisItems([]);
-    setBazisFasteners([]);
-    setDetailedFastenersMode(false);
-    setManualFittings({});
-    setCustomFittingQuantities({});
-    setRemovedFittings({});
-    setAddedProducts([]);
-    setAddedServices([]);
+    const isB24DealActive = Boolean(b24Context?.dealId || String(currentProjectId || "").startsWith("b24_deal_"));
+    const preserveExistingHardware = isB24DealActive && !options?.skipHardwareModal;
+
+    if (!preserveExistingHardware) {
+      setUnmatchedBazisItems([]);
+      setBazisFasteners([]);
+      setDetailedFastenersMode(false);
+      setManualFittings({});
+      setCustomFittingQuantities({});
+      setRemovedFittings({});
+      setAddedProducts([]);
+      setAddedServices([]);
+    }
     setCurrentProjectTotal(0);
     setCurrentSummaryRows([]);
 
     const fileNameWithoutExt = fileName.replace(/\.[^/.]+$/, "");
-    const newProjectId = Date.now().toString();
-    setCurrentProjectId(newProjectId);
-    setCurrentProjectName(fileNameWithoutExt);
+    const targetProjectId = isB24DealActive
+      ? (currentProjectId || `b24_deal_${b24Context.dealId}`)
+      : Date.now().toString();
+    const targetProjectName = (isB24DealActive && currentProjectName && currentProjectName !== "Новый проект")
+      ? currentProjectName
+      : fileNameWithoutExt;
+    setCurrentProjectId(targetProjectId);
+    setCurrentProjectName(targetProjectName);
 
-    saveProject(fileNameWithoutExt, true, {
-      projectId: newProjectId,
+    saveProject(targetProjectName, true, {
+      projectId: targetProjectId,
       results: grouped,
       currentProjectTotal: 0,
       currentSummaryRows: [],
-      addedProducts: [],
-      addedServices: [],
-      unmatchedBazisItems: [],
-      bazisFasteners: [],
-      detailedFastenersMode: false,
+      addedProducts: preserveExistingHardware ? addedProducts : [],
+      addedServices: preserveExistingHardware ? addedServices : [],
+      unmatchedBazisItems: preserveExistingHardware ? unmatchedBazisItems : [],
+      bazisFasteners: preserveExistingHardware ? bazisFasteners : [],
+      detailedFastenersMode: preserveExistingHardware ? detailedFastenersMode : false,
     });
 
     setActiveTab("calculator");
@@ -41359,16 +42714,35 @@ export default function App() {
       }
     });
 
-    setAddedProducts(matchedProductsList);
-    setAddedServices([]);
-    setManualFittings({});
-    setCustomFittingQuantities({});
-    setRemovedFittings({});
+    const isB24DealActive = Boolean(b24Context?.dealId || String(currentProjectId || "").startsWith("b24_deal_"));
+    const mergedProducts = (() => {
+      if (!isB24DealActive) return matchedProductsList;
+      const updated = [...addedProducts];
+      matchedProductsList.forEach((mp) => {
+        const idx = updated.findIndex((p) => String(p.id) === String(mp.id) || (mp.article && p.article && String(p.article) === String(mp.article)));
+        if (idx !== -1) {
+          updated[idx] = { ...updated[idx], ...mp };
+        } else {
+          updated.push(mp);
+        }
+      });
+      return updated;
+    })();
+    const mergedUnmatched = isB24DealActive ? [...unmatchedBazisItems, ...unmatchedBazisItemsList] : unmatchedBazisItemsList;
+    const mergedFasteners = isB24DealActive ? [...bazisFasteners, ...bazisFastenersList] : bazisFastenersList;
+
+    setAddedProducts(mergedProducts);
+    if (!isB24DealActive) {
+      setAddedServices([]);
+      setManualFittings({});
+      setCustomFittingQuantities({});
+      setRemovedFittings({});
+    }
     setCurrentProjectTotal(0);
     setCurrentSummaryRows([]);
 
-    setUnmatchedBazisItems(unmatchedBazisItemsList);
-    setBazisFasteners(bazisFastenersList);
+    setUnmatchedBazisItems(mergedUnmatched);
+    setBazisFasteners(mergedFasteners);
     setDetailedFastenersMode(false);
     setSheetConfigs((prev) => ({ ...prev, ...initialSheetConfigs }));
     setRotations(initialRotations);
@@ -41377,19 +42751,24 @@ export default function App() {
     setResults(grouped);
 
     const fileNameWithoutExt = fileName.replace(/\.[^/.]+$/, "");
-    const newProjectId = Date.now().toString();
-    setCurrentProjectId(newProjectId);
-    setCurrentProjectName(fileNameWithoutExt);
+    const targetProjectId = isB24DealActive
+      ? (currentProjectId || `b24_deal_${b24Context.dealId}`)
+      : Date.now().toString();
+    const targetProjectName = (isB24DealActive && currentProjectName && currentProjectName !== "Новый проект")
+      ? currentProjectName
+      : fileNameWithoutExt;
+    setCurrentProjectId(targetProjectId);
+    setCurrentProjectName(targetProjectName);
 
-    saveProject(fileNameWithoutExt, true, {
-      projectId: newProjectId,
+    saveProject(targetProjectName, true, {
+      projectId: targetProjectId,
       results: grouped,
       currentProjectTotal: 0,
       currentSummaryRows: [],
-      addedProducts: matchedProductsList,
-      addedServices: [],
-      unmatchedBazisItems: unmatchedBazisItemsList,
-      bazisFasteners: bazisFastenersList,
+      addedProducts: mergedProducts,
+      addedServices: isB24DealActive ? addedServices : [],
+      unmatchedBazisItems: mergedUnmatched,
+      bazisFasteners: mergedFasteners,
       detailedFastenersMode: false,
     });
 
@@ -41449,52 +42828,51 @@ export default function App() {
       }
     });
 
+    const nextAddedProducts = [...addedProducts];
     if (hardwareToAdd.length > 0) {
-      setAddedProducts((prev) => {
-        const updated = [...prev];
-        hardwareToAdd.forEach((mp) => {
-          const existingIdx = updated.findIndex((p) => String(p.id) === String(mp.id) || (mp.article && p.article && String(p.article) === String(mp.article)));
-          if (existingIdx !== -1) {
-            const currentQty = updated[existingIdx].quantity || updated[existingIdx].qty || 0;
-            updated[existingIdx] = {
-              ...updated[existingIdx],
-              quantity: currentQty + mp.quantity,
-              qty: currentQty + mp.quantity,
-            };
-          } else {
-            updated.push(mp);
-          }
-        });
-        return updated;
+      hardwareToAdd.forEach((mp) => {
+        const existingIdx = nextAddedProducts.findIndex((p) => String(p.id) === String(mp.id) || (mp.article && p.article && String(p.article) === String(mp.article)));
+        if (existingIdx !== -1) {
+          const currentQty = nextAddedProducts[existingIdx].quantity || nextAddedProducts[existingIdx].qty || 0;
+          nextAddedProducts[existingIdx] = {
+            ...nextAddedProducts[existingIdx],
+            quantity: currentQty + mp.quantity,
+            qty: currentQty + mp.quantity,
+          };
+        } else {
+          nextAddedProducts.push(mp);
+        }
       });
+      setAddedProducts(nextAddedProducts);
     }
 
+    const nextUnmatchedItems = unmatchedToAdd.length > 0
+      ? [...unmatchedBazisItems, ...unmatchedToAdd]
+      : [...unmatchedBazisItems];
     if (unmatchedToAdd.length > 0) {
-      setUnmatchedBazisItems((prev) => [...prev, ...unmatchedToAdd]);
+      setUnmatchedBazisItems(nextUnmatchedItems);
     }
 
+    const nextBazisFasteners = [...bazisFasteners];
     if (fastenersToAdd.length > 0) {
-      setBazisFasteners((prev) => {
-        const updated = [...prev];
-        fastenersToAdd.forEach((nf) => {
-          const existingIdx = updated.findIndex((f) => f.name.toLowerCase().trim() === nf.name.toLowerCase().trim());
-          if (existingIdx !== -1) {
-            updated[existingIdx] = {
-              ...updated[existingIdx],
-              qty: (updated[existingIdx].qty || 0) + nf.qty,
-            };
-          } else {
-            updated.push(nf);
-          }
-        });
-        return updated;
+      fastenersToAdd.forEach((nf) => {
+        const existingIdx = nextBazisFasteners.findIndex((f) => f.name.toLowerCase().trim() === nf.name.toLowerCase().trim());
+        if (existingIdx !== -1) {
+          nextBazisFasteners[existingIdx] = {
+            ...nextBazisFasteners[existingIdx],
+            qty: (nextBazisFasteners[existingIdx].qty || 0) + nf.qty,
+          };
+        } else {
+          nextBazisFasteners.push(nf);
+        }
       });
+      setBazisFasteners(nextBazisFasteners);
     }
 
-    saveProject(currentProjectName, true, {
-      unmatchedBazisItems: [...unmatchedBazisItems, ...unmatchedToAdd],
-      bazisFasteners: [...bazisFasteners, ...fastenersToAdd],
-      addedProducts: [...addedProducts, ...hardwareToAdd],
+    saveProject(currentProjectName || "Новый проект", true, {
+      unmatchedBazisItems: nextUnmatchedItems,
+      bazisFasteners: nextBazisFasteners,
+      addedProducts: nextAddedProducts,
     });
 
     setBazisHardwareModalData(null);
@@ -42093,13 +43471,30 @@ export default function App() {
       }
     }
 
-    setUnmatchedBazisItems([]);
-    setBazisFasteners([]);
-    setDetailedFastenersMode(false);
-    setManualFittings({});
-    setCustomFittingQuantities({});
-    setRemovedFittings({});
-    setAddedProducts(matchedProductsList);
+    const isB24DealActive = Boolean(b24Context?.dealId || String(currentProjectId || "").startsWith("b24_deal_"));
+    const nextPro100Products = (() => {
+      if (!isB24DealActive) return matchedProductsList;
+      const updated = [...addedProducts];
+      matchedProductsList.forEach((mp) => {
+        const idx = updated.findIndex((p) => String(p.id) === String(mp.id) || (mp.article && p.article && String(p.article) === String(mp.article)));
+        if (idx !== -1) {
+          updated[idx] = { ...updated[idx], ...mp };
+        } else {
+          updated.push(mp);
+        }
+      });
+      return updated;
+    })();
+
+    if (!isB24DealActive) {
+      setUnmatchedBazisItems([]);
+      setBazisFasteners([]);
+      setDetailedFastenersMode(false);
+      setManualFittings({});
+      setCustomFittingQuantities({});
+      setRemovedFittings({});
+    }
+    setAddedProducts(nextPro100Products);
 
     if (matchedProductsList.length > 0) {
       const totalQty = matchedProductsList.reduce((acc, item) => acc + item.quantity, 0);
@@ -42116,20 +43511,25 @@ export default function App() {
     setResults(grouped);
 
     const fileNameWithoutExt = fileName.replace(/\.[^/.]+$/, "");
-    const newProjectId = Date.now().toString();
-    setCurrentProjectId(newProjectId);
-    setCurrentProjectName(fileNameWithoutExt);
+    const targetProjectId = isB24DealActive
+      ? (currentProjectId || `b24_deal_${b24Context.dealId}`)
+      : Date.now().toString();
+    const targetProjectName = (isB24DealActive && currentProjectName && currentProjectName !== "Новый проект")
+      ? currentProjectName
+      : fileNameWithoutExt;
+    setCurrentProjectId(targetProjectId);
+    setCurrentProjectName(targetProjectName);
 
-    saveProject(fileNameWithoutExt, true, {
-      projectId: newProjectId,
+    saveProject(targetProjectName, true, {
+      projectId: targetProjectId,
       results: grouped,
       currentProjectTotal: 0,
       currentSummaryRows: [],
-      addedProducts: matchedProductsList,
-      addedServices: [],
-      unmatchedBazisItems: [],
-      bazisFasteners: [],
-      detailedFastenersMode: false
+      addedProducts: nextPro100Products,
+      addedServices: isB24DealActive ? addedServices : [],
+      unmatchedBazisItems: isB24DealActive ? unmatchedBazisItems : [],
+      bazisFasteners: isB24DealActive ? bazisFasteners : [],
+      detailedFastenersMode: isB24DealActive ? detailedFastenersMode : false,
     });
 
     setActiveTab("calculator");
@@ -42576,6 +43976,94 @@ export default function App() {
     }
   };
 
+  const buildProjectStateHash = (p: {
+    total?: number;
+    results?: any;
+    selectedDecor?: any;
+    addedProducts?: any[];
+    addedServices?: any[];
+    unmatchedBazisItems?: any[];
+    bazisFasteners?: any[];
+    detailedFastenersMode?: boolean;
+    manualFittings?: any;
+    customFittingQuantities?: any;
+    removedFittings?: any;
+    prices?: any;
+    edgePrices?: any;
+    worktopCuts?: any;
+    gluedEdgeDecor?: any;
+    serviceData?: any;
+    furnitureType?: string;
+    checklistRefused?: any;
+    sheetConfigs?: any;
+    rotations?: any;
+    textureAlignments?: any;
+    edgeToEdge?: any;
+    edgeThickness?: any;
+    edgeDecor?: any;
+    facadeType?: any;
+    facadeCustomType?: any;
+    facadeCategory?: any;
+    facadeMilling?: any;
+    facadeThicknessOverride?: any;
+    mergedMaterials?: any;
+    spareSheets?: any;
+    isModularProgram?: boolean;
+    activeSegment?: string;
+    calcMode?: string;
+    cuttingType?: string;
+    trimming?: number;
+    kerf?: number;
+    currentSummaryRows?: any[];
+    constructorScene?: any;
+  }) => {
+    try {
+      return JSON.stringify({
+        total: Math.round((p.total || 0) * 100),
+        results: p.results || null,
+        selectedDecor: p.selectedDecor || {},
+        addedProducts: p.addedProducts || [],
+        addedServices: p.addedServices || [],
+        unmatchedBazisItems: p.unmatchedBazisItems || [],
+        bazisFasteners: p.bazisFasteners || [],
+        detailedFastenersMode: Boolean(p.detailedFastenersMode),
+        manualFittings: p.manualFittings || {},
+        customFittingQuantities: p.customFittingQuantities || {},
+        removedFittings: p.removedFittings || {},
+        prices: p.prices || {},
+        edgePrices: p.edgePrices || {},
+        worktopCuts: p.worktopCuts || {},
+        gluedEdgeDecor: p.gluedEdgeDecor || {},
+        serviceData: p.serviceData || null,
+        furnitureType: p.furnitureType || "",
+        checklistRefused: p.checklistRefused || {},
+        sheetConfigs: p.sheetConfigs || {},
+        rotations: p.rotations || {},
+        textureAlignments: p.textureAlignments || {},
+        edgeToEdge: p.edgeToEdge || {},
+        edgeThickness: p.edgeThickness || {},
+        edgeDecor: p.edgeDecor || {},
+        facadeType: p.facadeType || {},
+        facadeCustomType: p.facadeCustomType || {},
+        facadeCategory: p.facadeCategory || {},
+        facadeMilling: p.facadeMilling || {},
+        facadeThicknessOverride: p.facadeThicknessOverride || {},
+        mergedMaterials: p.mergedMaterials || {},
+        spareSheets: p.spareSheets || {},
+        isModularProgram: Boolean(p.isModularProgram),
+        activeSegment: p.activeSegment || "Средний",
+        calcMode: p.calcMode || "area",
+        cuttingType: p.cuttingType || "saw",
+        trimming: p.trimming ?? 10,
+        kerf: p.kerf ?? 4,
+        currentSummaryRows: p.currentSummaryRows || [],
+        constructorScene: p.constructorScene || null,
+      });
+    } catch (_) {
+      return String(Date.now());
+    }
+  };
+
   const saveProject = async (
     name?: string,
     silent: boolean = false,
@@ -42590,17 +44078,28 @@ export default function App() {
       bazisFasteners?: any[];
       detailedFastenersMode?: boolean;
       constructorScene?: ConstructorSceneData | null;
+      manualFittings?: Record<string, string[]>;
+      customFittingQuantities?: Record<string, number>;
+      removedFittings?: Record<string, boolean>;
+      furnitureType?: string;
+      checklistRefused?: Record<string, boolean>;
     }
   ) => {
     try {
-      const activeResults = overrideData?.results || results;
+      const activeResults = overrideData?.results !== undefined ? overrideData.results : results;
       const activeTotal = overrideData?.currentProjectTotal !== undefined ? overrideData.currentProjectTotal : currentProjectTotal;
-      const activeSummaryRows = overrideData?.currentSummaryRows || currentSummaryRows;
-      const activeProducts = overrideData?.addedProducts || addedProducts;
-      const activeServices = overrideData?.addedServices || addedServices;
-      const activeUnmatchedBazis = overrideData?.unmatchedBazisItems || unmatchedBazisItems;
-      const activeBazisFasteners = overrideData?.bazisFasteners || bazisFasteners;
+      const activeSummaryRows = overrideData?.currentSummaryRows !== undefined ? overrideData.currentSummaryRows : currentSummaryRows;
+      const activeProducts = overrideData?.addedProducts !== undefined ? overrideData.addedProducts : addedProducts;
+      const activeServices = overrideData?.addedServices !== undefined ? overrideData.addedServices : addedServices;
+      const activeUnmatchedBazis = overrideData?.unmatchedBazisItems !== undefined ? overrideData.unmatchedBazisItems : unmatchedBazisItems;
+      const activeBazisFasteners = overrideData?.bazisFasteners !== undefined ? overrideData.bazisFasteners : bazisFasteners;
       const activeDetailedFastenersMode = overrideData?.detailedFastenersMode !== undefined ? overrideData.detailedFastenersMode : detailedFastenersMode;
+      const activeManualFittings = overrideData?.manualFittings !== undefined ? overrideData.manualFittings : manualFittings;
+      const activeCustomFittingQuantities = overrideData?.customFittingQuantities !== undefined ? overrideData.customFittingQuantities : customFittingQuantities;
+      const activeRemovedFittings = overrideData?.removedFittings !== undefined ? overrideData.removedFittings : removedFittings;
+      const activeFurnitureType = overrideData?.furnitureType !== undefined ? overrideData.furnitureType : furnitureType;
+      const activeChecklistRefused = overrideData?.checklistRefused !== undefined ? overrideData.checklistRefused : checklistRefused;
+      const activeConstructorScene = overrideData?.constructorScene !== undefined ? overrideData.constructorScene : currentConstructorScene;
 
       const projectId = overrideData?.projectId || currentProjectId || Date.now().toString();
       const projectName = name || currentProjectName || "Новый проект";
@@ -42630,7 +44129,7 @@ export default function App() {
             customerType: customerType,
           };
 
-      const currentHardwareTotal = activeProducts.reduce((acc: number, p: any) => acc + (Number(p.price || 0) * Number(p.quantity || p.qty || 1)), 0);
+      const currentHardwareTotal = (activeProducts || []).reduce((acc: number, p: any) => acc + (Number(p.price || 0) * Number(p.quantity || p.qty || 1)), 0);
       const freshSummary = buildProjectsSummary([
         {
           id: projectId,
@@ -42650,7 +44149,58 @@ export default function App() {
         },
       ]);
 
+      const resolvedConstructorScene = activeConstructorScene || existingProject?.constructorScene || existingProject?.data?.constructorScene || null;
+      const resolvedB24DealIdStr = (() => {
+        const dId = b24Context?.dealId || existingProject?.bitrix24DealId || existingProject?.b24DealId || existingProject?.dealId || existingProject?.data?.bitrix24DealId || existingProject?.data?.b24DealId;
+        if (dId) return String(dId);
+        const m = String(projectId || "").match(/b24_deal_(\d+)/);
+        return m ? m[1] : undefined;
+      })();
+      const resolvedB24DealIdNum = (() => {
+        const dId = b24Context?.dealId || existingProject?.b24DealId || existingProject?.bitrix24DealId || existingProject?.dealId || existingProject?.data?.b24DealId || existingProject?.data?.bitrix24DealId;
+        if (dId) return Number(dId) || dId;
+        const m = String(projectId || "").match(/b24_deal_(\d+)/);
+        return m ? parseInt(m[1], 10) : undefined;
+      })();
+
+      const preservedMeta: Record<string, any> = {};
+      const metaKeys = [
+        "contractNumber",
+        "contractDate",
+        "leadTimeDays",
+        "readyDate",
+        "sketches",
+        "setId",
+        "isFormalized",
+        "isContractSigned",
+        "isPartnerOrder",
+        "originalSalonId",
+        "sourceCompanyId",
+        "customerName",
+        "phone",
+        "createdAt",
+        "paymentMethod",
+        "paymentPartsCount",
+        "paymentPercentages",
+        "paymentAmounts",
+        "paymentRestAmount",
+        "transferStatus",
+        "transferredAt",
+        "acceptedAt",
+        "manufacturerCompanyId",
+        "manufacturerCompanyName",
+        "isDeleted",
+        "deletedAt",
+        "deletedBy",
+      ];
+      metaKeys.forEach((k) => {
+        if (existingProject && existingProject[k] !== undefined) {
+          preservedMeta[k] = existingProject[k];
+        }
+      });
+
       const projectData: any = {
+        ...preservedMeta,
         id: projectId,
         name: projectName,
         updatedAt: new Date().toISOString(),
@@ -42661,39 +44211,20 @@ export default function App() {
         totalPrice: activeTotal,
         totalHardwareCost: currentHardwareTotal,
         summary: freshSummary,
-        type: furnitureType || facadeType || "Мебель",
+        type: activeFurnitureType || facadeType || "Мебель",
         companyId: companyData?.id || "",
         manufacturerId: companyData?.manufacturerId || null,
         productionFormat: companyData?.productionFormat || productionFormat || null,
-        constructorScene: overrideData?.constructorScene !== undefined ? overrideData.constructorScene : (currentConstructorScene || existingProject?.constructorScene || existingProject?.data?.constructorScene || null),
-        bitrix24DealId: (() => {
-          const dId = b24Context?.dealId || existingProject?.bitrix24DealId || existingProject?.b24DealId || existingProject?.dealId || existingProject?.data?.bitrix24DealId || existingProject?.data?.b24DealId;
-          if (dId) return String(dId);
-          const m = String(projectId || "").match(/b24_deal_(\d+)/);
-          return m ? m[1] : undefined;
-        })(),
-        b24DealId: (() => {
-          const dId = b24Context?.dealId || existingProject?.b24DealId || existingProject?.bitrix24DealId || existingProject?.dealId || existingProject?.data?.b24DealId || existingProject?.data?.bitrix24DealId;
-          if (dId) return Number(dId) || dId;
-          const m = String(projectId || "").match(/b24_deal_(\d+)/);
-          return m ? parseInt(m[1], 10) : undefined;
-        })(),
+        constructorScene: resolvedConstructorScene,
+        bitrix24DealId: resolvedB24DealIdStr,
+        b24DealId: resolvedB24DealIdNum,
         data: {
+          ...(existingProject?.data?.constructorRawData ? { constructorRawData: existingProject.data.constructorRawData } : {}),
           companyId: companyData?.id || "",
           manufacturerId: companyData?.manufacturerId || null,
           productionFormat: companyData?.productionFormat || productionFormat || null,
-          bitrix24DealId: (() => {
-            const dId = b24Context?.dealId || existingProject?.bitrix24DealId || existingProject?.b24DealId || existingProject?.dealId || existingProject?.data?.bitrix24DealId || existingProject?.data?.b24DealId;
-            if (dId) return String(dId);
-            const m = String(projectId || "").match(/b24_deal_(\d+)/);
-            return m ? m[1] : undefined;
-          })(),
-          b24DealId: (() => {
-            const dId = b24Context?.dealId || existingProject?.b24DealId || existingProject?.bitrix24DealId || existingProject?.dealId || existingProject?.data?.b24DealId || existingProject?.data?.bitrix24DealId;
-            if (dId) return Number(dId) || dId;
-            const m = String(projectId || "").match(/b24_deal_(\d+)/);
-            return m ? parseInt(m[1], 10) : undefined;
-          })(),
+          bitrix24DealId: resolvedB24DealIdStr,
+          b24DealId: resolvedB24DealIdNum,
           createdByPhoto: createdByPhotoValue,
           summary: freshSummary,
           summaryRows: activeSummaryRows,
@@ -42705,6 +44236,7 @@ export default function App() {
           trimming,
           kerf,
           rotations,
+          textureAlignments,
           cuttingType,
           calcMode,
           edgeToEdge,
@@ -42713,13 +44245,14 @@ export default function App() {
           edgeDecor,
           worktopCuts,
           gluedEdgeDecor,
-          furnitureType,
-          checklistRefused,
+          furnitureType: activeFurnitureType,
+          checklistRefused: activeChecklistRefused,
           facadeCustomType,
           facadeCategory,
           facadeMilling,
           facadeThicknessOverride,
           mergedMaterials,
+          spareSheets,
           addedProducts: activeProducts,
           addedServices: activeServices,
           unmatchedBazisItems: activeUnmatchedBazis,
@@ -42729,57 +44262,78 @@ export default function App() {
           isModularProgram,
           modularAsked,
           activeSegment,
-          manualFittings,
-          customFittingQuantities,
-          removedFittings,
+          manualFittings: activeManualFittings,
+          customFittingQuantities: activeCustomFittingQuantities,
+          removedFittings: activeRemovedFittings,
           coefficientsSnapshot: coeffSnapshotToSave,
           pricingApplied: selectedProjectCoefficientsMode,
           coefficients: JSON.parse(JSON.stringify(coefficients)),
           resolvedCoefficients: JSON.parse(JSON.stringify(currentCoefficients)),
-          constructorScene: overrideData?.constructorScene !== undefined ? overrideData.constructorScene : (currentConstructorScene || existingProject?.constructorScene || existingProject?.data?.constructorScene || null),
+          constructorScene: resolvedConstructorScene,
         },
       };
 
-      if (!currentProjectId && !overrideData?.projectId) {
-        projectData.createdAt = new Date().toISOString();
-      } else if (overrideData?.projectId) {
+      if (!projectData.createdAt) {
         projectData.createdAt = new Date().toISOString();
       }
 
-      // Не ждем ответа от сервера (await), чтобы оффлайн сохранение работало мгновенно
-      setDoc(
-        doc(db, "companies", companyData.id, "projects", projectId),
-        projectData,
-        { merge: true },
-      ).then(() => {
-        setProjects(prev => {
-          const idx = prev.findIndex(p => p.id === projectId);
-          if (idx !== -1) {
-            const next = [...prev];
-            next[idx] = { ...next[idx], ...projectData, };
-            return next;
-          }
-          return [...prev, {id: projectId, ...projectData}];
-        });
-        const stableTotal = Math.round((activeTotal || 0) * 100);
-        const currentStateHash = JSON.stringify({
-          total: stableTotal,
-          results: activeResults,
-          selectedDecor,
-          addedProducts: activeProducts,
-          addedServices: activeServices,
-        });
-        setLastSavedHash(currentStateHash);
-        setLastSyncedAt(new Date());
-        setIsSyncing(false);
-        setQuotaExceeded(false);
-      }).catch((error) => {
-        console.error("Ошибка фонового сохранения проекта:", error);
-        setIsSyncing(false);
-        if (error.code === 'resource-exhausted' || error.message?.includes('quota')) {
-          setQuotaExceeded(true);
-        }
+      const currentStateHash = buildProjectStateHash({
+        total: activeTotal,
+        results: activeResults,
+        selectedDecor,
+        addedProducts: activeProducts,
+        addedServices: activeServices,
+        unmatchedBazisItems: activeUnmatchedBazis,
+        bazisFasteners: activeBazisFasteners,
+        detailedFastenersMode: activeDetailedFastenersMode,
+        manualFittings: activeManualFittings,
+        customFittingQuantities: activeCustomFittingQuantities,
+        removedFittings: activeRemovedFittings,
+        prices,
+        edgePrices,
+        worktopCuts,
+        gluedEdgeDecor,
+        serviceData,
+        furnitureType: activeFurnitureType,
+        checklistRefused: activeChecklistRefused,
+        sheetConfigs,
+        rotations,
+        textureAlignments,
+        edgeToEdge,
+        edgeThickness,
+        edgeDecor,
+        facadeType,
+        facadeCustomType,
+        facadeCategory,
+        facadeMilling,
+        facadeThicknessOverride,
+        mergedMaterials,
+        spareSheets,
+        isModularProgram,
+        activeSegment,
+        calcMode,
+        cuttingType,
+        trimming,
+        kerf,
+        currentSummaryRows: activeSummaryRows,
+        constructorScene: resolvedConstructorScene,
       });
+
+      activeSavingProjectIdsRef.current.add(projectId);
+      recentProjectSaveAtRef.current[projectId] = Date.now();
+      setProjects((prev) => {
+        const idx = prev.findIndex((p) => p.id === projectId);
+        if (idx !== -1) {
+          const next = [...prev];
+          next[idx] = { ...next[idx], ...projectData };
+          return next;
+        }
+        return [...prev, { id: projectId, ...projectData }];
+      });
+      setLastSavedHash(currentStateHash);
+      isDirtyRef.current = false;
+      setCurrentProjectId(projectId);
+      setCurrentProjectName(projectName);
 
       if (b24Context?.dealId) {
         try {
@@ -42789,8 +44343,31 @@ export default function App() {
         }
       }
 
-      setCurrentProjectId(projectId);
-      setCurrentProjectName(projectName);
+      if (companyData?.id) {
+        setIsSyncing(true);
+        try {
+          // Use merge: false so removed hardware arrays/fittings stay removed on the server
+          await setDoc(
+            doc(db, "companies", companyData.id, "projects", projectId),
+            projectData,
+            { merge: false },
+          );
+          recentProjectSaveAtRef.current[projectId] = Date.now();
+          setLastSyncedAt(new Date());
+          setQuotaExceeded(false);
+        } catch (error: any) {
+          console.error("Ошибка сохранения проекта:", error);
+          if (error?.code === "resource-exhausted" || error?.message?.includes("quota")) {
+            setQuotaExceeded(true);
+          }
+        } finally {
+          activeSavingProjectIdsRef.current.delete(projectId);
+          setIsSyncing(false);
+        }
+      } else {
+        activeSavingProjectIdsRef.current.delete(projectId);
+      }
+
       if (!silent) {
         showAlert(
           "Успех",
@@ -42803,7 +44380,7 @@ export default function App() {
       handleDbError(
         error,
         OperationType.WRITE,
-        `companies/${companyData.id}/projects`,
+        `companies/${companyData?.id}/projects`,
       );
     }
   };
@@ -42866,35 +44443,68 @@ export default function App() {
       return;
     }
 
-    const stableTotal = Math.round((currentProjectTotal || 0) * 100);
-    const rawState = {
-      total: stableTotal,
+    const currentStateHash = buildProjectStateHash({
+      total: currentProjectTotal,
       results,
       selectedDecor,
       addedProducts,
       addedServices,
-    };
-    
-    // Custom stringifier to deal with circular refs (shouldn't be any, but just in case)
-    const currentStateHash = JSON.stringify(rawState);
+      unmatchedBazisItems,
+      bazisFasteners,
+      detailedFastenersMode,
+      manualFittings,
+      customFittingQuantities,
+      removedFittings,
+      prices,
+      edgePrices,
+      worktopCuts,
+      gluedEdgeDecor,
+      serviceData,
+      furnitureType,
+      checklistRefused,
+      sheetConfigs,
+      rotations,
+      textureAlignments,
+      edgeToEdge,
+      edgeThickness,
+      edgeDecor,
+      facadeType,
+      facadeCustomType,
+      facadeCategory,
+      facadeMilling,
+      facadeThicknessOverride,
+      mergedMaterials,
+      spareSheets,
+      isModularProgram,
+      activeSegment,
+      calcMode,
+      cuttingType,
+      trimming,
+      kerf,
+      currentSummaryRows,
+      constructorScene: currentConstructorScene,
+    });
     isDirtyRef.current = currentStateHash !== lastSavedHash;
 
     if (!autoSaveEnabled || !currentProjectId || !currentProjectName) return;
     if (activeTab === "b24_dashboard" || activeTab === "projects") return;
 
+    const stableTotal = Math.round((currentProjectTotal || 0) * 100);
     const hasCalcResults = Boolean(results && Object.keys(results).length > 0);
     const hasProductsOrServices =
       (Array.isArray(addedProducts) && addedProducts.length > 0) ||
-      (Array.isArray(addedServices) && addedServices.length > 0);
+      (Array.isArray(addedServices) && addedServices.length > 0) ||
+      (Array.isArray(unmatchedBazisItems) && unmatchedBazisItems.length > 0) ||
+      (Array.isArray(bazisFasteners) && bazisFasteners.length > 0);
     const has3DScene = Boolean(currentConstructorScene);
-    if (stableTotal === 0 && !hasCalcResults && !hasProductsOrServices && !has3DScene) {
+    if (!lastSavedHash && stableTotal === 0 && !hasCalcResults && !hasProductsOrServices && !has3DScene) {
       return;
     }
 
     if (currentStateHash !== lastSavedHash) {
       const timer = setTimeout(() => {
         saveProject(currentProjectName, true);
-      }, 1500); // 1.5 sec debounce
+      }, 1200);
       return () => clearTimeout(timer);
     }
   }, [
@@ -42905,9 +44515,43 @@ export default function App() {
     selectedDecor,
     addedProducts,
     addedServices,
+    unmatchedBazisItems,
+    bazisFasteners,
+    detailedFastenersMode,
+    manualFittings,
+    customFittingQuantities,
+    removedFittings,
+    prices,
+    edgePrices,
+    worktopCuts,
+    gluedEdgeDecor,
+    serviceData,
+    furnitureType,
+    checklistRefused,
+    sheetConfigs,
+    rotations,
+    textureAlignments,
+    edgeToEdge,
+    edgeThickness,
+    edgeDecor,
+    facadeType,
+    facadeCustomType,
+    facadeCategory,
+    facadeMilling,
+    facadeThicknessOverride,
+    mergedMaterials,
+    spareSheets,
+    isModularProgram,
+    activeSegment,
+    calcMode,
+    cuttingType,
+    trimming,
+    kerf,
+    currentSummaryRows,
     currentConstructorScene,
     currentProjectId,
     currentProjectName,
+    lastSavedHash,
   ]);
 
   // Ensure that when opening a Bitrix24 Deal tab, if a linked project exists for this deal (including transferred partner orders), it loads into the active view
@@ -43192,7 +44836,8 @@ export default function App() {
   };
 
   const loadProject = (project: any) => {
-    const d = project.data;
+    const d = project.data || {};
+    let loadedResults: any = null;
     if (d.results) {
       // Ensure all details have IDs for individual rotation to work
       const healedResults = { ...d.results };
@@ -43206,44 +44851,84 @@ export default function App() {
           );
         }
       });
+      loadedResults = healedResults;
       setResults(healedResults);
+    } else if (!d?.constructorRawData) {
+      setResults(null);
     }
-    if (d.selectedDecor) setSelectedDecor(d.selectedDecor);
-    if (d.prices) setPrices(d.prices);
-    if (d.facadeType) setFacadeType(d.facadeType);
-    if (d.sheetConfigs) setSheetConfigs(d.sheetConfigs);
-    if (d.trimming !== undefined) setTrimming(d.trimming);
-    if (d.kerf !== undefined) setKerf(d.kerf);
-    if (d.rotations) setRotations(d.rotations);
-    if (d.cuttingType) setCuttingType(d.cuttingType);
-    if (d.calcMode && (d.calcMode === "area" || d.calcMode === "coefficients")) setCalcMode(d.calcMode);
-    if (d.edgeToEdge) setEdgeToEdge(d.edgeToEdge);
-    if (d.edgePrices) setEdgePrices(d.edgePrices);
-    if (d.edgeThickness) setEdgeThickness(d.edgeThickness);
-    if (d.edgeDecor) setEdgeDecor(d.edgeDecor);
-    if (d.worktopCuts) setWorktopCuts(d.worktopCuts);
-    if (d.gluedEdgeDecor) setGluedEdgeDecor(d.gluedEdgeDecor);
-    if (d.facadeCustomType) setFacadeCustomType(d.facadeCustomType);
-    if (d.facadeCategory) setFacadeCategory(d.facadeCategory);
-    if (d.facadeMilling) setFacadeMilling(d.facadeMilling);
-    if (d.facadeThicknessOverride)
-      setFacadeThicknessOverride(d.facadeThicknessOverride);
-    setMergedMaterials(d.mergedMaterials || {});
-    if (d.addedProducts) setAddedProducts(d.addedProducts);
-    if (d.addedServices) setAddedServices(d.addedServices);
-    setUnmatchedBazisItems(d.unmatchedBazisItems || []);
-    setBazisFasteners(d.bazisFasteners || []);
-    setDetailedFastenersMode(d.detailedFastenersMode ?? false);
+    const nextSelectedDecor = d.selectedDecor || {};
+    const nextPrices = d.prices || {};
+    const nextFacadeType = d.facadeType || {};
+    const nextSheetConfigs = d.sheetConfigs || {};
+    const nextTrimming = d.trimming !== undefined ? d.trimming : 10;
+    const nextKerf = d.kerf !== undefined ? d.kerf : 4;
+    const nextRotations = d.rotations || {};
+    const nextTextureAlignments = d.textureAlignments || {};
+    const nextCuttingType = d.cuttingType || "saw";
+    const nextCalcMode = (d.calcMode === "area" || d.calcMode === "coefficients") ? d.calcMode : "area";
+    const nextEdgeToEdge = d.edgeToEdge || {};
+    const nextEdgePrices = d.edgePrices || {};
+    const nextEdgeThickness = d.edgeThickness || {};
+    const nextEdgeDecor = d.edgeDecor || {};
+    const nextWorktopCuts = d.worktopCuts || {};
+    const nextGluedEdgeDecor = d.gluedEdgeDecor || {};
+    const nextFacadeCustomType = d.facadeCustomType || {};
+    const nextFacadeCategory = d.facadeCategory || {};
+    const nextFacadeMilling = d.facadeMilling || {};
+    const nextFacadeThicknessOverride = d.facadeThicknessOverride || {};
+    const nextMergedMaterials = d.mergedMaterials || {};
+    const nextSpareSheets = d.spareSheets || {};
+    const nextAddedProducts = Array.isArray(d.addedProducts) ? d.addedProducts : [];
+    const nextAddedServices = Array.isArray(d.addedServices) ? d.addedServices : [];
+    const nextUnmatched = Array.isArray(d.unmatchedBazisItems) ? d.unmatchedBazisItems : [];
+    const nextFasteners = Array.isArray(d.bazisFasteners) ? d.bazisFasteners : [];
+    const nextDetailedFasteners = d.detailedFastenersMode ?? false;
+    const nextFurnitureType = d.furnitureType || "";
+    const nextChecklistRefused = d.checklistRefused || {};
+    const nextIsModular = d.isModularProgram ?? false;
+    const nextActiveSegment = d.activeSegment || "Средний";
+    const nextManualFittings = d.manualFittings || {};
+    const nextCustomFittingQuantities = d.customFittingQuantities || {};
+    const nextRemovedFittings = d.removedFittings || {};
+    const nextSummaryRows = Array.isArray(d.summaryRows) ? d.summaryRows : [];
+
+    setSelectedDecor(nextSelectedDecor);
+    setPrices(nextPrices);
+    setFacadeType(nextFacadeType);
+    setSheetConfigs(nextSheetConfigs);
+    setTrimming(nextTrimming);
+    setKerf(nextKerf);
+    setRotations(nextRotations);
+    setTextureAlignments(nextTextureAlignments);
+    setCuttingType(nextCuttingType);
+    setCalcMode(nextCalcMode);
+    setEdgeToEdge(nextEdgeToEdge);
+    setEdgePrices(nextEdgePrices);
+    setEdgeThickness(nextEdgeThickness);
+    setEdgeDecor(nextEdgeDecor);
+    setWorktopCuts(nextWorktopCuts);
+    setGluedEdgeDecor(nextGluedEdgeDecor);
+    setFacadeCustomType(nextFacadeCustomType);
+    setFacadeCategory(nextFacadeCategory);
+    setFacadeMilling(nextFacadeMilling);
+    setFacadeThicknessOverride(nextFacadeThicknessOverride);
+    setMergedMaterials(nextMergedMaterials);
+    setSpareSheets(nextSpareSheets);
+    setAddedProducts(nextAddedProducts);
+    setAddedServices(nextAddedServices);
+    setUnmatchedBazisItems(nextUnmatched);
+    setBazisFasteners(nextFasteners);
+    setDetailedFastenersMode(nextDetailedFasteners);
     if (d.serviceData) setServiceData(d.serviceData);
-    if (d.furnitureType) setFurnitureType(d.furnitureType);
-    if (d.checklistRefused) setChecklistRefused(d.checklistRefused);
-    setIsModularProgram(d.isModularProgram ?? false);
+    setFurnitureType(nextFurnitureType);
+    setChecklistRefused(nextChecklistRefused);
+    setIsModularProgram(nextIsModular);
     setModularAsked(d.modularAsked ?? false);
-    setActiveSegment(d.activeSegment || "Средний");
-    setManualFittings(d.manualFittings || {});
-    setCustomFittingQuantities(d.customFittingQuantities || {});
-    setRemovedFittings(d.removedFittings || {});
-    if (d.summaryRows) setCurrentSummaryRows(d.summaryRows);
+    setActiveSegment(nextActiveSegment);
+    setManualFittings(nextManualFittings);
+    setCustomFittingQuantities(nextCustomFittingQuantities);
+    setRemovedFittings(nextRemovedFittings);
+    setCurrentSummaryRows(nextSummaryRows);
 
     if (d.coefficientsSnapshot) {
       setLoadedProjectCoefficientsSnapshot(d.coefficientsSnapshot);
@@ -43291,6 +44976,51 @@ export default function App() {
 
     const sceneFromProj = project.constructorScene || d?.constructorScene || null;
     setCurrentConstructorScene(sceneFromProj);
+
+    const loadedHash = buildProjectStateHash({
+      total: project.totalPrice || 0,
+      results: loadedResults,
+      selectedDecor: nextSelectedDecor,
+      addedProducts: nextAddedProducts,
+      addedServices: nextAddedServices,
+      unmatchedBazisItems: nextUnmatched,
+      bazisFasteners: nextFasteners,
+      detailedFastenersMode: nextDetailedFasteners,
+      manualFittings: nextManualFittings,
+      customFittingQuantities: nextCustomFittingQuantities,
+      removedFittings: nextRemovedFittings,
+      prices: nextPrices,
+      edgePrices: nextEdgePrices,
+      worktopCuts: nextWorktopCuts,
+      gluedEdgeDecor: nextGluedEdgeDecor,
+      serviceData: d.serviceData || serviceData,
+      furnitureType: nextFurnitureType,
+      checklistRefused: nextChecklistRefused,
+      sheetConfigs: nextSheetConfigs,
+      rotations: nextRotations,
+      textureAlignments: nextTextureAlignments,
+      edgeToEdge: nextEdgeToEdge,
+      edgeThickness: nextEdgeThickness,
+      edgeDecor: nextEdgeDecor,
+      facadeType: nextFacadeType,
+      facadeCustomType: nextFacadeCustomType,
+      facadeCategory: nextFacadeCategory,
+      facadeMilling: nextFacadeMilling,
+      facadeThicknessOverride: nextFacadeThicknessOverride,
+      mergedMaterials: nextMergedMaterials,
+      spareSheets: nextSpareSheets,
+      isModularProgram: nextIsModular,
+      activeSegment: nextActiveSegment,
+      calcMode: nextCalcMode,
+      cuttingType: nextCuttingType,
+      trimming: nextTrimming,
+      kerf: nextKerf,
+      currentSummaryRows: nextSummaryRows,
+      constructorScene: sceneFromProj,
+    });
+    setLastSavedHash(loadedHash);
+    isDirtyRef.current = false;
+
     if (!d?.results && d?.constructorRawData && Array.isArray(d.constructorRawData)) {
       try {
         parseBazisPanelsReport(d.constructorRawData, `${project.name || "Проект_3D"}.b3d`, {
@@ -43429,19 +45159,35 @@ export default function App() {
     }
   };
 
-  const saveProductCategories = async (newCategories: string[]) => {
+  const saveProductCategories = async (
+    newCategories: string[],
+    nextSchemas?: CategorySchemasMap,
+  ) => {
     if (!companyData?.id) return;
+    const schemasToSave = nextSchemas !== undefined ? nextSchemas : categorySchemas;
     try {
       await setDoc(
         doc(db, "companies", companyData.id, "settings", "categories"),
         {
           categories: newCategories,
+          categorySchemas: schemasToSave,
+          _allowEmptyValues: true,
         },
         { merge: true },
       );
+      const cacheKey = `meb_cache:/api/db/doc/companies/${companyData.id}/settings/categories`;
+      let existingCached: any = {};
+      try {
+        const rawCached = (await idbCache.get(cacheKey)) || localStorage.getItem(cacheKey);
+        if (rawCached) existingCached = JSON.parse(rawCached) || {};
+      } catch (e) {}
       await safeSetLocalStorage(
-        `meb_cache:/api/db/doc/companies/${companyData.id}/settings/categories`,
-        JSON.stringify({ categories: newCategories })
+        cacheKey,
+        JSON.stringify({
+          ...existingCached,
+          categories: newCategories,
+          categorySchemas: schemasToSave,
+        }),
       );
     } catch (error) {
       handleDbError(
@@ -43450,6 +45196,87 @@ export default function App() {
         `companies/${companyData.id}/settings/categories`,
       );
     }
+  };
+
+  const handleSaveCategoryWithSchema = async ({
+    oldName,
+    name,
+    params,
+  }: {
+    oldName?: string | null;
+    name: string;
+    params: CategoryFilterParam[];
+  }) => {
+    const trimmedName = name.trim();
+    if (!trimmedName) return;
+
+    const updatedCategories = [...productCategories];
+    if (oldName && oldName !== trimmedName) {
+      const existingIdx = updatedCategories.indexOf(oldName);
+      if (existingIdx !== -1) {
+        updatedCategories[existingIdx] = trimmedName;
+      } else if (!updatedCategories.includes(trimmedName)) {
+        updatedCategories.push(trimmedName);
+      }
+    } else if (!updatedCategories.includes(trimmedName)) {
+      updatedCategories.push(trimmedName);
+    }
+
+    const updatedSchemas: CategorySchemasMap = { ...categorySchemas };
+    if (oldName && oldName !== trimmedName) {
+      delete updatedSchemas[oldName];
+    }
+    updatedSchemas[trimmedName] = params;
+
+    setProductCategories(updatedCategories);
+    setCategorySchemas(updatedSchemas);
+
+    if (!oldName && coefficients) {
+      setCoefficients((prev: any) => ({
+        ...prev,
+        retail: {
+          ...prev?.retail,
+          products: {
+            ...(prev?.retail?.products || {}),
+            [trimmedName]: prev?.retail?.products?.[trimmedName] ?? 1.5,
+          },
+        },
+        wholesale: {
+          ...prev?.wholesale,
+          products: {
+            ...(prev?.wholesale?.products || {}),
+            [trimmedName]: prev?.wholesale?.products?.[trimmedName] ?? 1.2,
+          },
+        },
+        designer: {
+          ...prev?.designer,
+          products: {
+            ...(prev?.designer?.products || {}),
+            [trimmedName]: prev?.designer?.products?.[trimmedName] ?? 1.3,
+          },
+        },
+      }));
+    }
+
+    if (oldName && oldName !== trimmedName && companyData?.id) {
+      const affected = ownProducts.filter((p) => p.category === oldName);
+      if (affected.length > 0) {
+        setOwnProducts((prev) =>
+          prev.map((p) => (p.category === oldName ? { ...p, category: trimmedName } : p)),
+        );
+        for (const prod of affected) {
+          try {
+            await updateDoc(doc(db, "companies", companyData.id, "products", String(prod.id)), {
+              category: trimmedName,
+            });
+          } catch (err) {
+            console.warn("Failed updating renamed category on product", prod.id, err);
+          }
+        }
+      }
+    }
+
+    await saveProductCategories(updatedCategories, updatedSchemas);
   };
 
   const deleteProduct = async (productId: string | number) => {
@@ -43521,10 +45348,12 @@ export default function App() {
         return b;
       });
       const updated = { ...prev, ldspBrands: brands };
+      lastSavedProductionConfigRef.current = JSON.stringify(updated);
+      lastSavedOwnConfig.current = updated;
       if (companyData?.id) {
         setDoc(
           doc(db, "companies", companyData.id, "settings", "production"),
-          updated,
+          { ...updated, _allowEmptyValues: true },
           { merge: true }
         ).catch((err) => console.error("Error saving production config directly:", err));
       }
@@ -43561,10 +45390,12 @@ export default function App() {
                     },
                   ],
                 };
+                lastSavedProductionConfigRef.current = JSON.stringify(updated);
+                lastSavedOwnConfig.current = updated;
                 if (companyData?.id) {
                   setDoc(
                     doc(db, "companies", companyData.id, "settings", "production"),
-                    updated,
+                    { ...updated, _allowEmptyValues: true },
                     { merge: true }
                   ).catch((err) => console.error("Error saving production config directly:", err));
                 }
@@ -43587,10 +45418,12 @@ export default function App() {
             ...prev,
             ldspBrands: prev.ldspBrands.filter((b) => b.id !== id),
           };
+          lastSavedProductionConfigRef.current = JSON.stringify(updated);
+          lastSavedOwnConfig.current = updated;
           if (companyData?.id) {
             setDoc(
               doc(db, "companies", companyData.id, "settings", "production"),
-              updated,
+              { ...updated, _allowEmptyValues: true },
               { merge: true }
             ).catch((err) => console.error("Error saving production config directly:", err));
           }
@@ -43610,11 +45443,9 @@ export default function App() {
         (typeof companyData?.type === 'string' && companyData.type.toLowerCase().includes('производств'));
 
       const targetExtraFacades = (
-        (configToSave?.extraFacadeTypes && Array.isArray(configToSave.extraFacadeTypes) && configToSave.extraFacadeTypes.length > 0)
+        configToSave?.extraFacadeTypes !== undefined
           ? configToSave.extraFacadeTypes
-          : (ownProductionConfig?.extraFacadeTypes && Array.isArray(ownProductionConfig.extraFacadeTypes) && ownProductionConfig.extraFacadeTypes.length > 0)
-            ? ownProductionConfig.extraFacadeTypes
-            : (configToSave?.extraFacadeTypes || ownProductionConfig?.extraFacadeTypes || [])
+          : ownProductionConfig?.extraFacadeTypes || []
       );
 
       const config = {
@@ -43623,10 +45454,12 @@ export default function App() {
         ...(configToSave || {}),
         extraFacadeTypes: targetExtraFacades,
       };
+      lastSavedProductionConfigRef.current = JSON.stringify(config);
+      lastSavedOwnConfig.current = config;
 
       await setDoc(
         doc(db, "companies", companyData.id, "settings", "production"),
-        config,
+        { ...config, _allowEmptyValues: true, _allowEmptyExtraFacades: true },
         { merge: true },
       );
 
@@ -43652,6 +45485,21 @@ export default function App() {
         ...prev,
         ...companyRootPatch,
       }));
+
+      // If a salon/designer selected a production from Mebel Plan, notify that production on first-time selection
+      // (server verifies no existing custom coefficients and no existing B2B chat thread before sending)
+      if (!isOwn && resolvedManufacturerId && resolvedManufacturerId !== companyData.id) {
+        fetch("/api/partners/notify-production-selected", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            salonCompanyId: companyData.id,
+            salonCompanyName: companyData.name || "",
+            productionCompanyId: resolvedManufacturerId,
+            productionCompanyName: (config as any).productionName || (contractConfig as any).productionName || "",
+          }),
+        }).catch(() => {});
+      }
 
       if (!silent) {
         showAlert("Успех", "Настройки производства сохранены");
@@ -43844,6 +45692,19 @@ export default function App() {
         overrides?.explicitCoefficientsSave
       );
 
+      const nextConstructor3dSettings =
+        overrides?.constructor3dSettings !== undefined
+          ? overrides.constructor3dSettings
+          : companyData?.constructor3dSettings ?? null;
+      const nextLandingPage =
+        overrides?.landingPage !== undefined
+          ? overrides.landingPage
+          : companyData?.landingPage ?? null;
+      const nextReadyMadeConfig =
+        overrides?.readyMadeConfig !== undefined
+          ? overrides.readyMadeConfig
+          : companyData?.readyMadeConfig ?? null;
+
       const generalPayload: Record<string, any> = {
         calcMode,
         trimming,
@@ -43865,10 +45726,12 @@ export default function App() {
         catalogServices,
         customEdgeMapping,
         specificationConfig,
-        landingPage: companyData.landingPage || null,
-        readyMadeConfig: companyData?.readyMadeConfig || null,
+        landingPage: nextLandingPage,
+        readyMadeConfig: nextReadyMadeConfig,
+        constructor3dSettings: nextConstructor3dSettings,
         erpConfig: currentErpConfig,
         erpSettings: currentErpConfig,
+        _allowEmptyValues: true,
       };
       if (shouldExplicitlySaveCoefficients) {
         generalPayload.coefficients = overrides?.coefficients || coefficients;
@@ -43878,6 +45741,8 @@ export default function App() {
       const productionPayload: Record<string, any> = {
         ...contractConfig,
         ...(overrides?.ownProductionConfig || ownProductionConfig),
+        _allowEmptyValues: true,
+        _allowEmptyExtraFacades: true,
       };
       if (shouldExplicitlySaveProdCoefficients) {
         productionPayload._coefficientsExplicitSave = true;
@@ -43885,6 +45750,13 @@ export default function App() {
         delete productionPayload.standardCoefficients;
         delete productionPayload.salonCoefficients;
         delete productionPayload.brandCoefficients;
+      }
+      if (overrides?.ownProductionConfig) {
+        lastSavedProductionConfigRef.current = JSON.stringify(overrides.ownProductionConfig);
+        lastSavedOwnConfig.current = overrides.ownProductionConfig;
+      } else {
+        lastSavedProductionConfigRef.current = JSON.stringify(ownProductionConfig);
+        lastSavedOwnConfig.current = ownProductionConfig;
       }
 
       const companyRootPayload: Record<string, any> = {
@@ -43895,7 +45767,9 @@ export default function App() {
         director: mergedCompanyInfo?.director || companyData.director || "",
         bankName: mergedCompanyInfo?.bankName || companyData.bankName || "",
         bitrix24: currentBitrix24,
-        landingPage: companyData.landingPage || null,
+        landingPage: nextLandingPage,
+        readyMadeConfig: nextReadyMadeConfig,
+        constructor3dSettings: nextConstructor3dSettings,
         erpConfig: currentErpConfig,
         erpSettings: currentErpConfig,
         mapLink: mapLink || "",
@@ -43915,13 +45789,14 @@ export default function App() {
         sawKerf: sawKerf ?? 4,
         cutterDiameter: cutterDiameter ?? 8,
         productCategories: productCategories || [],
+        _allowEmptyValues: true,
       };
       if (shouldExplicitlySaveCoefficients) {
         companyRootPayload.coefficients = overrides?.coefficients || coefficients;
         companyRootPayload._coefficientsExplicitSave = true;
       }
 
-      const savePromises = [
+      const savePromises: Promise<any>[] = [
         setDoc(
           doc(db, "companies", companyData.id, "settings", "general"),
           generalPayload,
@@ -43934,7 +45809,7 @@ export default function App() {
         ),
         setDoc(
           doc(db, "companies", companyData.id, "settings", "erp"),
-          currentErpConfig,
+          { ...currentErpConfig, _allowEmptyValues: true },
           { merge: true },
         ),
         setDoc(
@@ -43942,6 +45817,11 @@ export default function App() {
           companyRootPayload,
           { merge: true },
         ),
+        fetch(`/api/erp/${companyData.id}/settings`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ settings: currentErpConfig }),
+        }).catch((e) => console.warn("ERP settings sync warning:", e)),
       ];
 
       await Promise.all(savePromises);
@@ -43953,7 +45833,19 @@ export default function App() {
 
       setCompanyData((prev: any) => ({
         ...prev,
-        mapLink: mapLink || prev?.mapLink,
+        name: companyRootPayload.name || prev?.name,
+        phone: companyRootPayload.phone ?? prev?.phone,
+        city: companyRootPayload.city ?? prev?.city,
+        inn: companyRootPayload.inn ?? prev?.inn,
+        director: companyRootPayload.director ?? prev?.director,
+        bankName: companyRootPayload.bankName ?? prev?.bankName,
+        bitrix24: currentBitrix24,
+        erpConfig: currentErpConfig,
+        erpSettings: currentErpConfig,
+        landingPage: nextLandingPage,
+        readyMadeConfig: nextReadyMadeConfig,
+        constructor3dSettings: nextConstructor3dSettings,
+        mapLink: mapLink ?? prev?.mapLink ?? "",
         deliveryTariffs: deliveryTariffs || prev?.deliveryTariffs,
         assemblyPercentage: assemblyPercentage !== undefined ? assemblyPercentage : prev?.assemblyPercentage,
         assemblyPercentages: assemblyPercentages || prev?.assemblyPercentages,
@@ -43966,7 +45858,7 @@ export default function App() {
         ...(shouldExplicitlySaveCoefficients
           ? { coefficients: overrides?.coefficients || coefficients }
           : {}),
-        companyInfo: companyInfo || prev?.companyInfo,
+        companyInfo: mergedCompanyInfo,
       }));
 
       if (!silent) {
@@ -43985,14 +45877,21 @@ export default function App() {
   const savePromotions = async (updatedPromotions: any[]) => {
     if (!companyData?.id) return;
     try {
+      const payload = {
+        promotions: updatedPromotions,
+        updatedAt: new Date().toISOString(),
+        _allowEmptyValues: true,
+      };
       await setDoc(
         doc(db, "companies", companyData.id, "settings", "promotions"),
-        {
-          promotions: updatedPromotions,
-          updatedAt: new Date().toISOString(),
-        }
+        payload,
+        { merge: true }
       );
       setPromotions(updatedPromotions);
+      await safeSetLocalStorage(
+        `meb_cache:/api/db/doc/companies/${companyData.id}/settings/promotions`,
+        JSON.stringify({ promotions: updatedPromotions, updatedAt: payload.updatedAt })
+      );
     } catch (e) {
       console.error("Error saving promotions:", e);
       showAlert("Ошибка", "Не удалось сохранить изменения акций");
@@ -44030,19 +45929,6 @@ export default function App() {
     loadingBase: 500,
     floorPrice: 200,
     elevatorPrice: 500,
-  });
-  const [serviceData, setServiceData] = useState({
-    address: {
-      street: "",
-      house: "",
-      apartment: "",
-      floor: "",
-      elevator: "none" as "passenger" | "cargo" | "none",
-    },
-    delivery: false,
-    assembly: false,
-    distance: 0,
-    extraLoader: false,
   });
 
   const handleCuttingTypeChange = (type: "nesting" | "saw") => {
@@ -45051,7 +46937,7 @@ export default function App() {
 
   if (effectiveIsAppAdmin && showAdminPanel) {
     const adminNavItems: {
-      id: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "socials" | "users" | "notifications" | "requisites" | "database";
+      id: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database";
       label: string;
       icon: React.ComponentType<{ className?: string }>;
     }[] = [
@@ -45061,6 +46947,7 @@ export default function App() {
       { id: "brands", label: "Каталог брендов", icon: Layers },
       { id: "partners", label: "Поставщики и Бренды", icon: Truck },
       { id: "news", label: "Новости", icon: Bell },
+      { id: "changelog", label: "Хронология обновлений", icon: History },
       { id: "socials", label: "Мультипостинг", icon: Send },
       { id: "users", label: "Пользователи", icon: Users },
       { id: "notifications", label: "E-mail рассылки", icon: Mail },
@@ -45166,7 +47053,18 @@ export default function App() {
             isSidebarOpen ? "lg:ml-64" : "lg:ml-20",
           )}
         >
-          <AppAdminView activeTab={adminActiveTab} onTabChange={setAdminActiveTab} hideTopNav={true} />
+          <AppAdminView
+            activeTab={adminActiveTab}
+            onTabChange={setAdminActiveTab}
+            hideTopNav={true}
+            onGlobalSettingsChange={(s) => {
+              const enabled = Boolean(s?.constructor3dEnabledForAll);
+              setGlobalConstructor3DEnabled(enabled);
+              try {
+                localStorage.setItem("meb_global_constructor3d_enabled", enabled ? "1" : "0");
+              } catch {}
+            }}
+          />
         </main>
       </div>
     );
@@ -46109,6 +48007,20 @@ export default function App() {
                   )}
                 </button>
 
+                <button
+                  onClick={() => setActiveTab("settings")}
+                  className={cn(
+                    "px-2 py-0.5 rounded text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer h-6",
+                    activeTab === "settings"
+                      ? "bg-white text-[#1058d0] shadow-2xs border border-[#c6cdd3] font-black"
+                      : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
+                  )}
+                  title="Настройки системы, наценки, услуги, спецификации и Bitrix24"
+                >
+                  <Settings className="w-3 h-3 text-slate-600" />
+                  <span>Настройки</span>
+                </button>
+
                 {/* Additional CRM actions dropdown */}
                 <div className="relative">
                   <button
@@ -46119,7 +48031,7 @@ export default function App() {
                         ? "bg-white text-[#1058d0] shadow-2xs border border-[#c6cdd3] font-black"
                         : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
                     )}
-                    title="Операции по сделке Битрикс24"
+                    title="Операции по сделке и дополнительные разделы"
                   >
                     <span>Ещё</span>
                     <ChevronDown className={cn("w-3 h-3 transition-transform duration-200", b24MoreMenuOpen && "rotate-180")} />
@@ -46131,7 +48043,7 @@ export default function App() {
                         className="fixed inset-0 z-40"
                         onClick={() => setB24MoreMenuOpen(false)}
                       />
-                      <div className="absolute right-0 mt-1.5 w-52 bg-white rounded-xl shadow-2xl border border-[#d5dbe0] py-1.5 z-50 animate-in fade-in zoom-in-95 duration-150 text-[#333333]">
+                      <div className="absolute right-0 mt-1.5 w-56 bg-white rounded-xl shadow-2xl border border-[#d5dbe0] py-1.5 z-50 animate-in fade-in zoom-in-95 duration-150 text-[#333333]">
                         <button
                           onClick={() => {
                             setShowB24PhotoReportModal(true);
@@ -46182,6 +48094,59 @@ export default function App() {
                         >
                           <Bell className="w-3.5 h-3.5 text-indigo-500" />
                           <span>Уведомление в колокольчик</span>
+                        </button>
+
+                        <div className="my-1 border-t border-[#eef2f4]" />
+
+                        <button
+                          onClick={() => {
+                            setActiveTab("messenger");
+                            setB24MoreMenuOpen(false);
+                          }}
+                          className="w-full text-left px-3 py-1.5 text-xs font-bold flex items-center justify-between gap-2 hover:bg-[#f5f7f8] transition-colors cursor-pointer text-slate-700"
+                        >
+                          <span className="flex items-center gap-2">
+                            <MessageSquare className="w-3.5 h-3.5 text-blue-600" />
+                            <span>Общий чат (Мессенджер)</span>
+                          </span>
+                          {unreadChatCount > 0 && (
+                            <span className="px-1.5 py-0.2 rounded bg-blue-600 text-white text-[10px] font-bold tabular-nums">
+                              {unreadChatCount}
+                            </span>
+                          )}
+                        </button>
+
+                        <button
+                          onClick={() => {
+                            setActiveTab("price");
+                            setB24MoreMenuOpen(false);
+                          }}
+                          className="w-full text-left px-3 py-1.5 text-xs font-bold flex items-center gap-2 hover:bg-[#f5f7f8] transition-colors cursor-pointer text-slate-700"
+                        >
+                          <Tag className="w-3.5 h-3.5 text-blue-600" />
+                          <span>База цен</span>
+                        </button>
+
+                        <button
+                          onClick={() => {
+                            setActiveTab("employees");
+                            setB24MoreMenuOpen(false);
+                          }}
+                          className="w-full text-left px-3 py-1.5 text-xs font-bold flex items-center gap-2 hover:bg-[#f5f7f8] transition-colors cursor-pointer text-slate-700"
+                        >
+                          <Users className="w-3.5 h-3.5 text-indigo-600" />
+                          <span>Сотрудники</span>
+                        </button>
+
+                        <button
+                          onClick={() => {
+                            setActiveTab("settings");
+                            setB24MoreMenuOpen(false);
+                          }}
+                          className="w-full text-left px-3 py-1.5 text-xs font-bold flex items-center gap-2 hover:bg-[#f5f7f8] transition-colors cursor-pointer text-slate-800"
+                        >
+                          <Settings className="w-3.5 h-3.5 text-slate-600" />
+                          <span>Настройки системы</span>
                         </button>
                       </div>
                     </>
@@ -46275,7 +48240,7 @@ export default function App() {
                   <button
                     onClick={() => setActiveTab("calculator")}
                     className={cn(
-                      "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
                       activeTab === "calculator"
                         ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
                         : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
@@ -46286,9 +48251,74 @@ export default function App() {
                   </button>
 
                   <button
+                    onClick={() => setActiveTab("summary")}
+                    className={cn(
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
+                      activeTab === "summary"
+                        ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
+                        : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
+                    )}
+                  >
+                    <LayoutDashboard className="w-3.5 h-3.5" />
+                    <span>Смета</span>
+                  </button>
+
+                  <button
+                    onClick={() => setActiveTab("projects")}
+                    className={cn(
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
+                      activeTab === "projects"
+                        ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
+                        : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
+                    )}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Проекты</span>
+                  </button>
+
+                  <button
+                    onClick={() => setActiveTab("products")}
+                    className={cn(
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
+                      activeTab === "products"
+                        ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
+                        : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
+                    )}
+                  >
+                    <Package className="w-3.5 h-3.5 text-[#1058d0]" />
+                    <span>Каталог</span>
+                  </button>
+
+                  <button
+                    onClick={() => setActiveTab("ready_made")}
+                    className={cn(
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
+                      activeTab === "ready_made"
+                        ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
+                        : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
+                    )}
+                  >
+                    <ShoppingBag className="w-3.5 h-3.5 text-blue-500" />
+                    <span>Готовая мебель</span>
+                  </button>
+
+                  <button
+                    onClick={() => setActiveTab("service-section")}
+                    className={cn(
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
+                      activeTab === "service-section"
+                        ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
+                        : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
+                    )}
+                  >
+                    <Truck className="w-3.5 h-3.5 text-emerald-600" />
+                    <span>Услуги</span>
+                  </button>
+
+                  <button
                     onClick={() => setActiveTab("price")}
                     className={cn(
-                      "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
                       activeTab === "price"
                         ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
                         : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
@@ -46301,7 +48331,7 @@ export default function App() {
                   <button
                     onClick={() => setActiveTab("production")}
                     className={cn(
-                      "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
                       activeTab === "production"
                         ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
                         : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
@@ -46324,7 +48354,7 @@ export default function App() {
                     <button
                       onClick={() => setActiveTab("partner_orders")}
                       className={cn(
-                        "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer relative",
+                        "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer relative",
                         (activeTab as string) === "partner_orders"
                           ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
                           : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
@@ -46338,14 +48368,15 @@ export default function App() {
                   <button
                     onClick={() => setActiveTab("messenger")}
                     className={cn(
-                      "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer relative",
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer relative",
                       (activeTab as string) === "messenger"
                         ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
                         : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
                     )}
+                    title="Общий чат и все диалоги с партнерами"
                   >
                     <MessageSquare className="w-3.5 h-3.5 text-emerald-600" />
-                    <span>Мессенджер</span>
+                    <span>Чат</span>
                     {unreadChatCount > 0 && (
                       <span className="px-1.5 py-0.2 rounded bg-blue-600 text-white text-[10px] font-bold tabular-nums">
                         {unreadChatCount}
@@ -46354,13 +48385,27 @@ export default function App() {
                   </button>
 
                   <button
+                    onClick={() => setActiveTab("employees")}
+                    className={cn(
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
+                      activeTab === "employees"
+                        ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
+                        : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
+                    )}
+                  >
+                    <Users className="w-3.5 h-3.5 text-slate-600" />
+                    <span>Сотрудники</span>
+                  </button>
+
+                  <button
                     onClick={() => setActiveTab("settings")}
                     className={cn(
-                      "px-3 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
+                      "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
                       activeTab === "settings"
                         ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
                         : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
                     )}
+                    title="Все настройки системы, наценок, услуг, спецификаций и Битрикс24"
                   >
                     <Settings className="w-3.5 h-3.5" />
                     <span>Настройки</span>
@@ -46538,11 +48583,15 @@ export default function App() {
               }}
               onSendProjectToB24={async (proj) => {
                 if (b24Context?.dealId) {
+                  const isCurrentProj = proj.id === currentProjectId;
+                  const liveTotal = isCurrentProj && currentProjectTotal > 0 ? currentProjectTotal : (proj.totalPrice || proj.data?.totalPrice || 0);
+                  const liveRows = isCurrentProj && currentSummaryRows.length > 0 ? currentSummaryRows : (proj.data?.summaryRows || currentSummaryRows);
                   const res = await sendToBitrix24Deal({
                     dealId: b24Context.dealId,
-                    totalPrice: proj.totalPrice || proj.data?.totalPrice || 0,
+                    totalPrice: liveTotal,
                     projectName: proj.name,
-                    summaryRows: proj.data?.summaryRows || currentSummaryRows,
+                    summaryRows: liveRows,
+                    syncProducts: (companyData as any)?.bitrix24SyncProductsEnabled !== false,
                   });
                   if (res.success) {
                     showAlert("Битрикс24", `Вариант «${proj.name}» успешно выгружен в товары и таймлайн сделки!`);
@@ -46572,6 +48621,10 @@ export default function App() {
               onOpenReclamation={() => setShowB24ReclamationModal(true)}
               onOpenNotification={() => setShowB24NotificationModal(true)}
               onOpenB2BChat={() => {
+                if (b24Context?.isBitrix24 && !b24Context?.dealId) {
+                  setActiveTab("messenger");
+                  return;
+                }
                 setB2bChatOverrideThread(null);
                 setShowB2BChatModal(true);
               }}
@@ -46666,19 +48719,22 @@ export default function App() {
               onOpenNotifications={() => setIsNotificationModalOpen(true)}
               unreadNotificationsCount={totalBellUnreadCount}
               currentConstructorScene={currentConstructorScene}
-              onOpenConstructor3D={() => {
-                const isAllowed = Boolean(
-                  isAppAdmin ||
-                  companyData?.id === "e5om9lzxh" ||
-                  companyData?.constructor3dEnabled ||
-                  companyData?.activeModules?.constructor3d
-                );
-                if (!isAllowed) {
-                  setShowConstructorSubscriptionModal(true);
-                  return;
-                }
-                setIsConstructor3DOpen(true);
-              }}
+              onOpenConstructor3D={
+                isConstructor3DAllowed
+                  ? () => setIsConstructor3DOpen(true)
+                  : undefined
+              }
+              furnitureType={furnitureType}
+              setFurnitureType={setFurnitureType}
+              checklistRefused={checklistRefused}
+              setChecklistRefused={setChecklistRefused}
+              summaryRows={currentSummaryRows}
+              addedProducts={addedProducts}
+              addedServices={addedServices}
+              serviceData={serviceData}
+              isModularProgram={isModularProgram}
+              setActiveTab={setActiveTab}
+              b24Context={b24Context}
             />
           )}
 
@@ -46701,6 +48757,8 @@ export default function App() {
               setDoc={setDoc}
               suppliers={suppliers}
               stages={b24ProcurementStages}
+              warehouseItems={residuals}
+              ownProductionConfig={ownProductionConfig}
             />
           )}
 
@@ -46774,29 +48832,28 @@ export default function App() {
                   }
                 }
 
-                setAddedProducts((prev) => {
-                  const updated = [...prev];
-                  const existingIdx = updated.findIndex((p) => String(p.id) === String(chosenCatalogProduct.id));
-                  if (existingIdx !== -1) {
-                    const curQty = updated[existingIdx].quantity || updated[existingIdx].qty || 0;
-                    updated[existingIdx] = {
-                      ...updated[existingIdx],
-                      quantity: curQty + itemQty,
-                      qty: curQty + itemQty,
-                    };
-                  } else {
-                    updated.push({
-                      ...chosenCatalogProduct,
-                      quantity: itemQty,
-                      qty: itemQty,
-                    });
-                  }
-                  return updated;
-                });
+                const nextAddedProducts = [...addedProducts];
+                const existingIdx = nextAddedProducts.findIndex((p) => String(p.id) === String(chosenCatalogProduct.id));
+                if (existingIdx !== -1) {
+                  const curQty = nextAddedProducts[existingIdx].quantity || nextAddedProducts[existingIdx].qty || 0;
+                  nextAddedProducts[existingIdx] = {
+                    ...nextAddedProducts[existingIdx],
+                    quantity: curQty + itemQty,
+                    qty: curQty + itemQty,
+                  };
+                } else {
+                  nextAddedProducts.push({
+                    ...chosenCatalogProduct,
+                    quantity: itemQty,
+                    qty: itemQty,
+                  });
+                }
+                setAddedProducts(nextAddedProducts);
                 const remainingUnmatched = unmatchedBazisItems.filter((i) => i.id !== itemToBind.id);
                 setUnmatchedBazisItems(remainingUnmatched);
-                if (currentProjectName) {
-                  saveProject(currentProjectName, true, {
+                if (currentProjectName || currentProjectId) {
+                  await saveProject(currentProjectName || "Новый проект", true, {
+                    addedProducts: nextAddedProducts,
                     unmatchedBazisItems: remainingUnmatched,
                   });
                 }
@@ -47126,9 +49183,9 @@ export default function App() {
                 setActiveTab("specification");
               }}
             />
-          ) : activeTab === "messenger" && effectiveB2BCompanyId ? (
+          ) : activeTab === "messenger" && (effectiveB2BCompanyId || companyData?.id || b24Context?.domain) ? (
             <B2BMessengerView
-              companyId={effectiveB2BCompanyId}
+              companyId={effectiveB2BCompanyId || companyData?.id || "default"}
               companyName={companyData?.name || "Моя компания"}
               companyType={companyData?.type || companyData?.companyType || "Салон"}
               userName={resolveChatUserName(userData?.name || userData?.displayName, b24Context?.userName, userData)}
@@ -47136,6 +49193,9 @@ export default function App() {
               threads={b2bChatThreads}
               isLoadingThreads={isLoadingChatThreads}
               initialThreadId={activeMessengerThreadId}
+              initialPartnerId={activeMessengerPartner?.id || null}
+              initialPartnerName={activeMessengerPartner?.name || null}
+              onConsumeInitialPartner={() => setActiveMessengerPartner(null)}
               projects={projects}
               allCompanies={allCompanies}
               onOpenProject={(proj) => {
@@ -47198,6 +49258,8 @@ export default function App() {
             setSelectedProductForDetail={setSelectedProductForDetail}
             onHideProduct={handleHideProduct}
             onRestoreProduct={handleRestoreProduct}
+            categorySchemas={effectiveCategorySchemas}
+            onSaveCategoryWithSchema={handleSaveCategoryWithSchema}
           />
 
           {activeTab === "services" ? (
@@ -47338,6 +49400,7 @@ export default function App() {
             />
           ) : activeTab === "settings" && (userRole === "admin" || b24Context?.isBitrix24) ? (
             <SettingsView
+              isConstructor3DAllowed={isConstructor3DAllowed}
               userData={userData}
               setUserData={setUserData}
               onLogout={handleLogout}
@@ -47934,6 +49997,56 @@ export default function App() {
                             </div>
                           </>
                         )}
+                        {(() => {
+                          const detailSchemaParams =
+                            effectiveCategorySchemas?.[selectedProductForDetail.category] || [];
+                          const entries: Array<{ key: string; label: string; display: string }> = [];
+                          const seenKeys = new Set<string>();
+
+                          detailSchemaParams.forEach((param) => {
+                            const rawVal = resolveProductCustomParamValue(
+                              selectedProductForDetail,
+                              param,
+                            );
+                            if (rawVal) {
+                              seenKeys.add(param.id);
+                              seenKeys.add(param.label);
+                              entries.push({
+                                key: param.id,
+                                label: param.label,
+                                display: formatCustomParamValue(rawVal, param),
+                              });
+                            }
+                          });
+
+                          if (
+                            selectedProductForDetail.customParams &&
+                            typeof selectedProductForDetail.customParams === "object"
+                          ) {
+                            Object.entries(selectedProductForDetail.customParams).forEach(([k, v]) => {
+                              const sVal = String(v || "").trim();
+                              if (sVal && !seenKeys.has(k)) {
+                                entries.push({
+                                  key: k,
+                                  label: k.startsWith("cp_") ? "Параметр" : k,
+                                  display: sVal,
+                                });
+                              }
+                            });
+                          }
+
+                          if (entries.length === 0) return null;
+                          return entries.map((entry) => (
+                            <div key={entry.key} className="space-y-1">
+                              <span className="text-[10px] text-gray-400 uppercase font-black">
+                                {entry.label}
+                              </span>
+                              <div className="text-sm font-bold text-gray-800">
+                                {entry.display}
+                              </div>
+                            </div>
+                          ));
+                        })()}
                       </div>
                     </div>
 
@@ -49092,17 +51205,9 @@ export default function App() {
                       totalPrice: currentProjectTotal,
                       projectName: currentProjectName || "Расчет мебели",
                       summaryRows: currentSummaryRows,
+                      syncProducts: (companyData as any)?.bitrix24SyncProductsEnabled !== false,
                     });
 
-                    // Sync product rows to Bitrix24 Deal tab if setting enabled
-                    if ((companyData as any)?.bitrix24SyncProductsEnabled !== false) {
-                      await syncDealProductRows({
-                        companyId: companyData?.id,
-                        dealId: targetDeal,
-                        projectName: currentProjectName || "Изготовление мебели по проекту",
-                        totalPrice: currentProjectTotal
-                      }).catch((err) => console.warn("Could not sync product rows to B24:", err));
-                    }
                     setB24Sending(false);
                     setShowB24Modal(false);
                     if (res.success) {
@@ -49157,7 +51262,7 @@ export default function App() {
           />
         )}
 
-        {showB2BChatModal && (() => {
+        {showB2BChatModal && !(b24Context?.isBitrix24 && !b24Context?.dealId && !b2bChatOverrideThread) && (() => {
           const activeProj = currentProjectId ? projects.find((p: any) => p.id === currentProjectId) : null;
           const compId = effectiveB2BCompanyId || "b24_default_company";
           const compType = companyData?.type || companyData?.companyType || "Салон";
@@ -49332,6 +51437,11 @@ export default function App() {
               ? () => setActiveTab("messenger")
               : undefined
           }
+          onOpenGeneralChatWithPartner={(partnerCompanyId, partnerCompanyName) => {
+            setActiveMessengerThreadId(null);
+            setActiveMessengerPartner({ id: partnerCompanyId, name: partnerCompanyName });
+            setActiveTab("messenger");
+          }}
         />
 
         {/* Real-Time Incoming Partner Message Toast */}
@@ -49382,17 +51492,8 @@ export default function App() {
           </div>
         )}
 
-        {/* Module Subscription Modal for 3D Constructor */}
-        {showConstructorSubscriptionModal && (
-          <ModuleSubscriptionModal
-            companyData={companyData}
-            onClose={() => setShowConstructorSubscriptionModal(false)}
-            showAlert={showAlert}
-          />
-        )}
-
-        {/* Online 3D Constructor Fullscreen Modal */}
-        {isConstructor3DOpen && (
+        {/* Online 3D Constructor Fullscreen Modal (free, controlled by SuperAdmin global switch or owner company) */}
+        {isConstructor3DOpen && isConstructor3DAllowed && (
           <div className="fixed inset-0 z-[500] bg-slate-950/80 backdrop-blur-xs p-2 md:p-4 flex flex-col overflow-hidden">
             <FurnitureConstructor3D
               companyId={companyData?.id || "e5om9lzxh"}
@@ -49400,6 +51501,11 @@ export default function App() {
               initialScene={currentConstructorScene}
               catalogProducts={catalogProducts}
               catalogMaterials={catalogMaterials}
+              companyConstructorSettings={companyData?.constructor3dSettings}
+              onSaveConstructorSettings={async (newSettings) => {
+                setCompanyData((prev: any) => (prev ? { ...prev, constructor3dSettings: newSettings } : prev));
+                await saveGeneralSettings(true, { constructor3dSettings: newSettings });
+              }}
               onClose={() => setIsConstructor3DOpen(false)}
               onApplyToCalculator={({ rawData, hardware, scene, worktopCutting }) => {
                 setCurrentConstructorScene(scene);

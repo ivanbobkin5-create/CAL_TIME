@@ -85,6 +85,15 @@ export const B24PartnerCompanyWidget: React.FC<B24PartnerCompanyWidgetProps> = (
     }
   };
 
+  const handleOpenGeneralMessenger = () => {
+    if (typeof window !== "undefined" && window.BX24?.openSlider) {
+      const currentUrl = window.location.href.split("?")[0];
+      window.BX24.openSlider(`${currentUrl}?PLACEMENT=LEFT_MENU&tab=messenger`, { width: 1400 });
+    } else {
+      setShowChat(true);
+    }
+  };
+
   return (
     <div className="bg-[#f5f7f8] text-[#333333] min-h-screen p-3.5 font-sans space-y-3.5 border-l border-[#dfe5ec]">
       {/* Header */}
@@ -168,13 +177,13 @@ export const B24PartnerCompanyWidget: React.FC<B24PartnerCompanyWidgetProps> = (
             </div>
           </div>
 
-          {/* B2B Chat Action */}
+          {/* B2B Chat Action -> opens full online Messenger */}
           <button
-            onClick={() => setShowChat(true)}
+            onClick={handleOpenGeneralMessenger}
             className="w-full p-2.5 rounded-xl bg-white hover:bg-emerald-50/60 border border-emerald-200 text-emerald-800 font-extrabold text-xs flex items-center justify-center gap-2 shadow-2xs transition-all cursor-pointer"
           >
             <MessageSquare className="w-4 h-4 text-emerald-600" />
-            <span>Открыть B2B Чат</span>
+            <span>Открыть общий чат</span>
           </button>
         </>
       )}

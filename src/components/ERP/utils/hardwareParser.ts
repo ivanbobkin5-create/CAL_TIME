@@ -1,7 +1,6 @@
-import * as XLSX from 'xlsx';
 import Papa from 'papaparse';
-import { smartDecodeFile } from '../../../utils/fileEncodingDetector';
 import { OrderHardwareItem } from '../types';
+import { extractSpreadsheetSource } from './spreadsheetTableExtractor';
 
 export interface HardwareParseResult {
   fileName: string;
@@ -17,20 +16,20 @@ export interface HardwareParseResult {
 // Default recognized column aliases for Hardware Specification files
 export const DEFAULT_HARDWARE_COLUMN_MAPPING: Record<string, string[]> = {
   name: [
-    'наименование', 'название', 'номенклатура', 'товар', 'фурнитура', 
-    'изделие', 'комплектующее', 'элемент', 'name', 'item', 'description', 
-    'материал', 'покупное изделие'
+    'наименование', 'наименование материала', 'название', 'номенклатура', 'товар', 'фурнитура',
+    'комплектующее', 'элемент', 'name', 'item', 'description',
+    'материал/фурнитура', 'покупное изделие'
   ],
   article: [
-    'артикул', 'код', 'обозначение', 'код товара', 'номер по каталогу', 
+    'артикул', 'код', 'обозначение', 'код товара', 'номер по каталогу',
     'art', 'code', 'part_number', 'sku', 'партномер', 'артикул поставщика'
   ],
   quantity: [
-    'количество', 'кол-во', 'кол', 'к-во', 'qty', 'count', 'всего', 
-    'потребность', 'заказ', 'требуется', 'расход', 'шт'
+    'количество', 'количество в заказе', 'кол-во', 'кол-во в заказе', 'кол', 'к-во', 'qty', 'count', 'всего',
+    'потребность', 'требуется', 'расход'
   ],
   unit: [
-    'ед. изм.', 'ед.изм', 'ед изм', 'единица', 'ед', 'изм', 'unit', 'uom', 'ед.измерения'
+    'ед. изм.', 'ед.изм', 'ед.изм.', 'ед изм', 'единица', 'ед', 'изм', 'unit', 'uom', 'ед.измерения'
   ],
   category: [
     'группа', 'категория', 'тип', 'раздел', 'вид', 'классификатор', 'папка', 'group', 'category'
@@ -126,16 +125,25 @@ function findHardwareHeaderRow(
   let bestScore = -1;
   let bestCols = { nameCol: -1, artCol: -1, qtyCol: -1, unitCol: -1, catCol: -1, noteCol: -1 };
 
+  const normalizeHeaderCell = (c: unknown): string =>
+    c !== null && c !== undefined
+      ? String(c).replace(/[\r\n\t]+/g, ' ').replace(/\s+/g, ' ').trim().toLowerCase()
+      : '';
+
   for (let r = 0; r < Math.min(rows.length, 60); r++) {
     const row = rows[r];
     if (!row || !Array.isArray(row) || row.length === 0) continue;
 
-    const stringRow = row.map(c => (c !== null && c !== undefined ? String(c).trim().toLowerCase() : ''));
-    const fullRowText = stringRow.join(' ');
+    const stringRow = row.map(normalizeHeaderCell);
+    const fullRowText = stringRow.filter(Boolean).join(' ');
 
-    // Skip title rows or document headers that aren't table columns
-    if (/^(ведомость|спецификация|заказ|проект|отчет|приложение|утверждаю)\b/i.test(fullRowText) &&
-        !fullRowText.includes('наименование') && !fullRowText.includes('кол-во') && !fullRowText.includes('количество')) {
+    // Skip title rows or order metadata rows that aren't table headers
+    if (
+      /^(ведомость|спецификация|заказ|изделие|заказчик|разработчик|расчет стоимости|таблица общая|отчет|приложение|утверждаю)(?=$|[^a-zа-яё0-9])/i.test(fullRowText) &&
+      !fullRowText.includes('наименование') &&
+      !fullRowText.includes('ед. изм') &&
+      !fullRowText.includes('ед.изм')
+    ) {
       continue;
     }
 
@@ -149,65 +157,75 @@ function findHardwareHeaderRow(
     stringRow.forEach((cell, idx) => {
       if (!cell) return;
 
-      // Match name
       if (nameCol === -1) {
-        if (/^(?:наименование|название|номенклатура|товар|позиция|элемент|комплектующие|деталь|покупные)\b/i.test(cell) ||
-            (mapping.name || []).some(alias => cell === alias || (alias.length > 5 && cell.includes(alias) && !cell.includes('ведомость')))) {
+        if (
+          /^(?:наименование|название|номенклатура|товар|позиция|элемент|комплектующие|материал)(?=$|[^a-zа-яё0-9])/i.test(cell) ||
+          (mapping.name || []).some(alias => cell === alias || (alias.length > 4 && cell.includes(alias) && !cell.includes('ведомость') && !cell.includes('расчет стоимости')))
+        ) {
           nameCol = idx;
+          return;
         }
       }
 
-      // Match article / code
       if (artCol === -1) {
-        if (/^(?:№\s*)?артикул\b/i.test(cell) || cell === 'артикул' || cell === 'код' || cell === 'обозначение' || cell === 'арт' ||
-            (mapping.article || []).some(alias => cell === alias || (alias.length > 3 && cell.includes(alias)))) {
+        if (
+          /^(?:№\s*)?(?:артикул|арт\.?|код|обозначение)(?=$|[^a-zа-яё0-9])/i.test(cell) ||
+          (mapping.article || []).some(alias => cell === alias || (alias.length > 3 && cell.includes(alias) && !cell.includes('изделия')))
+        ) {
           artCol = idx;
+          return;
         }
       }
 
-      // Match quantity
       if (qtyCol === -1) {
-        if (/^(?:кол-во|количество|кол|к-во|потребность|расход|всего|требуется|заказ|qty|count)\b/i.test(cell) ||
-            (mapping.quantity || []).some(alias => cell === alias || (alias.length > 3 && cell.includes(alias)))) {
+        if (
+          /^(?:кол-во|количество|кол|к-во|потребность|расход|всего|требуется|qty|count)(?=$|[^a-zа-яё0-9])/i.test(cell) ||
+          (mapping.quantity || []).some(alias => cell === alias || (alias.length > 3 && cell.includes(alias) && !cell.includes('изделий в заказе')))
+        ) {
           qtyCol = idx;
+          return;
         }
       }
 
-      // Match unit
       if (unitCol === -1) {
-        if (/^(?:ед\.?\s*изм\.?|ед|единица|unit)\b/i.test(cell) ||
-            (mapping.unit || []).some(alias => cell === alias)) {
+        if (
+          /^(?:ед\.?\s*изм\.?|ед|единица|unit)(?=$|[^a-zа-яё0-9])/i.test(cell) ||
+          (mapping.unit || []).some(alias => cell === alias || (alias.length > 2 && cell.includes(alias)))
+        ) {
           unitCol = idx;
+          return;
         }
       }
 
-      // Match category
       if (catCol === -1) {
-        if (/^(?:категория|группа|тип|раздел|папка|вид)\b/i.test(cell) ||
-            (mapping.category || []).some(alias => cell === alias)) {
+        if (
+          /^(?:категория|группа|тип|раздел|папка|вид)(?=$|[^a-zа-яё0-9])/i.test(cell) ||
+          (mapping.category || []).some(alias => cell === alias)
+        ) {
           catCol = idx;
+          return;
         }
       }
 
-      // Match notes
       if (noteCol === -1) {
-        if (/^(?:примечание|комментарий|модуль|производитель|бренд)\b/i.test(cell) ||
-            (mapping.notes || []).some(alias => cell === alias)) {
+        if (
+          /^(?:примечание|комментарий|модуль|производитель|бренд)(?=$|[^a-zа-яё0-9])/i.test(cell) ||
+          (mapping.notes || []).some(alias => cell === alias || (alias.length > 4 && cell.includes(alias)))
+        ) {
           noteCol = idx;
         }
       }
     });
 
     let score = 0;
-    if (nameCol !== -1) score += 10;
+    if (nameCol !== -1) score += 12;
     if (qtyCol !== -1) score += 10;
     if (artCol !== -1) score += 8;
-    if (unitCol !== -1) score += 4;
+    if (unitCol !== -1) score += 5;
     if (catCol !== -1) score += 4;
-    if (noteCol !== -1) score += 2;
+    if (noteCol !== -1) score += 3;
 
-    // A valid header row should have at least TWO distinct identified columns
-    if (score >= 16 && (nameCol !== -1 || artCol !== -1) && (qtyCol !== -1 || artCol !== -1)) {
+    if (score >= 16 && nameCol !== -1 && (qtyCol !== -1 || artCol !== -1 || unitCol !== -1)) {
       if (score > bestScore) {
         bestScore = score;
         bestHeaderIndex = r;
@@ -216,20 +234,20 @@ function findHardwareHeaderRow(
     }
   }
 
-  // Fallback if no header row matched with high score
+  // Secondary relaxed header scan
   if (bestHeaderIndex === -1) {
-    for (let r = 0; r < Math.min(rows.length, 30); r++) {
-      const stringRow = rows[r].map(c => String(c ?? '').trim().toLowerCase());
+    for (let r = 0; r < Math.min(rows.length, 40); r++) {
+      const stringRow = rows[r].map(normalizeHeaderCell);
       const nIdx = stringRow.findIndex(c => c.includes('наименов') || c.includes('номенклатур'));
-      const aIdx = stringRow.findIndex(c => c.includes('артикул') || c.includes('обозначение') || c === 'код' || c === 'арт');
-      const qIdx = stringRow.findIndex(c => c.includes('кол') || c.includes('qty') || c.includes('потреб') || c === 'шт');
+      const aIdx = stringRow.findIndex(c => (c.includes('артикул') && !c.includes('изделия')) || c.includes('обозначение') || c === 'код' || c === 'арт');
+      const qIdx = stringRow.findIndex(c => (c.includes('кол') && !c.includes('изделий в заказе')) || c.includes('qty') || c.includes('потреб'));
 
-      if (nIdx !== -1 || aIdx !== -1) {
+      if (nIdx !== -1 && (qIdx !== -1 || aIdx !== -1)) {
         bestHeaderIndex = r;
         bestCols = {
-          nameCol: nIdx !== -1 ? nIdx : (aIdx !== -1 ? aIdx + 1 : 1),
+          nameCol: nIdx,
           artCol: aIdx,
-          qtyCol: qIdx !== -1 ? qIdx : (nIdx !== -1 ? nIdx + 1 : 2),
+          qtyCol: qIdx !== -1 ? qIdx : nIdx + 1,
           unitCol: stringRow.findIndex(c => c.includes('ед')),
           catCol: stringRow.findIndex(c => c.includes('категор') || c.includes('групп')),
           noteCol: stringRow.findIndex(c => c.includes('примеч'))
@@ -239,17 +257,29 @@ function findHardwareHeaderRow(
     }
   }
 
-  // Absolute fallback
-  if (bestHeaderIndex === -1) {
-    bestHeaderIndex = 0;
-    bestCols = { nameCol: 1, artCol: 0, qtyCol: 2, unitCol: 3, catCol: -1, noteCol: -1 };
-  }
-
   return {
     headerIndex: bestHeaderIndex,
     ...bestCols
   };
 }
+
+function mergeHardwareMapping(customMapping?: Record<string, string[]>): Record<string, string[]> {
+  const merged: Record<string, string[]> = {};
+  for (const key of Object.keys(DEFAULT_HARDWARE_COLUMN_MAPPING)) {
+    const customList = Array.isArray(customMapping?.[key]) ? customMapping![key] : [];
+    merged[key] = Array.from(
+      new Set([...customList, ...DEFAULT_HARDWARE_COLUMN_MAPPING[key]].map(s => s.toLowerCase().trim()).filter(Boolean))
+    );
+  }
+  return merged;
+}
+
+const HARDWARE_FITTINGS_KEEP_TERMS = [
+  'толкатель', 'нажимной', 'выталкиватель', 'петл', 'стяжк', 'крепеж', 'уголок', 'ручк', 'доводчик',
+  'защелк', 'механизм', 'подъемник', 'направляющ', 'опор', 'держатель', 'амортизатор',
+  'демпфер', 'клипс', 'подклипсник', 'фиксатор', 'заглушк', 'эксцентрик', 'евровинт', 'конфирмат',
+  'подвес', 'навес', 'трафарет', 'адаптер', 'соединитель', 'крючок', 'замок', 'монтажная планка', 'полкодержател'
+];
 
 // Parse Table Data (Array of Rows) into OrderHardwareItem[]
 export function parseTableRowsToHardware(
@@ -259,8 +289,10 @@ export function parseTableRowsToHardware(
 ): OrderHardwareItem[] {
   if (!rows || rows.length < 2) return [];
 
-  const mapping = { ...DEFAULT_HARDWARE_COLUMN_MAPPING, ...(customMapping || {}) };
+  const mapping = mergeHardwareMapping(customMapping);
   const { headerIndex, nameCol, artCol, qtyCol, unitCol, catCol, noteCol } = findHardwareHeaderRow(rows, mapping);
+
+  if (headerIndex === -1 || nameCol === -1) return [];
 
   const itemsMap = new Map<string, OrderHardwareItem>();
   let currentGroupCategory = '';
@@ -276,14 +308,15 @@ export function parseTableRowsToHardware(
       continue;
     }
 
-    const rawName = nameCol !== -1 && row[nameCol] !== undefined && row[nameCol] !== null ? String(row[nameCol]).trim() : '';
-    const rawArt = artCol !== -1 && row[artCol] !== undefined && row[artCol] !== null ? String(row[artCol]).trim() : '';
+    const rawName = nameCol !== -1 && row[nameCol] !== undefined && row[nameCol] !== null ? String(row[nameCol]).replace(/\s+/g, ' ').trim() : '';
+    const rawArt = artCol !== -1 && row[artCol] !== undefined && row[artCol] !== null ? String(row[artCol]).replace(/\s+/g, ' ').trim() : '';
 
     if (!rawName && !rawArt) continue;
 
-    // Skip header repetitions and technical/summary rows
-    if (/^(итого|всего|страница|page|подпись|составил|проверил|лист|заказчик|руководитель)\b/i.test(rawName || rawArt) ||
-        /^(наименование|артикул|номенклатура)\b/i.test(rawName) && /^(артикул|код|количество)\b/i.test(rawArt)) {
+    // Skip header repetitions, markup, and technical/summary rows
+    if (/^(итого|всего|страница|page|подпись|составил|проверил|лист|заказчик|руководитель|разработчик)(?=$|[^a-zа-яё0-9])/i.test(rawName || rawArt) ||
+        (/^(наименование|артикул|номенклатура)/i.test(rawName) && /^(артикул|код|количество)/i.test(rawArticleOrCode(rawArt))) ||
+        /[<>]|xmlns=|sheetData|worksheet|workbook|<\/?/i.test(rawName)) {
       continue;
     }
 
@@ -292,16 +325,20 @@ export function parseTableRowsToHardware(
 
     const rawCategory = catCol !== -1 && row[catCol] !== undefined && row[catCol] !== null ? String(row[catCol]).trim() : currentGroupCategory;
 
-    // Check excluded keywords (sheet materials, edge, etc.)
-    const checkString = `${displayName} ${rawArt} ${rawCategory}`.toLowerCase();
-    const isExcluded = excludeKeywords.some(kw => kw.trim().length > 0 && checkString.includes(kw.trim().toLowerCase()));
-    if (isExcluded) {
-      continue; // Skip sheet material / edge item
+    // Check excluded keywords (sheet materials, edge, etc.) unless it has an article or explicit hardware fitting keyword
+    const displayLower = displayName.toLowerCase();
+    const isExplicitHardware = !!rawArt || HARDWARE_FITTINGS_KEEP_TERMS.some(term => displayLower.includes(term));
+    if (!isExplicitHardware) {
+      const checkString = `${displayName} ${rawCategory}`.toLowerCase();
+      const isExcluded = excludeKeywords.some(kw => kw.trim().length > 0 && checkString.includes(kw.trim().toLowerCase()));
+      if (isExcluded) {
+        continue;
+      }
     }
 
     // Parse Quantity
     let quantity = 1;
-    if (qtyCol !== -1 && row[qtyCol] !== undefined && row[qtyCol] !== null) {
+    if (qtyCol !== -1 && row[qtyCol] !== undefined && row[qtyCol] !== null && String(row[qtyCol]).trim() !== '') {
       const qStr = String(row[qtyCol]).replace(',', '.').replace(/[^\d.]/g, '');
       const parsedQ = parseFloat(qStr);
       if (!isNaN(parsedQ) && parsedQ > 0) {
@@ -549,6 +586,10 @@ export function extractBazisXmlHardware(xmlText: string): OrderHardwareItem[] {
   });
 }
 
+function rawArticleOrCode(val: string): string {
+  return (val || '').trim();
+}
+
 // Main parser function for Files
 export async function parseHardwareFile(
   file: File,
@@ -557,70 +598,27 @@ export async function parseHardwareFile(
   const arrayBuffer = await file.arrayBuffer();
   const uint8 = new Uint8Array(arrayBuffer);
   const fileHash = computeFileHash(uint8);
-  const fileName = file.name.toLowerCase();
+
+  const source = await extractSpreadsheetSource(file);
 
   let items: OrderHardwareItem[] = [];
-  let rawTextPreview = '';
+  const rawTextPreview = source.rawTextPreview;
 
-  if (fileName.endsWith('.xlsx') || fileName.endsWith('.xls')) {
-    // Excel Workbook Parsing
-    const workbook = XLSX.read(uint8, { type: 'array' });
-    const firstSheetName = workbook.SheetNames[0];
-    const sheet = workbook.Sheets[firstSheetName];
-    const rows: (string | number)[][] = XLSX.utils.sheet_to_json(sheet, { header: 1 });
-    items = parseTableRowsToHardware(rows, customMapping);
-    rawTextPreview = rows.slice(0, 8).map(r => r.join(' | ')).join('\n');
-  } else {
-    // Text / CSV / TSV / XML Decoding
-    const decoded = await smartDecodeFile(uint8);
-    rawTextPreview = decoded.text.substring(0, 1000);
-
-    if (fileName.endsWith('.xml') || decoded.text.trim().startsWith('<?xml') || decoded.text.trim().startsWith('<')) {
-      // 1. Check if this is a unified Bazis-Mebelshik <Проект><Изделие> XML
-      if (decoded.text.includes('<Изделие>') && decoded.text.includes('<СписокЭлементов>')) {
-        items = extractBazisXmlHardware(decoded.text);
-      }
-
-      // 2. Basic XML item extraction fallback
-      if (items.length === 0) {
-        const rows: string[][] = [];
-        const tagRegex = /<(?:item|part|element|row|позиция|деталь|фурнитура)[\s>]([\s\S]*?)<\/(?:item|part|element|row|позиция|деталь|фурнитура)>/gi;
-        let match;
-        while ((match = tagRegex.exec(decoded.text)) !== null) {
-          const block = match[1];
-          const nameMatch = block.match(/<(?:name|наименование|название)>([^<]+)<\//i);
-          const qtyMatch = block.match(/<(?:count|quantity|кол-во|количество)>([^<]+)<\//i);
-          const artMatch = block.match(/<(?:code|article|арт|артикул)>([^<]+)<\//i);
-          const unitMatch = block.match(/<(?:unit|ед)>([^<]+)<\//i);
-          const catMatch = block.match(/<(?:category|group|группа)>([^<]+)<\//i);
-
-          if (nameMatch) {
-            rows.push([
-              nameMatch[1].trim(),
-              qtyMatch ? qtyMatch[1].trim() : '1',
-              artMatch ? artMatch[1].trim() : '',
-              unitMatch ? unitMatch[1].trim() : 'шт',
-              catMatch ? catMatch[1].trim() : ''
-            ]);
-          }
-        }
-        if (rows.length > 0) {
-          items = parseTableRowsToHardware([
-            ['Наименование', 'Количество', 'Артикул', 'Ед. изм.', 'Категория'],
-            ...rows
-          ], customMapping);
-        }
+  if (source.kind === 'bazis_xml' && source.text) {
+    items = extractBazisXmlHardware(source.text);
+  } else if (source.kind === 'tables' && source.tables.length > 0) {
+    for (const tableRows of source.tables) {
+      const parsed = parseTableRowsToHardware(tableRows, customMapping);
+      if (parsed.length > 0) {
+        items = items.concat(parsed);
       }
     }
-
-    if (items.length === 0) {
-      // Parse with PapaParse
-      const parsed = Papa.parse<(string | number)[]>(decoded.text, {
-        skipEmptyLines: true
-      });
-      if (parsed.data && parsed.data.length > 0) {
-        items = parseTableRowsToHardware(parsed.data, customMapping);
-      }
+  } else if (source.kind === 'text' && source.text) {
+    const parsed = Papa.parse<(string | number)[]>(source.text, {
+      skipEmptyLines: true
+    });
+    if (parsed.data && parsed.data.length > 0) {
+      items = parseTableRowsToHardware(parsed.data, customMapping);
     }
   }
 

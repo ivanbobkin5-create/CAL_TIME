@@ -41,6 +41,73 @@ let bx24Context: Bitrix24Context = {
 
 let lastResizedHeight = 0;
 
+let b24LastInteractY = 0;
+let b24TrackerInstalled = false;
+
+/**
+ * Computes a comfortable top offset (in px) for modals inside stretched Bitrix24 iframes
+ * so popups appear in the user's current reading area instead of jumping to the top.
+ */
+export const computeBitrix24ModalTop = (interactY?: number, estimatedModalHeight = 520): number => {
+  if (typeof window === "undefined" || typeof document === "undefined") return 16;
+  const docH = Math.max(
+    document.documentElement?.scrollHeight || 0,
+    document.body?.scrollHeight || 0,
+    window.innerHeight || 0
+  );
+  const localScroll = window.scrollY || document.documentElement?.scrollTop || 0;
+  const rawY = typeof interactY === "number" && interactY > 0 ? interactY : b24LastInteractY;
+  const anchorY = rawY > 0 ? rawY : localScroll;
+
+  const preferredTop = Math.max(16, Math.round(anchorY - Math.min(200, estimatedModalHeight * 0.35)));
+  const maxSafeTop = Math.max(16, docH - estimatedModalHeight - 24);
+  return Math.max(16, Math.min(preferredTop, maxSafeTop));
+};
+
+/**
+ * Installs capture-phase listeners that record the user's interaction Y coordinate inside the
+ * Bitrix24 iframe and keep the CSS variable --b24-modal-top synchronized before any modal opens.
+ */
+export const installBitrix24ReadingPositionTracker = (): void => {
+  if (typeof window === "undefined" || typeof document === "undefined" || b24TrackerInstalled) return;
+  b24TrackerInstalled = true;
+
+  const syncCssVar = (y: number) => {
+    if (!document.body?.classList.contains("b24-mode")) return;
+    const top = computeBitrix24ModalTop(y, 520);
+    document.documentElement.style.setProperty("--b24-modal-top", `${top}px`);
+  };
+
+  const recordPointer = (clientY: number, target: EventTarget | null) => {
+    if (!Number.isFinite(clientY) || clientY < 0) return;
+    const y = clientY + (window.scrollY || 0);
+    b24LastInteractY = y;
+    const el = target instanceof HTMLElement ? target : null;
+    // Don't shift an already-open modal when clicking inside it; keep b24LastInteractY updated for nested popups (e.g. image lightbox)
+    if (!el?.closest(".fixed.inset-0")) {
+      syncCssVar(y);
+    }
+  };
+
+  document.addEventListener("pointerdown", (e) => recordPointer(e.clientY, e.target), { capture: true, passive: true });
+  document.addEventListener("mousedown", (e) => recordPointer(e.clientY, e.target), { capture: true, passive: true });
+  document.addEventListener("click", (e) => recordPointer(e.clientY, e.target), { capture: true, passive: true });
+  document.addEventListener(
+    "focusin",
+    (e) => {
+      const el = e.target instanceof HTMLElement ? e.target : null;
+      if (!el || el.closest(".fixed.inset-0")) return;
+      const rect = el.getBoundingClientRect();
+      if (rect.height > 0) {
+        const y = rect.top + (window.scrollY || 0);
+        b24LastInteractY = y;
+        syncCssVar(y);
+      }
+    },
+    { capture: true, passive: true }
+  );
+};
+
 /**
  * Auto-resize the Bitrix24 iframe window to fit its inner content completely,
  * eliminating internal vertical scrollbars so only the CRM page has a scrollbar.
@@ -697,16 +764,114 @@ export const createBitrix24DealForPartnerOrder = async ({
   });
 };
 
+export const buildBitrixDealProductRows = (
+  summaryRows: any[] = [],
+  totalPrice: number = 0,
+  fallbackProjectName: string = "Изготовление мебели по проекту",
+): Array<{ PRODUCT_NAME: string; PRICE: number; QUANTITY: number; MEASURE_CODE: number }> => {
+  const targetTotal = Math.max(0, Math.round(Number(totalPrice || 0)));
+  const productRows: Array<{ PRODUCT_NAME: string; PRICE: number; QUANTITY: number; MEASURE_CODE: number }> = [];
+
+  (summaryRows || []).forEach((row: any) => {
+    if (!row || row.isStandardEquipment || row.isMergedFacadeSpec) return;
+
+    const rawRowTotal =
+      row.netPaid !== undefined && row.netPaid !== null
+        ? Number(row.netPaid)
+        : Number(row.total ?? 0);
+    const rowTotal = Math.max(0, Math.round(rawRowTotal));
+    if (rowTotal <= 0) return;
+
+    const baseName = String(row.name || "Позиция расчета").trim();
+    const decorSuffix =
+      row.decor && row.decor !== "-" && row.decor !== "Не указан" && row.decor !== "Не выбран" && !baseName.includes(String(row.decor))
+        ? ` [${row.decor}]`
+        : "";
+    const qtyRaw = row.qty !== undefined && row.qty !== null ? String(row.qty).trim() : "";
+
+    // Only keep multi-unit QUANTITY if qty is a single clean positive integer AND PRICE * QUANTITY equals rowTotal exactly
+    const simpleQtyMatch = qtyRaw.match(/^(\d+)(?:\s*(?:шт|компл|усл|л\.?|п\.?м\.?|м)\.?)?$/i);
+    const parsedIntQty = simpleQtyMatch ? parseInt(simpleQtyMatch[1], 10) : 0;
+
+    if (parsedIntQty > 1 && rowTotal % parsedIntQty === 0) {
+      productRows.push({
+        PRODUCT_NAME: `${baseName}${decorSuffix}`,
+        PRICE: rowTotal / parsedIntQty,
+        QUANTITY: parsedIntQty,
+        MEASURE_CODE: 796,
+      });
+    } else {
+      const qtyLabel = qtyRaw && qtyRaw !== "1" && qtyRaw !== "1 шт" && qtyRaw !== "1 усл" ? ` (${qtyRaw})` : "";
+      productRows.push({
+        PRODUCT_NAME: `${baseName}${decorSuffix}${qtyLabel}`,
+        PRICE: rowTotal,
+        QUANTITY: 1,
+        MEASURE_CODE: 796,
+      });
+    }
+  });
+
+  if (targetTotal > 0) {
+    if (productRows.length === 0) {
+      productRows.push({
+        PRODUCT_NAME: fallbackProjectName || "Изготовление мебели по проекту",
+        PRICE: targetTotal,
+        QUANTITY: 1,
+        MEASURE_CODE: 796,
+      });
+    } else {
+      const rowsSum = productRows.reduce((sum, r) => sum + r.PRICE * r.QUANTITY, 0);
+      const diff = targetTotal - rowsSum;
+      if (diff > 0) {
+        productRows.push({
+          PRODUCT_NAME: "Дополнительные условия и корректировка стоимости",
+          PRICE: diff,
+          QUANTITY: 1,
+          MEASURE_CODE: 796,
+        });
+      } else if (diff < 0) {
+        let excess = Math.abs(diff);
+        // Prefer adjusting single-quantity rows proportionally without negative prices
+        for (let i = productRows.length - 1; i >= 0 && excess > 0; i--) {
+          const r = productRows[i];
+          if (r.QUANTITY === 1 && r.PRICE > 0) {
+            const cut = Math.min(r.PRICE, excess);
+            r.PRICE -= cut;
+            excess -= cut;
+          }
+        }
+        if (excess > 0) {
+          // Fallback: flatten last multi-qty row to QUANTITY: 1 so exact sum matches targetTotal
+          for (let i = productRows.length - 1; i >= 0 && excess > 0; i--) {
+            const r = productRows[i];
+            const rowSum = r.PRICE * r.QUANTITY;
+            if (rowSum > 0) {
+              const cut = Math.min(rowSum, excess);
+              r.PRICE = rowSum - cut;
+              r.QUANTITY = 1;
+              excess -= cut;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return productRows.filter((r) => r.PRICE > 0 || productRows.length === 1);
+};
+
 export const sendToBitrix24Deal = async ({
   dealId,
   totalPrice,
   projectName,
   summaryRows = [],
+  syncProducts = true,
 }: {
   dealId?: number | null;
   totalPrice: number;
   projectName: string;
   summaryRows?: any[];
+  syncProducts?: boolean;
 }): Promise<{ success: boolean; message: string }> => {
   if (!window.BX24) {
     return { success: false, message: "Окружение Битрикс24 не обнаружено." };
@@ -720,98 +885,104 @@ export const sendToBitrix24Deal = async ({
     };
   }
 
-  return new Promise((resolve) => {
-    try {
-      // 1. Update deal opportunity amount
-      window.BX24.callMethod(
-        "crm.deal.update",
-        {
-          id: targetDealId,
-          fields: {
-            OPPORTUNITY: totalPrice,
-          },
-        },
-        (resUpdate: any) => {
-          if (resUpdate.error()) {
-            console.error("BX24 crm.deal.update error:", resUpdate.error());
-          }
+  const roundedTotal = Math.max(0, Math.round(Number(totalPrice || 0)));
 
-          // 2. Prepare product rows for Bitrix24 CRM
-          const productRows = (summaryRows || []).map((row: any) => ({
-            PRODUCT_NAME: row.name || "Позиция расчета",
-            PRICE: row.price || 0,
-            QUANTITY: parseFloat(row.qty) || 1,
-            MEASURE_CODE: 796, // шт
-          }));
+  const callBx24 = (method: string, params: Record<string, any>) =>
+    new Promise<any>((resolveCall) => {
+      window.BX24.callMethod(method, params, (res: any) => resolveCall(res));
+    });
 
-          if (productRows.length > 0) {
-            window.BX24.callMethod(
-              "crm.deal.productrows.set",
-              {
-                id: targetDealId,
-                rows: productRows,
-              },
-              (resRows: any) => {
-                if (resRows.error()) {
-                  console.warn("BX24 crm.deal.productrows.set warning:", resRows.error());
-                }
-              }
-            );
-          }
-
-          // 3. Add timeline comment with full specification
-          let textComment = `📋 СПЕЦИФИКАЦИЯ К СДЕЛКЕ: ${projectName}\n`;
-          textComment += `─────────────────────────────────────────\n`;
-          textComment += `💰 Итоговая сумма заказа: ${totalPrice.toLocaleString("ru-RU")} ₽\n\n`;
-
-          if (summaryRows && summaryRows.length > 0) {
-            textComment += `СОСТАВ ПРОЕКТА И СМЕТА:\n`;
-            textComment += `─────────────────────────────────────────\n`;
-
-            summaryRows.forEach((row: any, idx: number) => {
-              const rowName = row.name || "Позиция спецификации";
-              const qty = row.qty !== undefined ? row.qty : 1;
-              const unit = row.unit || row.measure || "шт";
-              const price = row.price ? Math.round(row.price) : 0;
-              const rowTotal = row.total !== undefined ? Math.round(row.total) : Math.round(price * qty);
-
-              textComment += `${idx + 1}. ${rowName}\n`;
-              textComment += `   Количество: ${qty} ${unit} | Цена: ${price.toLocaleString("ru-RU")} ₽ | Сумма: ${rowTotal.toLocaleString("ru-RU")} ₽\n\n`;
-            });
-
-            textComment += `─────────────────────────────────────────\n`;
-            textComment += `ВСЕГО ПО СПЕЦИФИКАЦИИ: ${totalPrice.toLocaleString("ru-RU")} ₽\n`;
-          }
-
-          window.BX24.callMethod(
-            "crm.timeline.comment.add",
-            {
-              fields: {
-                ENTITY_ID: targetDealId,
-                ENTITY_TYPE: "deal",
-                COMMENT: textComment,
-              },
-            },
-            (resComment: any) => {
-              if (resComment.error()) {
-                console.warn("BX24 comment add error:", resComment.error());
-              }
-              resolve({
-                success: true,
-                message: `Расчет на сумму ${totalPrice.toLocaleString("ru-RU")} ₽ успешно сохранен в сделку Битрикс24 #${targetDealId}!`,
-              });
-            }
-          );
-        }
-      );
-    } catch (err: any) {
-      console.error("Error sending to Bitrix24:", err);
-      resolve({
-        success: false,
-        message: err.message || "Ошибка при передаче данных в Битрикс24",
-      });
+  try {
+    // 1. Update deal opportunity amount first
+    const resUpdate = await callBx24("crm.deal.update", {
+      id: targetDealId,
+      fields: {
+        OPPORTUNITY: roundedTotal,
+        CURRENCY_ID: "RUB",
+      },
+    });
+    if (resUpdate?.error?.()) {
+      console.error("BX24 crm.deal.update error:", resUpdate.error());
     }
-  });
+
+    // 2. Prepare and await reconciled product rows in Bitrix24 CRM (Bitrix24 recalculates OPPORTUNITY from product rows!)
+    if (syncProducts !== false) {
+      const productRows = buildBitrixDealProductRows(
+        summaryRows,
+        roundedTotal,
+        projectName || "Изготовление мебели по проекту",
+      );
+
+      if (productRows.length > 0) {
+        const resRows = await callBx24("crm.deal.productrows.set", {
+          id: targetDealId,
+          rows: productRows,
+        });
+        if (resRows?.error?.()) {
+          console.warn("BX24 crm.deal.productrows.set warning:", resRows.error());
+        } else {
+          // Ensure OPPORTUNITY stays pinned to roundedTotal
+          await callBx24("crm.deal.update", {
+            id: targetDealId,
+            fields: {
+              OPPORTUNITY: roundedTotal,
+            },
+          });
+        }
+      }
+    }
+
+    // 3. Add timeline comment with full specification
+    let textComment = `📋 СПЕЦИФИКАЦИЯ К СДЕЛКЕ: ${projectName}\n`;
+    textComment += `─────────────────────────────────────────\n`;
+    textComment += `💰 Итоговая сумма заказа: ${roundedTotal.toLocaleString("ru-RU")} ₽\n\n`;
+
+    if (summaryRows && summaryRows.length > 0) {
+      textComment += `СОСТАВ ПРОЕКТА И СМЕТА:\n`;
+      textComment += `─────────────────────────────────────────\n`;
+
+      summaryRows.forEach((row: any, idx: number) => {
+        const rowName = row.name || "Позиция спецификации";
+        const qty = row.qty !== undefined ? row.qty : 1;
+        const unit = row.unit || row.measure || "шт";
+        const rowTotal =
+          row.netPaid !== undefined && row.netPaid !== null
+            ? Math.round(Number(row.netPaid))
+            : row.total !== undefined
+              ? Math.round(Number(row.total))
+              : Math.round((Number(row.price) || 0) * (parseFloat(String(qty)) || 1));
+        const price = row.price ? Math.round(Number(row.price)) : rowTotal;
+
+        textComment += `${idx + 1}. ${rowName}\n`;
+        textComment += `   Количество: ${qty} ${unit} | Цена: ${price.toLocaleString("ru-RU")} ₽ | Сумма: ${rowTotal.toLocaleString("ru-RU")} ₽\n\n`;
+      });
+
+      textComment += `─────────────────────────────────────────\n`;
+      textComment += `ВСЕГО ПО СПЕЦИФИКАЦИИ: ${roundedTotal.toLocaleString("ru-RU")} ₽\n`;
+    }
+
+    const resComment = await callBx24("crm.timeline.comment.add", {
+      fields: {
+        ENTITY_ID: targetDealId,
+        ENTITY_TYPE: "deal",
+        COMMENT: textComment,
+      },
+    });
+    if (resComment?.error?.()) {
+      console.warn("BX24 comment add error:", resComment.error());
+    }
+
+    return {
+      success: true,
+      message: `Расчет на сумму ${roundedTotal.toLocaleString("ru-RU")} ₽ успешно сохранен в сделку Битрикс24 #${targetDealId}!`,
+    };
+  } catch (err: any) {
+    console.error("Error sending to Bitrix24:", err);
+    return {
+      success: false,
+      message: err.message || "Ошибка при передаче данных в Битрикс24",
+    };
+  }
 };
 
 export const registerBitrix24Placement = async (): Promise<{ success: boolean; message: string }> => {

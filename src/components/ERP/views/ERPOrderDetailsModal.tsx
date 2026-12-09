@@ -42,6 +42,8 @@ import { HardwareSpecificationModal } from '../components/HardwareSpecificationM
 import { AssemblyFileModal } from '../components/AssemblyFileModal';
 import { ReportDefectModal } from '../components/ReportDefectModal';
 import { CNC3DDrillViewerModal } from '../components/CNC3DDrillViewerModal';
+import { checkFileMatchesOrder, FileOrderCheckResult } from '../utils/fileOrderValidator';
+import { OrderMismatchConfirmModal } from '../components/OrderMismatchConfirmModal';
 
 interface ERPOrderDetailsModalProps {
   order: ProductionOrder;
@@ -160,6 +162,10 @@ export const ERPOrderDetailsModal: React.FC<ERPOrderDetailsModalProps> = ({
   } | null>(null);
 
   const [scanErrorMsg, setScanErrorMsg] = useState<string | null>(null);
+  const [pendingMismatchUpload, setPendingMismatchUpload] = useState<{
+    check: FileOrderCheckResult;
+    proceed: () => Promise<void>;
+  } | null>(null);
   const scannerInputRef = useRef<HTMLInputElement | null>(null);
   const barcodeBufferRef = useRef<string>('');
   const lastKeyTimeRef = useRef<number>(0);
@@ -203,11 +209,7 @@ export const ERPOrderDetailsModal: React.FC<ERPOrderDetailsModalProps> = ({
     return null;
   };
 
-  // Upload Birka / Unified Bazis XML File Handler
-  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
+  const executeVerifiedBirkaUpload = async (file: File) => {
     setIsUploading(true);
     setUploadError(null);
 
@@ -297,15 +299,28 @@ export const ERPOrderDetailsModal: React.FC<ERPOrderDetailsModalProps> = ({
       playSoundEffect('error');
     } finally {
       setIsUploading(false);
-      e.target.value = '';
     }
   };
 
-  // Upload Hardware File Handler
-  const handleHardwareUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Upload Birka / Unified Bazis XML File Handler
+  const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
+    const mismatchCheck = await checkFileMatchesOrder(file, order);
+    if (mismatchCheck.hasMismatch) {
+      setPendingMismatchUpload({
+        check: mismatchCheck,
+        proceed: () => executeVerifiedBirkaUpload(file)
+      });
+      return;
+    }
+
+    await executeVerifiedBirkaUpload(file);
+  };
+
+  const executeVerifiedHardwareUpload = async (file: File) => {
     setIsUploading(true);
     setUploadError(null);
 
@@ -340,15 +355,28 @@ export const ERPOrderDetailsModal: React.FC<ERPOrderDetailsModalProps> = ({
       playSoundEffect('error');
     } finally {
       setIsUploading(false);
-      e.target.value = '';
     }
   };
 
-  // Upload Assembly File Handler
-  const handleAssemblyUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  // Upload Hardware File Handler
+  const handleHardwareUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
 
+    const mismatchCheck = await checkFileMatchesOrder(file, order);
+    if (mismatchCheck.hasMismatch) {
+      setPendingMismatchUpload({
+        check: mismatchCheck,
+        proceed: () => executeVerifiedHardwareUpload(file)
+      });
+      return;
+    }
+
+    await executeVerifiedHardwareUpload(file);
+  };
+
+  const executeVerifiedAssemblyUpload = async (file: File) => {
     setIsUploading(true);
     setUploadError(null);
 
@@ -385,23 +413,28 @@ export const ERPOrderDetailsModal: React.FC<ERPOrderDetailsModalProps> = ({
       playSoundEffect('error');
     } finally {
       setIsUploading(false);
-      e.target.value = '';
     }
   };
 
-  const handleCNCUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const inputFiles = e.target.files;
-    if (!inputFiles || inputFiles.length === 0) return;
+  // Upload Assembly File Handler
+  const handleAssemblyUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
 
-    // Mandatory Birka File Check
-    if (!order.birkaData || !order.birkaData.details || order.birkaData.details.length === 0) {
-      setUploadError(`⚠️ Сначала загрузите файл бирок! Файлы ЧПУ (G-код) привязываются к деталям из файла бирок заказа №${order.orderNumber}.`);
-      playSoundEffect('error');
-      e.target.value = '';
+    const mismatchCheck = await checkFileMatchesOrder(file, order);
+    if (mismatchCheck.hasMismatch) {
+      setPendingMismatchUpload({
+        check: mismatchCheck,
+        proceed: () => executeVerifiedAssemblyUpload(file)
+      });
       return;
     }
 
-    const filesArray = Array.from(inputFiles);
+    await executeVerifiedAssemblyUpload(file);
+  };
+
+  const executeVerifiedCNCUpload = async (filesArray: File[]) => {
     setIsUploading(true);
     setUploadError(null);
 
@@ -446,8 +479,32 @@ export const ERPOrderDetailsModal: React.FC<ERPOrderDetailsModalProps> = ({
       playSoundEffect('error');
     } finally {
       setIsUploading(false);
-      e.target.value = '';
     }
+  };
+
+  const handleCNCUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputFiles = e.target.files;
+    e.target.value = '';
+    if (!inputFiles || inputFiles.length === 0) return;
+
+    // Mandatory Birka File Check
+    if (!order.birkaData || !order.birkaData.details || order.birkaData.details.length === 0) {
+      setUploadError(`⚠️ Сначала загрузите файл бирок! Файлы ЧПУ (G-код) привязываются к деталям из файла бирок заказа №${order.orderNumber}.`);
+      playSoundEffect('error');
+      return;
+    }
+
+    const filesArray = Array.from(inputFiles);
+    const mismatchCheck = await checkFileMatchesOrder(filesArray[0], order);
+    if (mismatchCheck.hasMismatch) {
+      setPendingMismatchUpload({
+        check: mismatchCheck,
+        proceed: () => executeVerifiedCNCUpload(filesArray)
+      });
+      return;
+    }
+
+    await executeVerifiedCNCUpload(filesArray);
   };
 
   // Get scanning progress for current stage & material
@@ -1711,6 +1768,19 @@ export const ERPOrderDetailsModal: React.FC<ERPOrderDetailsModalProps> = ({
           showOnlyEdgeHolesDefault={settings?.showOnlyEdgeHolesOnDrillViewer ?? false}
         />
       )}
+
+      {/* Order Mismatch Confirmation Modal on File Upload */}
+      <OrderMismatchConfirmModal
+        mismatchInfo={pendingMismatchUpload?.check || null}
+        onCancel={() => setPendingMismatchUpload(null)}
+        onConfirm={async () => {
+          const item = pendingMismatchUpload;
+          setPendingMismatchUpload(null);
+          if (item) {
+            await item.proceed();
+          }
+        }}
+      />
     </div>
   );
 };

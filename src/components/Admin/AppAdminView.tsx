@@ -40,11 +40,13 @@ import {
   QrCode,
   Warehouse,
   Truck,
-  DollarSign
+  DollarSign,
+  History
 } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { SystemNewsItem } from "../Notifications/NotificationCenterModal";
 import { DEFAULT_SYSTEM_BRANDS, SystemBrandItem } from "../../constants/systemBrands";
+import { ChangelogTab, type ReleaseChangelogEntry } from "./ChangelogTab";
 
 export interface CompanyApplication {
   id: string;
@@ -141,27 +143,30 @@ interface AdminSettings {
   systemBannerText: string;
   systemBannerType: "info" | "warning" | "success";
   systemBannerActive: boolean;
+  constructor3dEnabledForAll?: boolean;
 }
 
 export interface AppAdminViewProps {
-  activeTab?: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "socials" | "users" | "notifications" | "requisites" | "database";
-  onTabChange?: (tab: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "socials" | "users" | "notifications" | "requisites" | "database") => void;
+  activeTab?: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database";
+  onTabChange?: (tab: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database") => void;
   hideTopNav?: boolean;
+  onGlobalSettingsChange?: (settings: AdminSettings) => void;
 }
 
 export const AppAdminView: React.FC<AppAdminViewProps> = ({
   activeTab: externalActiveTab,
   onTabChange,
   hideTopNav = false,
+  onGlobalSettingsChange,
 }) => {
   const [internalActiveTab, setInternalActiveTab] = useState<
-    "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "socials" | "users" | "notifications" | "requisites" | "database"
+    "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database"
   >("overview");
 
   const activeTab = externalActiveTab || internalActiveTab;
 
   const setActiveTab = (
-    tab: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "socials" | "users" | "notifications" | "requisites" | "database"
+    tab: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database"
   ) => {
     setInternalActiveTab(tab);
     if (onTabChange) {
@@ -265,9 +270,11 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
     notifyOnWebhookError: true,
     systemBannerText: "",
     systemBannerType: "info",
-    systemBannerActive: false
+    systemBannerActive: false,
+    constructor3dEnabledForAll: false
   });
   const [savingSettings, setSavingSettings] = useState(false);
+  const [toggling3DForAll, setToggling3DForAll] = useState(false);
 
   // Social Cross-Posting (Telegram + VK) State
   const [socialConfig, setSocialConfig] = useState({
@@ -284,6 +291,7 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
     defaultHashtags: "#мебельплан #мебельноепроизводство #раскрой #erp"
   });
   const [socialPosts, setSocialPosts] = useState<any[]>([]);
+  const [changelogEntries, setChangelogEntries] = useState<ReleaseChangelogEntry[]>([]);
   const [savingSocialConfig, setSavingSocialConfig] = useState(false);
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [testingVk, setTestingVk] = useState(false);
@@ -571,6 +579,17 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
           }
           if (Array.isArray(socData.posts)) {
             setSocialPosts(socData.posts);
+          }
+        }
+      } catch (_) {}
+
+      // 5c. Load Release Changelog Timeline
+      try {
+        const chgRes = await fetch("/api/system/changelog");
+        if (chgRes.ok) {
+          const chgData = await chgRes.json();
+          if (Array.isArray(chgData.entries)) {
+            setChangelogEntries(chgData.entries);
           }
         }
       } catch (_) {}
@@ -1260,7 +1279,8 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
       });
 
       if (res.ok) {
-        showToast("Настройки системных уведомлений сохранены!");
+        onGlobalSettingsChange?.(adminSettings);
+        showToast("Настройки системы сохранены!");
       } else {
         showToast("Ошибка сохранения настроек", "error");
       }
@@ -1268,6 +1288,40 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
       showToast("Ошибка сети при сохранении", "error");
     } finally {
       setSavingSettings(false);
+    }
+  };
+
+  // Instant one-click toggle: enable/disable free 3D Constructor for ALL companies
+  const handleToggleConstructor3DForAll = async (nextValue: boolean) => {
+    const prevSettings = adminSettings;
+    const updatedSettings: AdminSettings = {
+      ...adminSettings,
+      constructor3dEnabledForAll: nextValue,
+    };
+    setAdminSettings(updatedSettings);
+    setToggling3DForAll(true);
+    try {
+      const res = await fetch("/api/db/doc/system/admin_settings", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data: updatedSettings })
+      });
+      if (res.ok) {
+        onGlobalSettingsChange?.(updatedSettings);
+        showToast(
+          nextValue
+            ? "3D-конструктор включён и отображается у всех компаний!"
+            : "3D-конструктор скрыт для остальных компаний (доступен только «Мебель Фактура»)"
+        );
+      } else {
+        setAdminSettings(prevSettings);
+        showToast("Не удалось сохранить настройку 3D-конструктора", "error");
+      }
+    } catch {
+      setAdminSettings(prevSettings);
+      showToast("Ошибка сети при переключении 3D-конструктора", "error");
+    } finally {
+      setToggling3DForAll(false);
     }
   };
 
@@ -1484,6 +1538,19 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
             </button>
 
             <button
+              onClick={() => setActiveTab("changelog")}
+              className={cn(
+                "flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap",
+                activeTab === "changelog"
+                  ? "bg-white text-indigo-700 shadow-sm border border-indigo-200 font-extrabold"
+                  : "text-gray-600 hover:text-gray-900"
+              )}
+            >
+              <History className="w-4 h-4" />
+              <span>Хронология обновлений ({changelogEntries.length})</span>
+            </button>
+
+            <button
               onClick={() => setActiveTab("socials")}
               className={cn(
                 "flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap",
@@ -1645,6 +1712,67 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
                   <span>Для всех: <strong className="text-gray-800">{newsList.filter(n => n.targetAudience === 'all').length}</strong></span>
                 </div>
               </div>
+            </div>
+
+            {/* Global Feature Switch: Free 3D Constructor for All Companies */}
+            <div className={cn(
+              "rounded-3xl border p-6 shadow-xs transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-4",
+              adminSettings.constructor3dEnabledForAll
+                ? "bg-gradient-to-r from-amber-50 via-white to-emerald-50/70 border-amber-300"
+                : "bg-white border-gray-200/80"
+            )}>
+              <div className="flex items-start gap-4">
+                <div className={cn(
+                  "w-12 h-12 rounded-2xl flex items-center justify-center shrink-0",
+                  adminSettings.constructor3dEnabledForAll
+                    ? "bg-amber-500 text-gray-950 shadow-md shadow-amber-200"
+                    : "bg-gray-100 text-gray-500"
+                )}>
+                  <Sparkles className="w-6 h-6" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h3 className="text-base font-black text-gray-900">
+                      Онлайн 3D-Конструктор для всех компаний
+                    </h3>
+                    <span className={cn(
+                      "px-2.5 py-0.5 rounded-full text-[10px] font-extrabold uppercase tracking-wider border",
+                      adminSettings.constructor3dEnabledForAll
+                        ? "bg-emerald-100 text-emerald-800 border-emerald-200"
+                        : "bg-gray-100 text-gray-600 border-gray-200"
+                    )}>
+                      {adminSettings.constructor3dEnabledForAll ? "ВКЛЮЧЁН ДЛЯ ВСЕХ" : "ТОЛЬКО МЕБЕЛЬ ФАКТУРА"}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1">
+                    {adminSettings.constructor3dEnabledForAll
+                      ? "Бесплатный 3D-конструктор и вкладка его настроек сейчас открыты и отображаются у всех зарегистрированных компаний и порталов Битрикс24."
+                      : "Сейчас 3D-конструктор работает только у вашей компании («Мебель Фактура»). Нажмите кнопку, чтобы мгновенно открыть его для всех."}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={toggling3DForAll}
+                onClick={() => handleToggleConstructor3DForAll(!adminSettings.constructor3dEnabledForAll)}
+                className={cn(
+                  "px-5 py-3 rounded-2xl text-xs font-extrabold transition-all cursor-pointer shrink-0 flex items-center justify-center gap-2 shadow-sm disabled:opacity-60",
+                  adminSettings.constructor3dEnabledForAll
+                    ? "bg-gray-900 hover:bg-gray-800 text-white"
+                    : "bg-amber-500 hover:bg-amber-600 text-gray-950 shadow-amber-200"
+                )}
+              >
+                {toggling3DForAll ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Sparkles className="w-4 h-4" />
+                )}
+                <span>
+                  {adminSettings.constructor3dEnabledForAll
+                    ? "Скрыть от остальных"
+                    : "Включить 3D для всех"}
+                </span>
+              </button>
             </div>
 
             {/* Quick Overview Section */}
@@ -1895,6 +2023,7 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
                             <span>3D-Конструктор + Виджет:</span>
                           </span>
                           <button
+                            disabled={!!adminSettings.constructor3dEnabledForAll}
                             onClick={() =>
                               handleToggleFeature(
                                 comp,
@@ -1903,15 +2032,19 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
                               )
                             }
                             className={cn(
-                              "px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider transition-all cursor-pointer border",
-                              comp.constructor3dEnabled || comp.activeModules?.constructor3d || isMebelFaktura
-                                ? "bg-amber-500 text-gray-950 border-amber-500 shadow-xs"
-                                : "bg-gray-200 text-gray-600 border-gray-300 hover:bg-gray-300"
+                              "px-2.5 py-1 rounded-lg text-[10px] font-extrabold uppercase tracking-wider transition-all border",
+                              adminSettings.constructor3dEnabledForAll
+                                ? "bg-emerald-500 text-white border-emerald-500 shadow-xs cursor-default"
+                                : isMebelFaktura
+                                  ? "bg-amber-500 text-gray-950 border-amber-500 shadow-xs cursor-pointer"
+                                  : "bg-gray-200 text-gray-600 border-gray-300 hover:bg-gray-300 cursor-pointer"
                             )}
                           >
-                            {comp.constructor3dEnabled || comp.activeModules?.constructor3d || isMebelFaktura
-                              ? "ВКЛЮЧЕН"
-                              : "ВЫКЛЮЧЕН"}
+                            {adminSettings.constructor3dEnabledForAll
+                              ? "ДЛЯ ВСЕХ"
+                              : isMebelFaktura
+                                ? "ВКЛЮЧЕН"
+                                : "СКРЫТ"}
                           </button>
                         </div>
                       </div>
@@ -3188,6 +3321,25 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
           </div>
         )}
 
+        {/* TAB 4A-2: RELEASE CHANGELOG TIMELINE */}
+        {activeTab === "changelog" && (
+          <ChangelogTab
+            entries={changelogEntries}
+            setEntries={setChangelogEntries}
+            socialConfig={socialConfig}
+            onOpenSocialSettings={() => setActiveTab("socials")}
+            onPublishedToSocials={({ post, newsItem }) => {
+              if (post) {
+                setSocialPosts((prev) => [post, ...prev]);
+              }
+              if (newsItem) {
+                setNewsList((prev) => [newsItem, ...prev]);
+              }
+            }}
+            showToast={showToast}
+          />
+        )}
+
         {/* TAB 4B: SOCIAL NETWORKS CROSS-POSTING (TELEGRAM + VK + INTERNAL NEWS) */}
         {activeTab === "socials" && (
           <div className="space-y-6 animate-in fade-in duration-200">
@@ -3244,10 +3396,10 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
                       Откройте ваше сообщество ВК → <strong>Управление</strong> → в адресной строке или разделе «Основная информация» скопируйте <strong>числовой ID сообщества</strong> (без минуса и букв <code className="text-slate-400">club</code>).
                     </li>
                     <li>
-                      Получите <strong>Access Token (Ключ доступа)</strong> администратора с правами <code className="text-blue-300">wall, photos, groups, offline</code> (например, через приложение VK Admin или настройки API сообщества).
+                      Получите <strong>личный Access Token пользователя (администратора группы)</strong> с правами <code className="text-blue-300">wall, photos, groups, offline</code>. <span className="text-amber-300 font-semibold">Важно:</span> «Ключ доступа сообщества» из настроек группы для публикации на стену не подходит — ВКонтакте разрешает <code className="text-blue-300">wall.post</code> и загрузку фото только по токену пользователя.
                     </li>
                     <li>
-                      Вставьте числовой ID группы и токен в блок ВКонтакте ниже, нажмите <strong>«Проверить ВК»</strong> и сохраните настройки. Записи будут публиковаться от имени сообщества (<code className="text-blue-300">from_group=1</code>).
+                      Вставьте числовой ID группы и пользовательский токен в блок ВКонтакте ниже, нажмите <strong>«Проверить ВК»</strong> и сохраните настройки. Записи будут публиковаться от имени сообщества (<code className="text-blue-300">from_group=1</code>).
                     </li>
                   </ol>
                 </div>
@@ -3832,8 +3984,58 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
         {activeTab === "notifications" && (
           <div className="bg-white rounded-3xl border border-gray-200/80 shadow-xs p-8 space-y-8 animate-in fade-in duration-200 max-w-4xl">
             <div>
-              <h2 className="text-lg font-black text-gray-900">Настройка системных e-mail уведомлений</h2>
-              <p className="text-xs text-gray-500">Настройте оповещения на вашу личную почту о регистрации пользователей, новых компаниях и заявках</p>
+              <h2 className="text-lg font-black text-gray-900">Настройки системы и уведомлений</h2>
+              <p className="text-xs text-gray-500">Глобальный доступ к функциям и системные e-mail оповещения</p>
+            </div>
+
+            {/* Global 3D Constructor Switch in SuperAdmin Settings */}
+            <div className={cn(
+              "p-6 rounded-2xl border flex flex-col sm:flex-row sm:items-center justify-between gap-4",
+              adminSettings.constructor3dEnabledForAll
+                ? "bg-amber-50/70 border-amber-300"
+                : "bg-gray-50 border-gray-200/80"
+            )}>
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Sparkles className="w-4 h-4 text-amber-600" />
+                  <h3 className="text-sm font-extrabold text-gray-900">
+                    3D-Конструктор для всех компаний
+                  </h3>
+                  <span className={cn(
+                    "px-2 py-0.5 rounded-full text-[10px] font-extrabold uppercase",
+                    adminSettings.constructor3dEnabledForAll
+                      ? "bg-emerald-100 text-emerald-800"
+                      : "bg-gray-200 text-gray-600"
+                  )}>
+                    {adminSettings.constructor3dEnabledForAll ? "ВКЛЮЧЁН ДЛЯ ВСЕХ" : "ТОЛЬКО МЕБЕЛЬ ФАКТУРА"}
+                  </span>
+                </div>
+                <p className="text-xs text-gray-600">
+                  {adminSettings.constructor3dEnabledForAll
+                    ? "3D-конструктор бесплатно доступен всем компаниям в калькуляторе и настройках."
+                    : "Сейчас 3D-конструктор доступен только компании «Мебель Фактура». Одним нажатием откроется для всех."}
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={toggling3DForAll}
+                onClick={() => handleToggleConstructor3DForAll(!adminSettings.constructor3dEnabledForAll)}
+                className={cn(
+                  "px-5 py-2.5 rounded-xl text-xs font-extrabold transition-all cursor-pointer shrink-0 flex items-center gap-2 disabled:opacity-60",
+                  adminSettings.constructor3dEnabledForAll
+                    ? "bg-gray-900 hover:bg-gray-800 text-white"
+                    : "bg-amber-500 hover:bg-amber-600 text-gray-950 shadow-sm"
+                )}
+              >
+                {toggling3DForAll ? (
+                  <RefreshCw className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Sparkles className="w-4 h-4" />
+                )}
+                <span>
+                  {adminSettings.constructor3dEnabledForAll ? "Выключить для остальных" : "Включить для всех"}
+                </span>
+              </button>
             </div>
 
             {/* Email Notification Address */}

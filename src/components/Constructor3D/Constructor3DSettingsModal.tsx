@@ -1,14 +1,16 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { X, Sliders, Check, RotateCcw, Wrench, Package, Shield, Layers } from 'lucide-react';
 import {
   ConstructorCompanySettings,
   DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS,
 } from './constructorPresets';
+import { CatalogProductPicker, CatalogProductOption } from './CatalogProductPicker';
 
 interface Constructor3DSettingsModalProps {
   isOpen: boolean;
   onClose: () => void;
   settings: ConstructorCompanySettings;
+  catalogProducts?: CatalogProductOption[];
   onSaveSettings: (newSettings: ConstructorCompanySettings) => void;
 }
 
@@ -16,6 +18,7 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
   isOpen,
   onClose,
   settings,
+  catalogProducts = [],
   onSaveSettings,
 }) => {
   const [formData, setFormData] = useState<ConstructorCompanySettings>({
@@ -24,11 +27,39 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
   });
   const [savedSuccess, setSavedSuccess] = useState(false);
 
+  useEffect(() => {
+    if (isOpen) {
+      setFormData({
+        ...DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS,
+        ...settings,
+      });
+    }
+  }, [isOpen, settings]);
+
   if (!isOpen) return null;
 
-  const handleChange = (field: keyof ConstructorCompanySettings, val: any) => {
-    setFormData((prev) => ({ ...prev, [field]: val }));
+  const updateFields = (patch: Partial<ConstructorCompanySettings>) => {
+    setFormData((prev) => ({ ...prev, ...patch }));
     setSavedSuccess(false);
+  };
+
+  const handleProductPick = (
+    idField: keyof ConstructorCompanySettings,
+    nameField: keyof ConstructorCompanySettings,
+    fallbackName: string,
+    picked: { id?: string; name: string } | null
+  ) => {
+    if (!picked) {
+      updateFields({
+        [idField]: undefined,
+        [nameField]: fallbackName,
+      } as Partial<ConstructorCompanySettings>);
+      return;
+    }
+    updateFields({
+      [idField]: picked.id,
+      [nameField]: picked.name,
+    } as Partial<ConstructorCompanySettings>);
   };
 
   const handleSave = () => {
@@ -37,7 +68,7 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
     setTimeout(() => {
       setSavedSuccess(false);
       onClose();
-    }, 800);
+    }, 600);
   };
 
   const handleResetDefaults = () => {
@@ -57,14 +88,14 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
             <div>
               <h2 className="text-base font-bold text-white">Настройки 3D Конструктора компании</h2>
               <p className="text-xs text-slate-400">
-                Настройка соответствия стандартных механизмов, петель и фурнитуры вашему каталогу
+                Выберите реальные товары из каталога для автоматической подстановки в расчёт
               </p>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+            className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors cursor-pointer"
           >
             <X className="w-5 h-5" />
           </button>
@@ -79,52 +110,70 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
               <span>1. Петли дверных фасадов</span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Петли накладные (стандарт)
-                </label>
-                <input
-                  type="text"
-                  value={formData.overlayHingeProductName}
-                  onChange={(e) => handleChange('overlayHingeProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                  placeholder="Название петель из вашего каталога..."
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Петли полунакладные
-                </label>
-                <input
-                  type="text"
-                  value={formData.halfOverlayHingeProductName}
-                  onChange={(e) => handleChange('halfOverlayHingeProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                  placeholder="Название полунакладных петель..."
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">Петли вкладные</label>
-                <input
-                  type="text"
-                  value={formData.insetHingeProductName}
-                  onChange={(e) => handleChange('insetHingeProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                  placeholder="Название вкладных петель..."
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Петли угловые (45°/90°/175°)
-                </label>
-                <input
-                  type="text"
-                  value={formData.cornerHingeProductName}
-                  onChange={(e) => handleChange('cornerHingeProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                  placeholder="Название угловых петель..."
-                />
-              </div>
+              <CatalogProductPicker
+                label="Петли накладные (стандарт)"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.overlayHingeProductId}
+                selectedProductName={formData.overlayHingeProductName}
+                preferredCategories={['Петли']}
+                preferredKeywords={['петл', 'накладн']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'overlayHingeProductId',
+                    'overlayHingeProductName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.overlayHingeProductName,
+                    p
+                  )
+                }
+              />
+              <CatalogProductPicker
+                label="Петли полунакладные"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.halfOverlayHingeProductId}
+                selectedProductName={formData.halfOverlayHingeProductName}
+                preferredCategories={['Петли']}
+                preferredKeywords={['петл', 'полунаклад']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'halfOverlayHingeProductId',
+                    'halfOverlayHingeProductName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.halfOverlayHingeProductName,
+                    p
+                  )
+                }
+              />
+              <CatalogProductPicker
+                label="Петли вкладные"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.insetHingeProductId}
+                selectedProductName={formData.insetHingeProductName}
+                preferredCategories={['Петли']}
+                preferredKeywords={['петл', 'вкладн']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'insetHingeProductId',
+                    'insetHingeProductName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.insetHingeProductName,
+                    p
+                  )
+                }
+              />
+              <CatalogProductPicker
+                label="Петли угловые (45°/90°/175°)"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.cornerHingeProductId}
+                selectedProductName={formData.cornerHingeProductName}
+                preferredCategories={['Петли']}
+                preferredKeywords={['петл', 'углов', '45', '90']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'cornerHingeProductId',
+                    'cornerHingeProductName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.cornerHingeProductName,
+                    p
+                  )
+                }
+              />
             </div>
           </div>
 
@@ -135,48 +184,70 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
               <span>2. Системы выдвижения ящиков</span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Скрытого монтажа (BOYARD/Blum/etc.)
-                </label>
-                <input
-                  type="text"
-                  value={formData.concealedDrawerProductName}
-                  onChange={(e) => handleChange('concealedDrawerProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Тандембоксы (металл. боковины)
-                </label>
-                <input
-                  type="text"
-                  value={formData.tandemboxDrawerProductName}
-                  onChange={(e) => handleChange('tandemboxDrawerProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Телескопические (шариковые)
-                </label>
-                <input
-                  type="text"
-                  value={formData.telescopicDrawerProductName}
-                  onChange={(e) => handleChange('telescopicDrawerProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">Металлобоксы</label>
-                <input
-                  type="text"
-                  value={formData.metaboxDrawerProductName}
-                  onChange={(e) => handleChange('metaboxDrawerProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                />
-              </div>
+              <CatalogProductPicker
+                label="Скрытого монтажа (BOYARD/Blum/Hettich)"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.concealedDrawerProductId}
+                selectedProductName={formData.concealedDrawerProductName}
+                preferredCategories={['Системы выдвижения']}
+                preferredKeywords={['направляющ', 'скрыт', 'b-slide', 'tandem']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'concealedDrawerProductId',
+                    'concealedDrawerProductName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.concealedDrawerProductName,
+                    p
+                  )
+                }
+              />
+              <CatalogProductPicker
+                label="Тандембоксы (металл. боковины)"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.tandemboxDrawerProductId}
+                selectedProductName={formData.tandemboxDrawerProductName}
+                preferredCategories={['Системы выдвижения']}
+                preferredKeywords={['тандем', 'бокс', 'ящик']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'tandemboxDrawerProductId',
+                    'tandemboxDrawerProductName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.tandemboxDrawerProductName,
+                    p
+                  )
+                }
+              />
+              <CatalogProductPicker
+                label="Телескопические (шариковые)"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.telescopicDrawerProductId || formData.ballBearingDrawerProductId}
+                selectedProductName={formData.telescopicDrawerProductName || formData.ballBearingDrawerProductName}
+                preferredCategories={['Системы выдвижения']}
+                preferredKeywords={['шариков', 'телескоп', 'направляющ']}
+                onSelect={(p) =>
+                  updateFields({
+                    telescopicDrawerProductId: p?.id,
+                    ballBearingDrawerProductId: p?.id,
+                    telescopicDrawerProductName: p?.name || DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.telescopicDrawerProductName,
+                    ballBearingDrawerProductName: p?.name || DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.telescopicDrawerProductName,
+                  })
+                }
+              />
+              <CatalogProductPicker
+                label="Металлобоксы"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.metaboxDrawerProductId}
+                selectedProductName={formData.metaboxDrawerProductName}
+                preferredCategories={['Системы выдвижения']}
+                preferredKeywords={['металлобокс', 'metabox', 'ролик']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'metaboxDrawerProductId',
+                    'metaboxDrawerProductName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.metaboxDrawerProductName,
+                    p
+                  )
+                }
+              />
             </div>
           </div>
 
@@ -187,71 +258,128 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
               <span>3. Подъемные механизмы верхних фасадов</span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Газлифты пневматические
-                </label>
-                <input
-                  type="text"
-                  value={formData.gasLiftProductName}
-                  onChange={(e) => handleChange('gasLiftProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Blum AVENTOS HF Top (складной)
-                </label>
-                <input
-                  type="text"
-                  value={formData.aventosHfProductName}
-                  onChange={(e) => handleChange('aventosHfProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Blum AVENTOS HK (поворотный)
-                </label>
-                <input
-                  type="text"
-                  value={formData.aventosHkProductName}
-                  onChange={(e) => handleChange('aventosHkProductName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                />
-              </div>
+              <CatalogProductPicker
+                label="Газлифты пневматические"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.gasLiftProductId}
+                selectedProductName={formData.gasLiftProductName}
+                preferredCategories={['Подъемные механизмы', 'Подъёмные механизмы']}
+                preferredKeywords={['газ', 'лифт']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'gasLiftProductId',
+                    'gasLiftProductName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.gasLiftProductName,
+                    p
+                  )
+                }
+              />
+              <CatalogProductPicker
+                label="AVENTOS HF (складной)"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.aventosHfProductId}
+                selectedProductName={formData.aventosHfProductName}
+                preferredCategories={['Подъемные механизмы', 'Подъёмные механизмы']}
+                preferredKeywords={['aventos', 'hf', 'складн']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'aventosHfProductId',
+                    'aventosHfProductName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.aventosHfProductName,
+                    p
+                  )
+                }
+              />
+              <CatalogProductPicker
+                label="AVENTOS HK (поворотный)"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.aventosHkProductId}
+                selectedProductName={formData.aventosHkProductName}
+                preferredCategories={['Подъемные механизмы', 'Подъёмные механизмы']}
+                preferredKeywords={['aventos', 'hk', 'поворот']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'aventosHkProductId',
+                    'aventosHkProductName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.aventosHkProductName,
+                    p
+                  )
+                }
+              />
             </div>
           </div>
 
-          {/* Section 4: Protective Accessories & Worktop Defaults */}
+          {/* Section 4: Legs, Handles, Protection & Worktop Defaults */}
           <div className="p-4 rounded-xl bg-slate-50 border border-slate-200 space-y-3">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-900 uppercase tracking-wider">
               <Shield className="w-4 h-4 text-purple-600" />
-              <span>4. Защита, аксессуары и соединение столешницы</span>
+              <span>4. Опоры, ручки, защита и столешницы</span>
             </div>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Поддон гигиенический в модуль мойки
-                </label>
-                <input
-                  type="text"
-                  value={formData.defaultSinkDripTrayName}
-                  onChange={(e) => handleChange('defaultSinkDripTrayName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-600 font-medium mb-1">
-                  Термопланки защитные для духового шкафа
-                </label>
-                <input
-                  type="text"
-                  value={formData.defaultOvenThermalStripsName}
-                  onChange={(e) => handleChange('defaultOvenThermalStripsName', e.target.value)}
-                  className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white"
-                />
-              </div>
+              <CatalogProductPicker
+                label="Опоры кухонные регулируемые"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.defaultLegProductId}
+                selectedProductName={formData.defaultLegProductName}
+                preferredCategories={['Крепежные элементы и цоколь']}
+                preferredKeywords={['опор', 'ножк']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'defaultLegProductId',
+                    'defaultLegProductName',
+                    'Опора кухонная регулируемая Н=100мм',
+                    p
+                  )
+                }
+              />
+              <CatalogProductPicker
+                label="Ручка стандартная по умолчанию"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.defaultHandleProductId}
+                selectedProductName={formData.defaultHandleProductName}
+                preferredCategories={['Ручки и крючки']}
+                preferredKeywords={['ручк', 'скоб']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'defaultHandleProductId',
+                    'defaultHandleProductName',
+                    'Ручка-скоба стандартная',
+                    p
+                  )
+                }
+              />
+              <CatalogProductPicker
+                label="Поддон гигиенический в модуль мойки"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.defaultSinkDripTrayProductId}
+                selectedProductName={formData.defaultSinkDripTrayName}
+                preferredCategories={['Мойки и аксессуары', 'Оснащение шкафов']}
+                preferredKeywords={['поддон', 'гигиен']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'defaultSinkDripTrayProductId',
+                    'defaultSinkDripTrayName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.defaultSinkDripTrayName,
+                    p
+                  )
+                }
+              />
+              <CatalogProductPicker
+                label="Термопланки защитные для духового шкафа"
+                catalogProducts={catalogProducts}
+                selectedProductId={formData.defaultOvenThermalStripsProductId}
+                selectedProductName={formData.defaultOvenThermalStripsName}
+                preferredCategories={['Крепежные элементы и цоколь', 'Столешницы и стеновые']}
+                preferredKeywords={['термоплан', 'планк']}
+                onSelect={(p) =>
+                  handleProductPick(
+                    'defaultOvenThermalStripsProductId',
+                    'defaultOvenThermalStripsName',
+                    DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS.defaultOvenThermalStripsName,
+                    p
+                  )
+                }
+              />
               <div>
                 <label className="block text-slate-600 font-medium mb-1">
                   Тип углового соединения столешниц
@@ -259,7 +387,7 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
                 <select
                   value={formData.defaultWorktopJointType}
                   onChange={(e) =>
-                    handleChange('defaultWorktopJointType', e.target.value as 'plank' | 'eurojoint')
+                    updateFields({ defaultWorktopJointType: e.target.value as 'plank' | 'eurojoint' })
                   }
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white font-semibold"
                 >
@@ -274,7 +402,7 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
                 <select
                   value={formData.defaultWorktopStockLength}
                   onChange={(e) =>
-                    handleChange('defaultWorktopStockLength', Number(e.target.value) as 3000 | 4000)
+                    updateFields({ defaultWorktopStockLength: Number(e.target.value) as 3000 | 4000 })
                   }
                   className="w-full px-3 py-2 border border-slate-300 rounded-lg focus:border-purple-500 focus:outline-none bg-white font-semibold"
                 >
@@ -291,7 +419,7 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
           <button
             type="button"
             onClick={handleResetDefaults}
-            className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 transition-colors"
+            className="flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-600 hover:text-slate-900 transition-colors cursor-pointer"
           >
             <RotateCcw className="w-4 h-4" />
             <span>Сбросить к базовым стандартам</span>
@@ -301,14 +429,14 @@ export const Constructor3DSettingsModal: React.FC<Constructor3DSettingsModalProp
             <button
               type="button"
               onClick={onClose}
-              className="px-4 py-2 rounded-xl text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 transition-colors"
+              className="px-4 py-2 rounded-xl text-xs font-semibold border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 transition-colors cursor-pointer"
             >
               Отмена
             </button>
             <button
               type="button"
               onClick={handleSave}
-              className="flex items-center gap-1.5 px-5 py-2 rounded-xl text-xs font-bold bg-purple-600 hover:bg-purple-700 text-white shadow-md transition-all"
+              className="flex items-center gap-1.5 px-5 py-2 rounded-xl text-xs font-bold bg-purple-600 hover:bg-purple-700 text-white shadow-md transition-all cursor-pointer"
             >
               {savedSuccess ? (
                 <>
