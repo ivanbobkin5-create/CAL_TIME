@@ -1124,11 +1124,32 @@ export const registerBitrix24Placement = async (): Promise<{ success: boolean; m
     },
   ];
 
+  // Note: placement.get returns ALL bound placements for the app (ignoring PLACEMENT filter)
+  const allExisting = await new Promise<any[]>((resolve) => {
+    try {
+      window.BX24.callMethod("placement.get", {}, (res: any) => {
+        if (res && typeof res.data === "function" && !res.error?.()) {
+          const d = res.data();
+          resolve(Array.isArray(d) ? d : []);
+        } else {
+          resolve([]);
+        }
+      });
+    } catch (_) {
+      resolve([]);
+    }
+  });
+
   // 1. Bitrix24 automatically creates a Left Menu entry for every installed application.
-  // Unbind any custom LEFT_MENU placement to eliminate duplicate entries in the left menu.
-  try {
-    window.BX24.callMethod("placement.unbind", { PLACEMENT: "LEFT_MENU" }, () => {});
-  } catch (_) {}
+  // Unbind any custom LEFT_MENU placement if present to eliminate duplicate entries in the left menu.
+  const hasCustomLeftMenu = allExisting.some(
+    (entry: any) => String(entry?.placement || entry?.PLACEMENT || "").toUpperCase() === "LEFT_MENU"
+  );
+  if (hasCustomLeftMenu) {
+    try {
+      window.BX24.callMethod("placement.unbind", { PLACEMENT: "LEFT_MENU" }, () => {});
+    } catch (_) {}
+  }
 
   const boundLabels: string[] = ["Пункт в левом меню (стандартный)"];
   const failedItems: Array<{ code: string; reason: string }> = [];
@@ -1164,23 +1185,12 @@ export const registerBitrix24Placement = async (): Promise<{ success: boolean; m
   };
 
   for (const item of desiredPlacements) {
-    // Specifically query already registered handlers for THIS placement code
-    const existing = await new Promise<any[]>((resolve) => {
-      try {
-        window.BX24.callMethod("placement.get", { PLACEMENT: item.PLACEMENT }, (res: any) => {
-          if (res && typeof res.data === "function" && !res.error?.()) {
-            const d = res.data();
-            resolve(Array.isArray(d) ? d : []);
-          } else {
-            resolve([]);
-          }
-        });
-      } catch (_) {
-        resolve([]);
-      }
-    });
+    // Filter strictly by THIS placement code
+    const existing = allExisting.filter(
+      (entry: any) => String(entry?.placement || entry?.PLACEMENT || "").toUpperCase() === item.PLACEMENT
+    );
 
-    // If duplicate handlers exist, unbind extras to leave strictly ONE
+    // If duplicate handlers exist for this specific placement, unbind extras to leave strictly ONE
     if (existing.length > 1) {
       for (let i = 1; i < existing.length; i++) {
         if (existing[i]?.handler) {

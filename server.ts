@@ -7195,33 +7195,45 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
       },
     ];
 
+    // Note: placement.get returns ALL bound placements for the app (it does NOT filter by PLACEMENT param)
+    let allExistingPlacements: any[] = [];
+    try {
+      const getAllRes = await fetch(`https://${domain}/rest/placement.get.json`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ auth: accessToken }),
+      });
+      const getAllData: any = await getAllRes.json().catch(() => ({}));
+      allExistingPlacements = Array.isArray(getAllData?.result) ? getAllData.result : [];
+    } catch (_) {
+      allExistingPlacements = [];
+    }
+
     // Bitrix24 automatically creates an entry in the Left Menu for the installed application.
-    // Unbind any custom LEFT_MENU placement to eliminate duplicate menu entries.
-    await fetch(`https://${domain}/rest/placement.unbind.json`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        PLACEMENT: "LEFT_MENU",
-        auth: accessToken,
-      }),
-    }).catch(() => {});
+    // Unbind any custom LEFT_MENU placement only if one is present to eliminate duplicate menu entries.
+    const hasCustomLeftMenu = allExistingPlacements.some(
+      (entry: any) => String(entry?.placement || entry?.PLACEMENT || "").toUpperCase() === "LEFT_MENU"
+    );
+    if (hasCustomLeftMenu) {
+      await fetch(`https://${domain}/rest/placement.unbind.json`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          PLACEMENT: "LEFT_MENU",
+          auth: accessToken,
+        }),
+      }).catch(() => {});
+    }
 
     const errors: any[] = [];
     for (const p of placements) {
       try {
-        // Query existing handlers for this placement first
-        const getRes = await fetch(`https://${domain}/rest/placement.get.json`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            PLACEMENT: p.PLACEMENT,
-            auth: accessToken,
-          }),
-        }).catch(() => null);
-        const getData: any = getRes ? await getRes.json().catch(() => ({})) : {};
-        const existingList = Array.isArray(getData.result) ? getData.result : [];
+        // Filter strictly by THIS placement code
+        const existingList = allExistingPlacements.filter(
+          (entry: any) => String(entry?.placement || entry?.PLACEMENT || "").toUpperCase() === p.PLACEMENT
+        );
 
-        // If duplicate handlers exist, unbind all extra handlers to leave strictly ONE
+        // If duplicate handlers exist for this specific placement, unbind extras to leave strictly ONE
         if (existingList.length > 1) {
           for (let i = 1; i < existingList.length; i++) {
             if (existingList[i]?.handler) {
