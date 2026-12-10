@@ -2202,6 +2202,119 @@ export const isEdgeCategory = (c: string | null | undefined): boolean => {
   return l.includes("кром") || l.includes("edge");
 };
 
+export const isEligibleCompanionProduct = (
+  p: any,
+  excludeId?: string | number | null,
+): boolean => {
+  if (!p) return false;
+  if (excludeId !== null && excludeId !== undefined && String(p.id) === String(excludeId)) {
+    return false;
+  }
+  if (p.isService) return false;
+  const cat = String(p.category || "").trim();
+  if (isEdgeCategory(cat)) return false;
+  const catNorm = cat.toLowerCase().replace(/ё/g, "е");
+  if (!catNorm) return true;
+  if (
+    catNorm === "материалы" ||
+    catNorm === "кромочные материалы" ||
+    catNorm === "кромка" ||
+    catNorm === "фасады заказные" ||
+    catNorm === "фасады (прайс-лист)" ||
+    catNorm === "фасад (заказной)" ||
+    catNorm === "фасад (плита)" ||
+    catNorm === "фасады" ||
+    catNorm === "услуги производства" ||
+    catNorm === "услуги" ||
+    catNorm === "плитные материалы" ||
+    catNorm === "листовые материалы" ||
+    catNorm === "лдсп" ||
+    catNorm === "лдсп / мдф" ||
+    catNorm === "мдф" ||
+    catNorm === "хдф" ||
+    catNorm === "двп" ||
+    catNorm === "двп / хдф" ||
+    catNorm === "фанера" ||
+    catNorm.includes("кромоч") ||
+    catNorm.includes("листовые материал") ||
+    catNorm.includes("плитные материал") ||
+    catNorm.startsWith("материал") ||
+    catNorm.startsWith("фасад") ||
+    catNorm.startsWith("услуг") ||
+    /(^|[\s/,(])(лдсп|мдф|хдф|двп|фанер[а-я]*)([\s/,)]|$)/i.test(catNorm)
+  ) {
+    return false;
+  }
+  return true;
+};
+
+const getEmployeePermissionKey = (emp: any): string =>
+  String(emp?.uid || emp?.id || emp?.email || "").trim();
+
+const isEmployeeSelectedInList = (
+  emp: any,
+  list: string[] | undefined | null,
+): boolean => {
+  if (!emp || !Array.isArray(list) || list.length === 0) return false;
+  const set = new Set(
+    list.map((v) => String(v || "").trim().toLowerCase()).filter(Boolean),
+  );
+  const candidates = [emp.uid, emp.id, emp.email, emp.bitrix24UserId]
+    .map((v) => String(v || "").trim().toLowerCase())
+    .filter(Boolean);
+  return candidates.some((c) => set.has(c));
+};
+
+const isUserInProductPermissionList = (
+  allowedIds: string[] | undefined | null,
+  currentUserData: any,
+  employees: any[] = [],
+): boolean => {
+  if (!Array.isArray(allowedIds) || allowedIds.length === 0) return false;
+  const normalizedAllowed = new Set(
+    allowedIds.map((v) => String(v || "").trim().toLowerCase()).filter(Boolean),
+  );
+  if (normalizedAllowed.size === 0) return false;
+
+  const candidateKeys = new Set<string>();
+  const addKey = (val: any) => {
+    const s = String(val || "").trim().toLowerCase();
+    if (s) candidateKeys.add(s);
+  };
+
+  addKey(currentUserData?.uid);
+  addKey(currentUserData?.id);
+  addKey(currentUserData?.email);
+  addKey(currentUserData?.bitrix24UserId);
+
+  if (Array.isArray(employees)) {
+    const matchedEmp = employees.find((emp: any) => {
+      if (!emp) return false;
+      const empEmail = String(emp.email || "").trim().toLowerCase();
+      const empId = String(emp.id || "").trim().toLowerCase();
+      const empUid = String(emp.uid || "").trim().toLowerCase();
+      const empB24 = String(emp.bitrix24UserId || "").trim().toLowerCase();
+      return (
+        (empUid && candidateKeys.has(empUid)) ||
+        (empId && candidateKeys.has(empId)) ||
+        (empEmail && candidateKeys.has(empEmail)) ||
+        (empB24 && candidateKeys.has(empB24))
+      );
+    });
+    if (matchedEmp) {
+      addKey(matchedEmp.uid);
+      addKey(matchedEmp.id);
+      addKey(matchedEmp.email);
+      addKey(matchedEmp.bitrix24UserId);
+    }
+  }
+
+  for (const key of candidateKeys) {
+    if (normalizedAllowed.has(key)) return true;
+  }
+  return false;
+};
+
 const INITIAL_PRODUCT_CATEGORIES = [
   "Столешницы и стеновые",
   "Крепежные элементы и цоколь",
@@ -18239,7 +18352,9 @@ const SettingsView = ({
   isLinkingB24Account,
   linkExistingWebAccount,
   isConstructor3DAllowed,
+  companyEmployees = [],
 }: {
+  companyEmployees?: any[];
   b24EmailInput?: string;
   setB24EmailInput?: (val: string) => void;
   isSendingB24Email?: boolean;
@@ -18361,12 +18476,12 @@ const SettingsView = ({
   const canUseConstructor3D = Boolean(isConstructor3DAllowed ?? (companyData?.id === "e5om9lzxh"));
   const [newCategory, setNewCategory] = useState("");
   const [activeSubTab, setActiveSubTabState] = useState<
-    "general" | "services" | "production" | "erp" | "account" | "facades" | "bitrix24" | "promotions" | "suppliers" | "specification" | "landing" | "catalog" | "mapping" | "constructor3d"
+    "general" | "services" | "production" | "erp" | "account" | "facades" | "bitrix24" | "promotions" | "suppliers" | "specification" | "landing" | "catalog" | "products" | "mapping" | "constructor3d"
   >(() => {
     try {
       const saved = localStorage.getItem("meb_settings_subtab");
       const allowed = [
-        "general", "services", "production", "erp", "account", "facades", "bitrix24", "promotions", "suppliers", "specification", "landing", "catalog", "mapping",
+        "general", "services", "production", "erp", "account", "facades", "bitrix24", "promotions", "suppliers", "specification", "landing", "catalog", "products", "mapping",
         ...(canUseConstructor3D ? ["constructor3d"] : []),
       ];
       if (saved && allowed.includes(saved)) return saved as any;
@@ -18376,6 +18491,78 @@ const SettingsView = ({
   const setActiveSubTab = (tab: typeof activeSubTab) => {
     setActiveSubTabState(tab);
     try { localStorage.setItem("meb_settings_subtab", tab); } catch (_) {}
+  };
+  const [productModeratorSearch, setProductModeratorSearch] = useState("");
+  const [productCreatorSearch, setProductCreatorSearch] = useState("");
+
+  const resolvedCompanyEmployees = useMemo(() => {
+    let list = Array.isArray(companyEmployees) ? [...companyEmployees] : [];
+    if (list.length === 0 && companyData?.id) {
+      try {
+        const cached = localStorage.getItem(`meb_cache:/api/db/col/companies/${companyData.id}/employees`);
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed)) {
+            list = parsed.map((d: any) => (d?.data ? { id: d.id, ...d.data } : d)).filter(Boolean);
+          }
+        }
+      } catch (_) {}
+    }
+    const seen = new Set<string>();
+    return list
+      .filter((emp: any) => {
+        if (!emp) return false;
+        const key = String(emp.email || emp.uid || emp.id || "").trim().toLowerCase();
+        if (!key || seen.has(key)) return false;
+        seen.add(key);
+        return true;
+      })
+      .sort((a: any, b: any) =>
+        String(a.name || a.email || "").localeCompare(String(b.name || b.email || ""), "ru"),
+      );
+  }, [companyEmployees, companyData?.id]);
+
+  const productCatalogConfig = useMemo(
+    () => ({
+      moderationEnabled: companyData?.productCatalogConfig?.moderationEnabled !== false,
+      moderatorIds: Array.isArray(companyData?.productCatalogConfig?.moderatorIds)
+        ? companyData.productCatalogConfig.moderatorIds
+        : [],
+      creationMode: (companyData?.productCatalogConfig?.creationMode === "selected" ? "selected" : "all") as "all" | "selected",
+      creatorIds: Array.isArray(companyData?.productCatalogConfig?.creatorIds)
+        ? companyData.productCatalogConfig.creatorIds
+        : [],
+    }),
+    [companyData?.productCatalogConfig],
+  );
+
+  const updateProductCatalogConfig = (
+    updater: (prev: typeof productCatalogConfig) => typeof productCatalogConfig,
+  ) => {
+    const nextConfig = updater(productCatalogConfig);
+    setCompanyData((prev: any) => ({ ...prev, productCatalogConfig: nextConfig }));
+    onSaveSettings(true, { productCatalogConfig: nextConfig });
+  };
+
+  const toggleProductPermissionEmployee = (
+    field: "moderatorIds" | "creatorIds",
+    emp: any,
+  ) => {
+    const empKey = getEmployeePermissionKey(emp);
+    if (!empKey) return;
+    const empCandidates = new Set(
+      [emp.uid, emp.id, emp.email, emp.bitrix24UserId]
+        .map((v) => String(v || "").trim().toLowerCase())
+        .filter(Boolean),
+    );
+    updateProductCatalogConfig((prev) => {
+      const currentList = prev[field] || [];
+      const alreadySelected = isEmployeeSelectedInList(emp, currentList);
+      const nextList = alreadySelected
+        ? currentList.filter((id: string) => !empCandidates.has(String(id || "").trim().toLowerCase()))
+        : [...currentList, empKey];
+      return { ...prev, [field]: nextList };
+    });
   };
   const [showBrandCoeffModal, setShowBrandCoeffModal] = useState(false);
   const isSalonOrDesigner = companyType === "Салон" || companyType === "Дизайнер" || companyData?.type === "Салон" || companyData?.type === "Дизайнер" || companyData?.type === "Дилер";
@@ -18858,6 +19045,7 @@ const SettingsView = ({
           ...(isErpActive ? [{ id: "erp", label: "ERP система", icon: Factory }] : []),
           { id: "promotions", label: "Акции", icon: Percent },
           { id: "landing", label: "Внешний сайт (Каталог)", icon: Globe },
+          { id: "products", label: "Товары", icon: Package },
           { id: "catalog", label: "Готовая мебель (Меню)", icon: Layers },
           { id: "bitrix24", label: "Bitrix24", icon: Link },
           { id: "suppliers", label: "Поставщики", icon: Database },
@@ -18938,6 +19126,455 @@ const SettingsView = ({
             />
           </div>
         )}
+        {activeSubTab === "products" && (
+          <div className="space-y-8 animate-in fade-in duration-300">
+            <div className="border-b border-gray-200 pb-4 flex items-center gap-3">
+              <div className="w-10 h-10 rounded-xl bg-blue-50 border border-blue-100 text-blue-600 flex items-center justify-center shrink-0">
+                <Package className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="text-lg font-bold text-gray-900 tracking-tight">
+                  Настройки каталога товаров
+                </h3>
+                <p className="text-sm text-gray-500">
+                  Правила модерации и права сотрудников на добавление новых позиций в каталог.
+                </p>
+              </div>
+            </div>
+
+            {/* 1. Модерация товаров */}
+            <section className="rounded-2xl border border-gray-200 bg-white overflow-hidden">
+              <div className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-gray-100 bg-gray-50/60">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
+                    <h4 className="text-base font-bold text-gray-900">
+                      Модерация товаров
+                    </h4>
+                  </div>
+                  <p className="text-xs text-gray-500 max-w-2xl leading-relaxed">
+                    Когда модерация включена, новые товары и запросы на удаление от сотрудников без прав модерации отправляются на проверку. Когда выключена — все товары публикуются сразу.
+                  </p>
+                </div>
+
+                <label className="inline-flex items-center gap-3 cursor-pointer shrink-0 select-none">
+                  <span className="text-xs font-bold text-gray-700 whitespace-nowrap">
+                    {productCatalogConfig.moderationEnabled ? "Включена" : "Выключена"}
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={productCatalogConfig.moderationEnabled}
+                    onClick={() =>
+                      updateProductCatalogConfig((prev) => ({
+                        ...prev,
+                        moderationEnabled: !prev.moderationEnabled,
+                      }))
+                    }
+                    className={cn(
+                      "relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer focus:outline-none focus:ring-2 focus:ring-blue-500 focus:ring-offset-1",
+                      productCatalogConfig.moderationEnabled ? "bg-blue-600" : "bg-gray-300",
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        "inline-block h-4 w-4 transform rounded-full bg-white transition-transform shadow-sm",
+                        productCatalogConfig.moderationEnabled ? "translate-x-6" : "translate-x-1",
+                      )}
+                    />
+                  </button>
+                </label>
+              </div>
+
+              <div className={cn("p-5 space-y-4 transition-opacity", !productCatalogConfig.moderationEnabled && "opacity-75")}>
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                  <div>
+                    <div className="text-sm font-bold text-gray-900">
+                      Сотрудники с правом модерации
+                    </div>
+                    <p className="text-xs text-gray-500 mt-0.5">
+                      Администраторы и владелец компании могут модерировать товары всегда. Дополнительно выберите сотрудников из списка ниже.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-3 text-xs shrink-0">
+                    <span className="font-semibold text-gray-600 tabular-nums">
+                      Выбрано:{" "}
+                      {resolvedCompanyEmployees.filter((emp) =>
+                        isEmployeeSelectedInList(emp, productCatalogConfig.moderatorIds),
+                      ).length}{" "}
+                      из {resolvedCompanyEmployees.length}
+                    </span>
+                    {resolvedCompanyEmployees.length > 0 && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateProductCatalogConfig((prev) => ({
+                              ...prev,
+                              moderatorIds: resolvedCompanyEmployees
+                                .map((emp) => getEmployeePermissionKey(emp))
+                                .filter(Boolean),
+                            }))
+                          }
+                          className="text-blue-600 hover:text-blue-700 font-semibold whitespace-nowrap cursor-pointer"
+                        >
+                          Выбрать всех
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateProductCatalogConfig((prev) => ({
+                              ...prev,
+                              moderatorIds: [],
+                            }))
+                          }
+                          className="text-gray-500 hover:text-gray-700 font-semibold whitespace-nowrap cursor-pointer"
+                        >
+                          Сбросить
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+
+                {!productCatalogConfig.moderationEnabled && (
+                  <div className="px-3.5 py-2.5 rounded-xl border border-gray-200 bg-gray-50 text-xs text-gray-600">
+                    Сейчас модерация отключена — выбранный список модераторов сохранён и автоматически начнёт действовать при включении модерации.
+                  </div>
+                )}
+
+                {resolvedCompanyEmployees.length > 0 && (
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={productModeratorSearch}
+                      onChange={(e) => setProductModeratorSearch(e.target.value)}
+                      placeholder="Поиск сотрудника по имени, email или должности..."
+                      className="w-full pl-9 pr-8 py-2 text-sm bg-white border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500"
+                    />
+                    {productModeratorSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setProductModeratorSearch("")}
+                        className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                )}
+
+                {resolvedCompanyEmployees.length === 0 ? (
+                  <div className="py-8 px-4 text-center border border-dashed border-gray-200 rounded-xl text-xs text-gray-500">
+                    В компании пока нет добавленных сотрудников. Добавьте сотрудников в разделе «Сотрудники».
+                  </div>
+                ) : (
+                  (() => {
+                    const q = productModeratorSearch.trim().toLowerCase();
+                    const filteredEmps = resolvedCompanyEmployees.filter((emp) => {
+                      if (!q) return true;
+                      return (
+                        String(emp.name || "").toLowerCase().includes(q) ||
+                        String(emp.email || "").toLowerCase().includes(q) ||
+                        String(emp.role || "").toLowerCase().includes(q)
+                      );
+                    });
+                    if (filteredEmps.length === 0) {
+                      return (
+                        <div className="py-6 text-center border border-dashed border-gray-200 rounded-xl text-xs text-gray-500">
+                          По запросу «{productModeratorSearch}» сотрудники не найдены.
+                        </div>
+                      );
+                    }
+                    return (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-72 overflow-y-auto pr-1">
+                        {filteredEmps.map((emp) => {
+                          const checked = isEmployeeSelectedInList(
+                            emp,
+                            productCatalogConfig.moderatorIds,
+                          );
+                          const roleLabel =
+                            emp.role ||
+                            (emp.accessLevel === "admin"
+                              ? "Администратор"
+                              : emp.accessLevel === "supervisor"
+                                ? "Руководитель"
+                                : emp.accessLevel === "manager"
+                                  ? "Менеджер"
+                                  : "Сотрудник");
+                          const empKey = getEmployeePermissionKey(emp);
+                          return (
+                            <label
+                              key={empKey}
+                              className={cn(
+                                "flex items-center gap-3 p-3 rounded-xl border transition-colors cursor-pointer",
+                                checked
+                                  ? "bg-blue-50/50 border-blue-200"
+                                  : "bg-white border-gray-200 hover:bg-gray-50",
+                              )}
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => toggleProductPermissionEmployee("moderatorIds", emp)}
+                                className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 shrink-0"
+                              />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-sm font-semibold text-gray-900 truncate">
+                                  {emp.name || emp.email || "Сотрудник"}
+                                </div>
+                                <div className="text-xs text-gray-500 truncate">
+                                  {[roleLabel, emp.email].filter(Boolean).join(" · ")}
+                                </div>
+                              </div>
+                            </label>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()
+                )}
+              </div>
+            </section>
+
+            {/* 2. Права на создание товаров */}
+            <section className="rounded-2xl border border-gray-200 bg-white overflow-hidden">
+              <div className="p-5 border-b border-gray-100 bg-gray-50/60 space-y-1">
+                <div className="flex items-center gap-2">
+                  <Plus className="w-4 h-4 text-blue-600 shrink-0" />
+                  <h4 className="text-base font-bold text-gray-900">
+                    Кто может создавать товары
+                  </h4>
+                </div>
+                <p className="text-xs text-gray-500 max-w-2xl leading-relaxed">
+                  Определяет, кому доступно создание новых карточек товаров, комплектов и готовой мебели. Администраторы и владелец компании сохраняют право создания при любом режиме.
+                </p>
+              </div>
+
+              <div className="p-5 space-y-5">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateProductCatalogConfig((prev) => ({
+                        ...prev,
+                        creationMode: "all",
+                      }))
+                    }
+                    className={cn(
+                      "text-left p-4 rounded-xl border transition-all cursor-pointer flex items-start gap-3",
+                      productCatalogConfig.creationMode === "all"
+                        ? "bg-blue-50/60 border-blue-500 ring-1 ring-blue-500/20"
+                        : "bg-white border-gray-200 hover:border-gray-300",
+                    )}
+                  >
+                    <div
+                      className={cn(
+                        "mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0",
+                        productCatalogConfig.creationMode === "all"
+                          ? "border-blue-600 bg-blue-600"
+                          : "border-gray-300 bg-white",
+                      )}
+                    >
+                      {productCatalogConfig.creationMode === "all" && (
+                        <div className="w-1.5 h-1.5 rounded-full bg-white" />
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-sm font-bold text-gray-900">
+                        Все сотрудники
+                      </div>
+                      <p className="text-xs text-gray-500 mt-0.5 leading-relaxed">
+                        Любой сотрудник компании может добавлять новые товары в каталог.
+                      </p>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateProductCatalogConfig((prev) => ({
+                        ...prev,
+                        creationMode: "selected",
+                      }))
+                    }
+                    className={cn(
+                      "text-left p-4 rounded-xl border transition-all cursor-pointer flex items-start gap-3",
+                      productCatalogConfig.creationMode === "selected"
+                        ? "bg-blue-50/60 border-blue-500 ring-1 ring-blue-500/20"
+                        : "bg-white border-gray-200 hover:border-gray-300",
+                    )}
+                  >
+                    <div
+                      className={cn(
+                        "mt-0.5 w-4 h-4 rounded-full border flex items-center justify-center shrink-0",
+                        productCatalogConfig.creationMode === "selected"
+                          ? "border-blue-600 bg-blue-600"
+                          : "border-gray-300 bg-white",
+                      )}
+                    >
+                      {productCatalogConfig.creationMode === "selected" && (
+                        <div className="w-1.5 h-1.5 rounded-full bg-white" />
+                      )}
+                    </div>
+                    <div>
+                      <div className="text-sm font-bold text-gray-900">
+                        Только отмеченные сотрудники
+                      </div>
+                      <p className="text-xs text-gray-500 mt-0.5 leading-relaxed">
+                        Создавать товары могут только администраторы и отмеченные ниже сотрудники.
+                      </p>
+                    </div>
+                  </button>
+                </div>
+
+                {productCatalogConfig.creationMode === "selected" && (
+                  <div className="space-y-4 pt-2 border-t border-gray-100">
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                      <div className="text-sm font-bold text-gray-900">
+                        Сотрудники с правом создания товаров
+                      </div>
+                      <div className="flex items-center gap-3 text-xs shrink-0">
+                        <span className="font-semibold text-gray-600 tabular-nums">
+                          Отмечено:{" "}
+                          {resolvedCompanyEmployees.filter((emp) =>
+                            isEmployeeSelectedInList(emp, productCatalogConfig.creatorIds),
+                          ).length}{" "}
+                          из {resolvedCompanyEmployees.length}
+                        </span>
+                        {resolvedCompanyEmployees.length > 0 && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateProductCatalogConfig((prev) => ({
+                                  ...prev,
+                                  creatorIds: resolvedCompanyEmployees
+                                    .map((emp) => getEmployeePermissionKey(emp))
+                                    .filter(Boolean),
+                                }))
+                              }
+                              className="text-blue-600 hover:text-blue-700 font-semibold whitespace-nowrap cursor-pointer"
+                            >
+                              Выбрать всех
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                updateProductCatalogConfig((prev) => ({
+                                  ...prev,
+                                  creatorIds: [],
+                                }))
+                              }
+                              className="text-gray-500 hover:text-gray-700 font-semibold whitespace-nowrap cursor-pointer"
+                            >
+                              Сбросить
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {resolvedCompanyEmployees.length > 0 && (
+                      <div className="relative">
+                        <Search className="w-4 h-4 text-gray-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                        <input
+                          type="text"
+                          value={productCreatorSearch}
+                          onChange={(e) => setProductCreatorSearch(e.target.value)}
+                          placeholder="Поиск сотрудника по имени, email или должности..."
+                          className="w-full pl-9 pr-8 py-2 text-sm bg-white border border-gray-200 rounded-xl outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                        {productCreatorSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setProductCreatorSearch("")}
+                            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+
+                    {resolvedCompanyEmployees.length === 0 ? (
+                      <div className="py-8 px-4 text-center border border-dashed border-gray-200 rounded-xl text-xs text-gray-500">
+                        В компании пока нет добавленных сотрудников. Добавьте сотрудников в разделе «Сотрудники».
+                      </div>
+                    ) : (
+                      (() => {
+                        const q = productCreatorSearch.trim().toLowerCase();
+                        const filteredEmps = resolvedCompanyEmployees.filter((emp) => {
+                          if (!q) return true;
+                          return (
+                            String(emp.name || "").toLowerCase().includes(q) ||
+                            String(emp.email || "").toLowerCase().includes(q) ||
+                            String(emp.role || "").toLowerCase().includes(q)
+                          );
+                        });
+                        if (filteredEmps.length === 0) {
+                          return (
+                            <div className="py-6 text-center border border-dashed border-gray-200 rounded-xl text-xs text-gray-500">
+                              По запросу «{productCreatorSearch}» сотрудники не найдены.
+                            </div>
+                          );
+                        }
+                        return (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 max-h-72 overflow-y-auto pr-1">
+                            {filteredEmps.map((emp) => {
+                              const checked = isEmployeeSelectedInList(
+                                emp,
+                                productCatalogConfig.creatorIds,
+                              );
+                              const roleLabel =
+                                emp.role ||
+                                (emp.accessLevel === "admin"
+                                  ? "Администратор"
+                                  : emp.accessLevel === "supervisor"
+                                    ? "Руководитель"
+                                    : emp.accessLevel === "manager"
+                                      ? "Менеджер"
+                                      : "Сотрудник");
+                              const empKey = getEmployeePermissionKey(emp);
+                              return (
+                                <label
+                                  key={empKey}
+                                  className={cn(
+                                    "flex items-center gap-3 p-3 rounded-xl border transition-colors cursor-pointer",
+                                    checked
+                                      ? "bg-blue-50/50 border-blue-200"
+                                      : "bg-white border-gray-200 hover:bg-gray-50",
+                                  )}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => toggleProductPermissionEmployee("creatorIds", emp)}
+                                    className="w-4 h-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500 shrink-0"
+                                  />
+                                  <div className="min-w-0 flex-1">
+                                    <div className="text-sm font-semibold text-gray-900 truncate">
+                                      {emp.name || emp.email || "Сотрудник"}
+                                    </div>
+                                    <div className="text-xs text-gray-500 truncate">
+                                      {[roleLabel, emp.email].filter(Boolean).join(" · ")}
+                                    </div>
+                                  </div>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        );
+                      })()
+                    )}
+                  </div>
+                )}
+              </div>
+            </section>
+          </div>
+        )}
+
         {activeSubTab === "catalog" && (
           <div className="space-y-6 animate-in fade-in duration-300">
             <div className="border-b border-gray-100 pb-4">
@@ -23959,6 +24596,9 @@ const ReadyMadeProductsView = ({
   onHideProduct,
   onRestoreProduct,
   userRole,
+  canModerateProducts,
+  canCreateProducts,
+  productModerationEnabled,
   isViewHidden = false,
 }: {
   ownProductionConfig?: OwnProductionConfig;
@@ -23986,8 +24626,15 @@ const ReadyMadeProductsView = ({
   onHideProduct?: (product: any) => void;
   onRestoreProduct?: (product: any) => void;
   userRole?: string;
+  canModerateProducts?: boolean;
+  canCreateProducts?: boolean;
+  productModerationEnabled?: boolean;
   isViewHidden?: boolean;
 }) => {
+  const effectiveModerationEnabled =
+    productModerationEnabled ?? companyData?.productCatalogConfig?.moderationEnabled !== false;
+  const effectiveCanModerate = canModerateProducts ?? userRole === "admin";
+  const effectiveCanCreate = canCreateProducts ?? true;
   const [searchQuery, setSearchQuery] = useState("");
   const [filterOwnCatalog, setFilterOwnCatalog] = useState(true);
   const [filterProductionCatalog, setFilterProductionCatalog] = useState(true);
@@ -24525,6 +25172,10 @@ const ReadyMadeProductsView = ({
   ]);
 
   const handleOpenBuildFromCatalog = () => {
+    if (!effectiveCanCreate) {
+      showAlert("Доступ ограничен", "У вас нет прав на создание новых товаров в каталоге.");
+      return;
+    }
     setEditingProduct(null);
     setNewProduct({
       name: "",
@@ -24576,6 +25227,10 @@ const ReadyMadeProductsView = ({
   ]).filter((c: string) => !c.toLowerCase().includes("гарнитур") && !disabledReadyMadeCats.includes(c));
 
   const handleOpenAddNew = () => {
+    if (!effectiveCanCreate) {
+      showAlert("Доступ ограничен", "У вас нет прав на создание новых товаров в каталоге.");
+      return;
+    }
     setEditingProduct(null);
     const initialCat = selectedCategory || readyMadeCats[0] || "Кухни";
     setNewProduct({
@@ -24659,6 +25314,10 @@ const ReadyMadeProductsView = ({
   };
 
   const handleOpenCreateBasedOn = (product: any) => {
+    if (!effectiveCanCreate) {
+      showAlert("Доступ ограничен", "У вас нет прав на создание новых товаров в каталоге.");
+      return;
+    }
     setEditingProduct(null);
     const initialImages = extractProductImages(product);
     setNewProduct({
@@ -24707,6 +25366,10 @@ const ReadyMadeProductsView = ({
   };
 
   const handleSaveReadyMadeProduct = async () => {
+    if (!editingProduct && !effectiveCanCreate) {
+      showAlert("Доступ ограничен", "У вас нет прав на создание новых товаров в каталоге.");
+      return;
+    }
     if (!newProduct.name || !newProduct.name.trim()) {
       showAlert("Ошибка", "Заполните название товара/гарнитура");
       return;
@@ -24727,7 +25390,10 @@ const ReadyMadeProductsView = ({
         purchasePrice: purchasePrice,
         price: computedPrice,
         image: newProduct.images?.[0] || "",
-        status: userRole === 'admin' ? 'approved' : (editingProduct?.status || 'pending'),
+        status:
+          !effectiveModerationEnabled || effectiveCanModerate
+            ? "approved"
+            : editingProduct?.status || "pending",
         updatedAt: new Date().toISOString(),
       };
 
@@ -24889,22 +25555,24 @@ const ReadyMadeProductsView = ({
               </button>
             </div>
           )}
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              onClick={handleOpenBuildFromCatalog}
-              className="flex items-center justify-center gap-2 px-5 py-2.5 bg-indigo-600 text-white font-bold rounded-xl hover:bg-indigo-700 transition-all shadow-md shadow-indigo-100 text-xs flex-shrink-0 cursor-pointer"
-            >
-              <LayoutGrid className="w-4 h-4" />
-              Создать Готовую мебель из товаров каталога
-            </button>
-            <button
-              onClick={handleOpenAddNew}
-              className="flex items-center justify-center gap-2 px-5 py-2.5 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-all shadow-md shadow-blue-100 text-xs flex-shrink-0 cursor-pointer"
-            >
-              <Plus className="w-4 h-4" />
-              Добавить готовую мебель
-            </button>
-          </div>
+          {effectiveCanCreate && (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={handleOpenBuildFromCatalog}
+                className="flex items-center justify-center gap-2 px-5 py-2.5 bg-indigo-600 text-white font-bold rounded-xl hover:bg-indigo-700 transition-all shadow-md shadow-indigo-100 text-xs flex-shrink-0 cursor-pointer"
+              >
+                <LayoutGrid className="w-4 h-4" />
+                Создать Готовую мебель из товаров каталога
+              </button>
+              <button
+                onClick={handleOpenAddNew}
+                className="flex items-center justify-center gap-2 px-5 py-2.5 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-all shadow-md shadow-blue-100 text-xs flex-shrink-0 cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                Добавить готовую мебель
+              </button>
+            </div>
+          )}
         </div>
       </div>
 
@@ -25093,16 +25761,18 @@ const ReadyMadeProductsView = ({
                               </button>
                             )}
 
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                handleOpenCreateBasedOn(product);
-                              }}
-                              className="p-1.5 bg-white text-teal-600 hover:bg-teal-600 hover:text-white rounded-lg shadow-md transition-all cursor-pointer"
-                              title="Создать на основании"
-                            >
-                              <Copy className="w-3.5 h-3.5" />
-                            </button>
+                            {effectiveCanCreate && (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenCreateBasedOn(product);
+                                }}
+                                className="p-1.5 bg-white text-teal-600 hover:bg-teal-600 hover:text-white rounded-lg shadow-md transition-all cursor-pointer"
+                                title="Создать на основании"
+                              >
+                                <Copy className="w-3.5 h-3.5" />
+                              </button>
+                            )}
 
                             {(userRole === 'admin' || userRole === 'supervisor') && onUpdateProduct && canEditOrDelete && (
                               <button
@@ -26606,6 +27276,9 @@ const ProductsView = ({
   onSaveProduct,
   onDeleteProduct,
   userRole,
+  canModerateProducts,
+  canCreateProducts,
+  productModerationEnabled,
   companyType,
   furnitureType,
   setFurnitureType,
@@ -26658,6 +27331,9 @@ const ProductsView = ({
   onSaveProduct: (product: any) => void;
   onDeleteProduct: (id: string | number) => void;
   userRole?: string | null;
+  canModerateProducts?: boolean;
+  canCreateProducts?: boolean;
+  productModerationEnabled?: boolean;
   customerType: string;
   resolveBrandCoefficient: (cat: string, brand: string) => number;
   companyType?: string;
@@ -26700,6 +27376,10 @@ const ProductsView = ({
   onHideProduct?: (product: any) => void;
   onRestoreProduct?: (product: any) => void;
 }) => {
+  const effectiveModerationEnabled =
+    productModerationEnabled ?? companyData?.productCatalogConfig?.moderationEnabled !== false;
+  const effectiveCanModerate = canModerateProducts ?? userRole === "admin";
+  const effectiveCanCreate = canCreateProducts ?? true;
   const [showChecklistWindow, setShowChecklistWindow] = useState(false);
   const [showHiddenOnly, setShowHiddenOnly] = useState(false);
   const [blockingSaleProduct, setBlockingSaleProduct] = useState<any>(null);
@@ -27018,6 +27698,7 @@ const ProductsView = ({
   const [analogSearchQuery, setAnalogSearchQuery] = useState("");
   const [relatedCategoryFilter, setRelatedCategoryFilter] = useState("");
   const [relatedSearchQuery, setRelatedSearchQuery] = useState("");
+  const [varRequiredSearchQueries, setVarRequiredSearchQueries] = useState<Record<number, string>>({});
   const [relatedProductFilterId, setRelatedProductFilterId] = useState("");
   const [selectedKitProductIds, setSelectedKitProductIds] = useState<Record<string, boolean>>({});
 
@@ -27630,6 +28311,10 @@ const ProductsView = ({
 
   const handleCreateProduct = async () => {
     console.log("handleCreateProduct called, newProduct:", newProduct);
+    if (!editingProduct && !effectiveCanCreate) {
+      showAlert("Доступ ограничен", "У вас нет прав на создание новых товаров в каталоге.");
+      return;
+    }
     if (!newProduct.name || newProduct.purchasePrice < 0) {
       console.log("Validation failed: name:", newProduct.name, "purchasePrice:", newProduct.purchasePrice);
       return;
@@ -27655,7 +28340,10 @@ const ProductsView = ({
       purchasePrice: actualPurchasePrice,
       price: finalPrice,
       image: newProduct.images[0] || "", // Keep for legacy compatibility
-      status: userRole === 'admin' ? 'approved' : (editingProduct?.status || 'pending'),
+      status:
+        !effectiveModerationEnabled || effectiveCanModerate
+          ? "approved"
+          : editingProduct?.status || "pending",
       addedBy: editingProduct?.addedBy || userData?.uid,
       updatedAt: new Date().toISOString(),
     };
@@ -27791,6 +28479,9 @@ const ProductsView = ({
       customParams: {},
     });
     setEditingProduct(null);
+    setAnalogSearchQuery("");
+    setRelatedSearchQuery("");
+    setVarRequiredSearchQueries({});
     setIsAddingProduct(false);
   };
 
@@ -27806,6 +28497,9 @@ const ProductsView = ({
 
   const handleEditProduct = (product: any) => {
     setEditingProduct(product);
+    setAnalogSearchQuery("");
+    setRelatedSearchQuery("");
+    setVarRequiredSearchQueries({});
     const initialImages = extractProductImages(product);
     setNewProduct({
       name: product.name || "",
@@ -28049,14 +28743,14 @@ const ProductsView = ({
   };
 
   const handleDeleteProduct = (product: any) => {
-    if (userRole === 'admin' || userRole === 'supervisor') {
+    if (!effectiveModerationEnabled || effectiveCanModerate || userRole === 'supervisor') {
         showConfirm(
           "Удаление товара",
           "Вы уверены, что хотите удалить этот товар из каталога?",
           () => onDeleteProduct(product.id)
         );
     } else {
-      // Manager: Mark for moderation
+      // Mark for moderation
       updateProduct(product.id, { markedForDeletion: true });
       showAlert("Внимание", "Товар помечен на удаление и отправлен на модерацию администратору.");
     }
@@ -28081,22 +28775,30 @@ const ProductsView = ({
   useEffect(() => {
     if (pendingProductAction) {
       if (pendingProductAction.type === 'add') {
-        resetForm();
-        if (pendingProductAction.category) {
-          setNewProduct((prev: any) => ({ ...prev, category: pendingProductAction.category }));
-          setSelectedCategory(pendingProductAction.category);
+        if (!effectiveCanCreate) {
+          showAlert("Доступ ограничен", "У вас нет прав на создание новых товаров в каталоге.");
+        } else {
+          resetForm();
+          if (pendingProductAction.category) {
+            setNewProduct((prev: any) => ({ ...prev, category: pendingProductAction.category }));
+            setSelectedCategory(pendingProductAction.category);
+          }
+          console.log("handleAddNewEvent fired, setting isAddingProduct to true"); setIsAddingProduct(true);
         }
-        console.log("handleAddNewEvent fired, setting isAddingProduct to true"); setIsAddingProduct(true);
       } else if (pendingProductAction.type === 'edit' && pendingProductAction.product) {
         handleEditProduct(pendingProductAction.product);
       } else if (pendingProductAction.type === 'copy' && pendingProductAction.product) {
-        handleCreateBasedOn(pendingProductAction.product);
+        if (!effectiveCanCreate) {
+          showAlert("Доступ ограничен", "У вас нет прав на создание новых товаров в каталоге.");
+        } else {
+          handleCreateBasedOn(pendingProductAction.product);
+        }
       }
       if (clearPendingProductAction) {
         clearPendingProductAction();
       }
     }
-  }, [pendingProductAction, resetForm, handleEditProduct, handleCreateBasedOn, setSelectedCategory, clearPendingProductAction]);
+  }, [pendingProductAction, resetForm, handleEditProduct, handleCreateBasedOn, setSelectedCategory, clearPendingProductAction, effectiveCanCreate, showAlert]);
 
   useEffect(() => {
     const handleEditEvent = (e: any) => {
@@ -28106,6 +28808,10 @@ const ProductsView = ({
     };
     const handleCreateCopyEvent = (e: any) => {
       if (e.detail) {
+        if (!effectiveCanCreate) {
+          showAlert("Доступ ограничен", "У вас нет прав на создание новых товаров в каталоге.");
+          return;
+        }
         handleCreateBasedOn(e.detail);
       }
     };
@@ -28115,6 +28821,10 @@ const ProductsView = ({
       }
     };
     const handleAddNewEvent = (e: any) => {
+      if (!effectiveCanCreate) {
+        showAlert("Доступ ограничен", "У вас нет прав на создание новых товаров в каталоге.");
+        return;
+      }
       resetForm();
       if (e.detail?.category) {
         setNewProduct((prev: any) => ({ ...prev, category: e.detail.category }));
@@ -28194,9 +28904,9 @@ const ProductsView = ({
       }
       
       // In Catalog view:
-      // If pending, only show to admin or the person who added it
+      // If pending, show to moderators, the creator, or everyone when moderation is turned off
       if (p.status === 'pending') {
-        return userRole === 'admin' || p.addedBy === userData?.uid;
+        return !effectiveModerationEnabled || effectiveCanModerate || p.addedBy === userData?.uid;
       }
       
       return true; // Show approved products normally
@@ -29088,7 +29798,10 @@ const ProductsView = ({
           </p>
         </div>
         <div className="flex flex-col sm:flex-row sm:items-center flex-wrap gap-2 md:gap-3 w-full lg:w-auto justify-end">
-          {userRole === 'admin' && (
+          {effectiveCanModerate && (
+            effectiveModerationEnabled ||
+            catalogProducts.some((p) => p.status === "pending" || p.markedForDeletion)
+          ) && (
             <div className="flex bg-gray-100 p-1 rounded-xl items-center shadow-inner flex-shrink-0 justify-center">
                <button 
                  onClick={() => setActiveProductsView('catalog')}
@@ -29107,9 +29820,9 @@ const ProductsView = ({
                  )}
                >
                  Модерация
-                 {catalogProducts.filter(p => p.status === 'pending').length > 0 && (
-                   <span className="w-4 h-4 bg-orange-500 text-white rounded-full flex items-center justify-center text-[8px]">
-                     {catalogProducts.filter(p => p.status === 'pending').length}
+                 {catalogProducts.filter(p => p.status === 'pending' || p.markedForDeletion).length > 0 && (
+                   <span className="min-w-4 h-4 px-1 bg-orange-500 text-white rounded-full flex items-center justify-center text-[9px] tabular-nums">
+                     {catalogProducts.filter(p => p.status === 'pending' || p.markedForDeletion).length}
                    </span>
                  )}
                </button>
@@ -29180,16 +29893,18 @@ const ProductsView = ({
               </button>
             </div>
           )}
-          <button
-            onClick={() => {
-              resetForm();
-              console.log("handleAddNewEvent fired, setting isAddingProduct to true"); setIsAddingProduct(true);
-            }}
-            className="flex items-center justify-center gap-2 px-6 h-10 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-all shadow-md shadow-blue-100 flex-shrink-0"
-          >
-            <Plus className="w-5 h-5" />
-            Добавить товар
-          </button>
+          {effectiveCanCreate && (
+            <button
+              onClick={() => {
+                resetForm();
+                console.log("handleAddNewEvent fired, setting isAddingProduct to true"); setIsAddingProduct(true);
+              }}
+              className="flex items-center justify-center gap-2 px-6 h-10 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-all shadow-md shadow-blue-100 flex-shrink-0 cursor-pointer"
+            >
+              <Plus className="w-5 h-5" />
+              Добавить товар
+            </button>
+          )}
         </div>
       </div>
 
@@ -31250,46 +31965,101 @@ const ProductsView = ({
                                     </span>
                                   </div>
 
-                                  <div className="flex gap-2">
-                                    <select
-                                      id={`var-required-select-${idx}`}
-                                      className="flex-1 px-2.5 py-1.5 text-xs border border-gray-200 rounded-lg bg-white outline-none focus:ring-1 focus:ring-indigo-500 text-gray-700 font-medium truncate"
-                                      defaultValue=""
-                                    >
-                                      <option value="">-- Добавить сопутствующий товар --</option>
-                                      {catalogProducts
-                                        .filter((cp) => cp.id !== (editingProduct?.id || null))
-                                        .map((cp) => (
-                                          <option key={cp.id} value={cp.id}>
-                                            [{cp.category || "Без категории"}] {cp.name} {cp.article ? `(Арт: ${cp.article})` : ""}
-                                          </option>
-                                        ))}
-                                    </select>
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        const sel = document.getElementById(`var-required-select-${idx}`) as HTMLSelectElement;
-                                        if (sel && sel.value) {
-                                          const reqId = sel.value;
-                                          const currentReqs = v.requiredProducts || [];
-                                          if (currentReqs.some((rp: any) => String(typeof rp === "object" ? rp.id : rp) === String(reqId))) {
-                                            alert("Этот товар уже добавлен в сопутствующие!");
-                                            return;
-                                          }
-                                          const updated = [...(newProduct.variations || [])];
-                                          updated[idx] = {
-                                            ...v,
-                                            requiredProducts: [...currentReqs, { id: reqId, qty: 1 }]
-                                          };
-                                          setNewProduct((prev: any) => ({ ...prev, variations: updated }));
-                                          sel.value = "";
-                                        }
-                                      }}
-                                      className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold text-xs transition-colors cursor-pointer"
-                                    >
-                                      +
-                                    </button>
-                                  </div>
+                                  {(() => {
+                                    const varSearch = (varRequiredSearchQueries[idx] || "").toLowerCase().trim();
+                                    const eligibleVarCompanions = catalogProducts.filter((cp) => {
+                                      if (!isEligibleCompanionProduct(cp, editingProduct?.id || null)) return false;
+                                      if (!varSearch) return true;
+                                      return (
+                                        (cp.name || "").toLowerCase().includes(varSearch) ||
+                                        (cp.article || "").toLowerCase().includes(varSearch) ||
+                                        (cp.manufacturerArticle || "").toLowerCase().includes(varSearch) ||
+                                        (cp.brand || "").toLowerCase().includes(varSearch) ||
+                                        (cp.manufacturer || "").toLowerCase().includes(varSearch) ||
+                                        (cp.category || "").toLowerCase().includes(varSearch)
+                                      );
+                                    });
+                                    return (
+                                      <div className="space-y-1.5">
+                                        <div className="relative">
+                                          <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 w-3.5 h-3.5" />
+                                          <input
+                                            type="text"
+                                            placeholder="Поиск сопутствующих товаров (название, артикул, бренд)..."
+                                            value={varRequiredSearchQueries[idx] || ""}
+                                            onChange={(e) =>
+                                              setVarRequiredSearchQueries((prev) => ({
+                                                ...prev,
+                                                [idx]: e.target.value,
+                                              }))
+                                            }
+                                            className="w-full h-7 pl-7 pr-7 text-xs border border-gray-200 rounded-lg bg-white outline-none focus:ring-1 focus:ring-indigo-500 text-gray-700"
+                                          />
+                                          {varRequiredSearchQueries[idx] && (
+                                            <button
+                                              type="button"
+                                              onClick={() =>
+                                                setVarRequiredSearchQueries((prev) => ({
+                                                  ...prev,
+                                                  [idx]: "",
+                                                }))
+                                              }
+                                              className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                                              title="Очистить поиск"
+                                            >
+                                              <X className="w-3 h-3" />
+                                            </button>
+                                          )}
+                                        </div>
+                                        <div className="flex gap-2">
+                                          <select
+                                            id={`var-required-select-${idx}`}
+                                            className="flex-1 px-2.5 py-1.5 text-xs border border-gray-200 rounded-lg bg-white outline-none focus:ring-1 focus:ring-indigo-500 text-gray-700 font-medium truncate"
+                                            defaultValue=""
+                                          >
+                                            <option value="">
+                                              {eligibleVarCompanions.length === 0
+                                                ? "— Подходящие товары не найдены —"
+                                                : `-- Добавить сопутствующий товар (${eligibleVarCompanions.length}) --`}
+                                            </option>
+                                            {eligibleVarCompanions.map((cp) => (
+                                              <option key={cp.id} value={cp.id}>
+                                                [{cp.category || "Без категории"}] {cp.name} {cp.article ? `(Арт: ${cp.article})` : ""}
+                                              </option>
+                                            ))}
+                                          </select>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const sel = document.getElementById(`var-required-select-${idx}`) as HTMLSelectElement;
+                                              if (sel && sel.value) {
+                                                const reqId = sel.value;
+                                                const currentReqs = v.requiredProducts || [];
+                                                if (currentReqs.some((rp: any) => String(typeof rp === "object" ? rp.id : rp) === String(reqId))) {
+                                                  alert("Этот товар уже добавлен в сопутствующие!");
+                                                  return;
+                                                }
+                                                const updated = [...(newProduct.variations || [])];
+                                                updated[idx] = {
+                                                  ...v,
+                                                  requiredProducts: [...currentReqs, { id: reqId, qty: 1 }]
+                                                };
+                                                setNewProduct((prev: any) => ({ ...prev, variations: updated }));
+                                                sel.value = "";
+                                                setVarRequiredSearchQueries((prev) => ({
+                                                  ...prev,
+                                                  [idx]: "",
+                                                }));
+                                              }
+                                            }}
+                                            className="px-3 py-1 bg-indigo-600 hover:bg-indigo-700 text-white rounded-lg font-bold text-xs transition-colors cursor-pointer"
+                                          >
+                                            +
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })()}
 
                                   {(v.requiredProducts || []).length > 0 && (
                                     <div className="space-y-1 pt-1">
@@ -35807,47 +36577,89 @@ const ProductsView = ({
                       }
                     </p>
 
-                    <div className="flex flex-col sm:flex-row gap-2 w-full min-w-0">
-                      <select
-                        id="required-product-main-select"
-                        className="w-full sm:flex-1 min-w-0 px-3 py-2 text-sm border border-gray-200 rounded-xl bg-white outline-none focus:ring-2 focus:ring-indigo-500 text-gray-700 font-medium truncate"
-                        defaultValue=""
-                      >
-                        <option value="">-- Выберите сопутствующий товар --</option>
-                        {catalogProducts
-                          .filter((p) => p.id !== (editingProduct?.id || null))
-                          .map((p) => (
-                            <option key={p.id} value={p.id} title={p.name}>
-                              [{p.category || "Без категории"}] {p.name.length > 45 ? p.name.substring(0, 43) + "..." : p.name} {p.article ? ("| Арт: " + p.article) : ""}
-                            </option>
-                          ))}
-                      </select>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const selectEl = document.getElementById("required-product-main-select") as HTMLSelectElement;
-                          if (selectEl && selectEl.value) {
-                            const prodId = selectEl.value;
-                            const current = newProduct.requiredProducts || [];
-                            const exists = current.some((rp: any) => String(typeof rp === "object" ? rp.id : rp) === String(prodId));
-                            if (exists) {
-                              alert("Этот товар уже добавлен в список сопутствующих!");
-                              return;
-                            }
-                            setNewProduct((prev: any) => ({
-                              ...prev,
-                              requiredProducts: [...(prev.requiredProducts || []), { id: prodId, qty: 1 }]
-                            }));
-                            selectEl.value = "";
-                          } else {
-                            alert("Пожалуйста, выберите товар из списка.");
-                          }
-                        }}
-                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold text-xs transition-colors shrink-0 cursor-pointer"
-                      >
-                        Добавить
-                      </button>
-                    </div>
+                    {(() => {
+                      const searchLower = relatedSearchQuery.toLowerCase().trim();
+                      const eligibleCompanionProducts = catalogProducts.filter((p) => {
+                        if (!isEligibleCompanionProduct(p, editingProduct?.id || null)) return false;
+                        if (!searchLower) return true;
+                        return (
+                          (p.name || "").toLowerCase().includes(searchLower) ||
+                          (p.article || "").toLowerCase().includes(searchLower) ||
+                          (p.manufacturerArticle || "").toLowerCase().includes(searchLower) ||
+                          (p.brand || "").toLowerCase().includes(searchLower) ||
+                          (p.manufacturer || "").toLowerCase().includes(searchLower) ||
+                          (p.category || "").toLowerCase().includes(searchLower)
+                        );
+                      });
+                      return (
+                        <div className="space-y-2">
+                          <div className="relative">
+                            <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 w-3.5 h-3.5" />
+                            <input
+                              type="text"
+                              placeholder="Поиск сопутствующих товаров (по названию, артикулу, бренду, категории)..."
+                              value={relatedSearchQuery}
+                              onChange={(e) => setRelatedSearchQuery(e.target.value)}
+                              className="w-full h-8 pl-8 pr-8 text-xs border border-gray-200 rounded-xl outline-none bg-white font-medium focus:ring-2 focus:ring-indigo-500"
+                            />
+                            {relatedSearchQuery && (
+                              <button
+                                type="button"
+                                onClick={() => setRelatedSearchQuery("")}
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600 cursor-pointer"
+                                title="Очистить поиск"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+                          <div className="flex flex-col sm:flex-row gap-2 w-full min-w-0">
+                            <select
+                              id="required-product-main-select"
+                              className="w-full sm:flex-1 min-w-0 px-3 py-2 text-sm border border-gray-200 rounded-xl bg-white outline-none focus:ring-2 focus:ring-indigo-500 text-gray-700 font-medium truncate"
+                              defaultValue=""
+                            >
+                              <option value="">
+                                {eligibleCompanionProducts.length === 0
+                                  ? "— Подходящие товары не найдены —"
+                                  : `-- Выберите сопутствующий товар (${eligibleCompanionProducts.length}) --`}
+                              </option>
+                              {eligibleCompanionProducts.map((p) => (
+                                <option key={p.id} value={p.id} title={p.name}>
+                                  [{p.category || "Без категории"}] {p.name.length > 45 ? p.name.substring(0, 43) + "..." : p.name} {p.article ? ("| Арт: " + p.article) : ""}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const selectEl = document.getElementById("required-product-main-select") as HTMLSelectElement;
+                                if (selectEl && selectEl.value) {
+                                  const prodId = selectEl.value;
+                                  const current = newProduct.requiredProducts || [];
+                                  const exists = current.some((rp: any) => String(typeof rp === "object" ? rp.id : rp) === String(prodId));
+                                  if (exists) {
+                                    alert("Этот товар уже добавлен в список сопутствующих!");
+                                    return;
+                                  }
+                                  setNewProduct((prev: any) => ({
+                                    ...prev,
+                                    requiredProducts: [...(prev.requiredProducts || []), { id: prodId, qty: 1 }]
+                                  }));
+                                  selectEl.value = "";
+                                  setRelatedSearchQuery("");
+                                } else {
+                                  alert("Пожалуйста, выберите товар из списка.");
+                                }
+                              }}
+                              className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl font-bold text-xs transition-colors shrink-0 cursor-pointer"
+                            >
+                              Добавить
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })()}
 
                     {(newProduct.requiredProducts || []).length > 0 ? (
                       <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1">
@@ -36432,15 +37244,17 @@ const ProductsView = ({
           <p className="text-gray-500 mb-6">
             Начните с добавления первого товара в вашу базу
           </p>
-          <button
-            onClick={() => {
-              resetForm();
-              console.log("handleAddNewEvent fired, setting isAddingProduct to true"); setIsAddingProduct(true);
-            }}
-            className="px-6 py-2 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-colors"
-          >
-            Добавить товар
-          </button>
+          {effectiveCanCreate && (
+            <button
+              onClick={() => {
+                resetForm();
+                console.log("handleAddNewEvent fired, setting isAddingProduct to true"); setIsAddingProduct(true);
+              }}
+              className="px-6 py-2 bg-blue-600 text-white font-bold rounded-xl hover:bg-blue-700 transition-colors cursor-pointer"
+            >
+              Добавить товар
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
@@ -36614,15 +37428,17 @@ const ProductsView = ({
                               <Trash2 className="w-2.5 h-2.5" />
                               Удаление
                            </div>
-                           <button 
-                             onClick={(e) => {
-                               e.stopPropagation();
-                               updateProduct(product.id, { markedForDeletion: false });
-                             }}
-                             className="bg-white/20 hover:bg-white/40 px-1 rounded text-[8px]"
-                           >
-                             Отклонить
-                           </button>
+                           {effectiveCanModerate && (
+                             <button 
+                               onClick={(e) => {
+                                 e.stopPropagation();
+                                 updateProduct(product.id, { markedForDeletion: false });
+                               }}
+                               className="bg-white/20 hover:bg-white/40 px-1 rounded text-[8px] cursor-pointer"
+                             >
+                               Отклонить
+                             </button>
+                           )}
                         </div>
                     )}
                     {product.saleBlocked && (
@@ -36709,7 +37525,7 @@ const ProductsView = ({
                               </button>
                             )}
 
-                            {canEditOrDelete && (
+                            {canEditOrDelete && effectiveCanCreate && (
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -36722,7 +37538,7 @@ const ProductsView = ({
                               </button>
                             )}
 
-                            {canEditOrDelete && (
+                            {canEditOrDelete && effectiveCanCreate && (
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
@@ -37125,13 +37941,13 @@ const ProductsView = ({
                       </div>
                     </div>
 
-                    {product.status === 'pending' && userRole === 'admin' ? (
+                    {product.status === 'pending' && effectiveCanModerate ? (
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
                           onSaveProduct({ ...product, status: 'approved' });
                         }}
-                        className="w-full py-3 px-2 bg-green-600 text-white text-[11px] font-black uppercase tracking-normal rounded-2xl hover:bg-green-700 transition-all flex items-center justify-center gap-1.5 shadow-lg shadow-green-100"
+                        className="w-full py-3 px-2 bg-green-600 text-white text-[11px] font-black uppercase tracking-normal rounded-2xl hover:bg-green-700 transition-all flex items-center justify-center gap-1.5 shadow-lg shadow-green-100 cursor-pointer"
                       >
                         <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
                         <span>Одобрить и добавить</span>
@@ -38961,6 +39777,9 @@ export default function App() {
               if (data.readyMadeConfig) {
                 setCompanyData((prev: any) => ({ ...prev, readyMadeConfig: data.readyMadeConfig }));
               }
+              if (data.productCatalogConfig) {
+                setCompanyData((prev: any) => ({ ...prev, productCatalogConfig: data.productCatalogConfig }));
+              }
               if (data.constructor3dSettings) {
                 setCompanyData((prev: any) => ({ ...prev, constructor3dSettings: data.constructor3dSettings }));
               }
@@ -39193,6 +40012,7 @@ export default function App() {
         setCompanyData((prev: any) => ({
           ...prev,
           ...(genData.readyMadeConfig !== undefined ? { readyMadeConfig: genData.readyMadeConfig } : {}),
+          ...(genData.productCatalogConfig !== undefined ? { productCatalogConfig: genData.productCatalogConfig } : {}),
           ...(genData.landingPage !== undefined ? { landingPage: genData.landingPage } : {}),
           ...(genData.constructor3dSettings !== undefined ? { constructor3dSettings: genData.constructor3dSettings } : {}),
           ...(resolvedErpSettings ? { erpConfig: resolvedErpSettings, erpSettings: resolvedErpSettings } : {}),
@@ -45084,6 +45904,39 @@ export default function App() {
     }
   };
 
+  const productCatalogConfig = useMemo(
+    () => ({
+      moderationEnabled: companyData?.productCatalogConfig?.moderationEnabled !== false,
+      moderatorIds: Array.isArray(companyData?.productCatalogConfig?.moderatorIds)
+        ? companyData.productCatalogConfig.moderatorIds
+        : [],
+      creationMode: (companyData?.productCatalogConfig?.creationMode === "selected" ? "selected" : "all") as "all" | "selected",
+      creatorIds: Array.isArray(companyData?.productCatalogConfig?.creatorIds)
+        ? companyData.productCatalogConfig.creatorIds
+        : [],
+    }),
+    [companyData?.productCatalogConfig],
+  );
+
+  const isProductAdminOrOwner =
+    userRole === "admin" ||
+    (Boolean(companyData?.ownerUid) && companyData?.ownerUid === userData?.uid);
+
+  const canModerateProducts = useMemo(
+    () =>
+      isProductAdminOrOwner ||
+      isUserInProductPermissionList(productCatalogConfig.moderatorIds, userData, companyEmployees),
+    [isProductAdminOrOwner, productCatalogConfig.moderatorIds, userData, companyEmployees],
+  );
+
+  const canCreateProducts = useMemo(
+    () =>
+      isProductAdminOrOwner ||
+      productCatalogConfig.creationMode === "all" ||
+      isUserInProductPermissionList(productCatalogConfig.creatorIds, userData, companyEmployees),
+    [isProductAdminOrOwner, productCatalogConfig.creationMode, productCatalogConfig.creatorIds, userData, companyEmployees],
+  );
+
   const saveProduct = async (product: any) => {
     console.log("saveProduct called, companyData?.id:", companyData?.id, "userData?.uid:", userData?.uid, "product:", product);
     if (!companyData?.id || !userData?.uid) {
@@ -45092,6 +45945,10 @@ export default function App() {
     }
     try {
       const isNew = !product.id;
+      if (isNew && !canCreateProducts) {
+        showAlert("Доступ ограничен", "У вас нет прав на создание новых товаров в каталоге.");
+        return;
+      }
       const pId = product.id || Math.random().toString(36).substr(2, 9);
       console.log("Saving product, pId:", pId, "isNew:", isNew);
       
@@ -45102,7 +45959,10 @@ export default function App() {
       };
 
       if (isNew) {
-        finalProduct.status = userRole === 'admin' ? 'approved' : 'pending';
+        finalProduct.status =
+          !productCatalogConfig.moderationEnabled || canModerateProducts
+            ? "approved"
+            : "pending";
         finalProduct.addedBy = userData.uid;
       }
 
@@ -45704,6 +46564,10 @@ export default function App() {
         overrides?.readyMadeConfig !== undefined
           ? overrides.readyMadeConfig
           : companyData?.readyMadeConfig ?? null;
+      const nextProductCatalogConfig =
+        overrides?.productCatalogConfig !== undefined
+          ? overrides.productCatalogConfig
+          : companyData?.productCatalogConfig ?? null;
 
       const generalPayload: Record<string, any> = {
         calcMode,
@@ -45728,6 +46592,7 @@ export default function App() {
         specificationConfig,
         landingPage: nextLandingPage,
         readyMadeConfig: nextReadyMadeConfig,
+        productCatalogConfig: nextProductCatalogConfig,
         constructor3dSettings: nextConstructor3dSettings,
         erpConfig: currentErpConfig,
         erpSettings: currentErpConfig,
@@ -45769,6 +46634,7 @@ export default function App() {
         bitrix24: currentBitrix24,
         landingPage: nextLandingPage,
         readyMadeConfig: nextReadyMadeConfig,
+        productCatalogConfig: nextProductCatalogConfig,
         constructor3dSettings: nextConstructor3dSettings,
         erpConfig: currentErpConfig,
         erpSettings: currentErpConfig,
@@ -45844,6 +46710,7 @@ export default function App() {
         erpSettings: currentErpConfig,
         landingPage: nextLandingPage,
         readyMadeConfig: nextReadyMadeConfig,
+        productCatalogConfig: nextProductCatalogConfig,
         constructor3dSettings: nextConstructor3dSettings,
         mapLink: mapLink ?? prev?.mapLink ?? "",
         deliveryTariffs: deliveryTariffs || prev?.deliveryTariffs,
@@ -49038,10 +49905,13 @@ export default function App() {
             setActiveTab={(tab: string) => setActiveTab(tab as any)}
             promotions={promotions}
             userRole={userRole}
+            canModerateProducts={canModerateProducts}
+            canCreateProducts={canCreateProducts}
+            productModerationEnabled={productCatalogConfig.moderationEnabled}
             onSaveProduct={saveProduct}
             onBuildFromCatalog={() => {}}
             onDeleteProduct={(product) => {
-              if (userRole === 'admin' || userRole === 'supervisor') {
+              if (!productCatalogConfig.moderationEnabled || canModerateProducts || userRole === 'supervisor') {
                 showConfirm(
                   "Удаление товара",
                   `Вы уверены, что хотите удалить товар "${product.name}"?`,
@@ -49231,6 +50101,9 @@ export default function App() {
             onSaveProduct={saveProduct}
             onDeleteProduct={deleteProduct}
             userRole={userRole}
+            canModerateProducts={canModerateProducts}
+            canCreateProducts={canCreateProducts}
+            productModerationEnabled={productCatalogConfig.moderationEnabled}
             companyType={companyData?.type}
             furnitureType={furnitureType}
             setFurnitureType={setFurnitureType}
@@ -49401,6 +50274,7 @@ export default function App() {
           ) : activeTab === "settings" && (userRole === "admin" || b24Context?.isBitrix24) ? (
             <SettingsView
               isConstructor3DAllowed={isConstructor3DAllowed}
+              companyEmployees={companyEmployees}
               userData={userData}
               setUserData={setUserData}
               onLogout={handleLogout}

@@ -37,6 +37,7 @@ import {
   FileText,
   ChevronDown,
   ChevronUp,
+  Package,
 } from 'lucide-react';
 import {
   ConstructorSceneData,
@@ -145,6 +146,20 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
   const [scene, setScene] = useState<ConstructorSceneData>(() =>
     initialScene ? JSON.parse(JSON.stringify(initialScene)) : createDefaultConstructorScene()
   );
+
+  const [outsourcedItems, setOutsourcedItems] = useState<any[]>(
+    () => initialScene?.outsourcedItems || []
+  );
+  const [newOutName, setNewOutName] = useState("");
+  const [newOutCat, setNewOutCat] = useState("Столешница");
+  const [newOutQty, setNewOutQty] = useState<number | string>(1);
+  const [newOutUnit, setNewOutUnit] = useState("шт");
+  const [newOutSupplierCost, setNewOutSupplierCost] = useState<number | string>("");
+  const [newOutClientPrice, setNewOutClientPrice] = useState<number | string>("");
+
+  useEffect(() => {
+    setScene(prev => ({ ...prev, outsourcedItems }));
+  }, [outsourcedItems]);
 
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [selectedKind, setSelectedKind] = useState<'module' | 'section' | 'obstacle' | null>(null);
@@ -2930,6 +2945,123 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
                   </div>
                   <div className="text-emerald-700 text-[11px]">
                     Позиций деталей: {bom.panels.length} • Фурнитура: {bom.hardware.length} поз.
+                  </div>
+                </div>
+
+                {/* Outsourced Custom Items Card */}
+                <div className="p-3 bg-purple-50/70 border border-purple-200 rounded-xl space-y-3">
+                  <div className="flex items-center gap-2">
+                    <Package className="w-4 h-4 text-purple-600" />
+                    <span className="text-xs font-black text-purple-950 uppercase tracking-wide">
+                      Заказные позиции (Столешницы, стекла, профили)
+                    </span>
+                  </div>
+                  <p className="text-[11px] text-purple-700">
+                    Укажите закупочную цену (себестоимость) и розничную цену для клиента.
+                  </p>
+
+                  {outsourcedItems.length > 0 && (
+                    <div className="space-y-2">
+                      {outsourcedItems.map((item, idx) => (
+                        <div key={item.id || idx} className="p-2.5 bg-white rounded-lg border border-purple-100 flex items-center justify-between gap-2 text-xs">
+                          <div>
+                            <div className="font-bold text-slate-800">{item.name}</div>
+                            <div className="text-[10px] text-slate-500">
+                              {item.category} • {item.qty} {item.unit} • Закупка: {item.supplierCost} ₽ • Клиент: <strong className="text-purple-600">{item.clientPrice} ₽</strong>
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setOutsourcedItems(prev => prev.filter((_, i) => i !== idx))}
+                            className="p-1 text-red-500 hover:bg-red-50 rounded"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="space-y-2 pt-1 border-t border-purple-200/60">
+                    <input
+                      type="text"
+                      placeholder="Наименование (напр. Столешница кварц)"
+                      value={newOutName}
+                      onChange={(e) => setNewOutName(e.target.value)}
+                      className="w-full px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold outline-none focus:ring-1 focus:ring-purple-500"
+                    />
+                    <div className="grid grid-cols-2 gap-2">
+                      <select
+                        value={newOutCat}
+                        onChange={(e) => setNewOutCat(e.target.value)}
+                        className="px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold"
+                      >
+                        <option value="Столешница">Столешница</option>
+                        <option value="Рамочный фасад">Рамочный фасад</option>
+                        <option value="Стекло / Зеркало">Стекло / Зеркало</option>
+                        <option value="Другое">Другое</option>
+                      </select>
+                      <div className="flex gap-1">
+                        <input
+                          type="number"
+                          placeholder="Кол-во"
+                          value={newOutQty}
+                          onChange={(e) => setNewOutQty(e.target.value)}
+                          className="w-3/5 px-2 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold"
+                        />
+                        <select
+                          value={newOutUnit}
+                          onChange={(e) => setNewOutUnit(e.target.value)}
+                          className="w-2/5 px-1 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold"
+                        >
+                          <option value="шт">шт</option>
+                          <option value="м">м</option>
+                          <option value="м²">м²</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        type="number"
+                        placeholder="Закупка (₽)"
+                        value={newOutSupplierCost}
+                        onChange={(e) => setNewOutSupplierCost(e.target.value)}
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold"
+                      />
+                      <input
+                        type="number"
+                        placeholder="Цена клиенту (₽)"
+                        value={newOutClientPrice}
+                        onChange={(e) => setNewOutClientPrice(e.target.value)}
+                        className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-lg text-xs font-semibold"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!newOutName.trim()) return;
+                        const q = parseFloat(String(newOutQty)) || 1;
+                        const sup = parseFloat(String(newOutSupplierCost)) || 0;
+                        const cli = parseFloat(String(newOutClientPrice)) || sup;
+                        const item = {
+                          id: Math.random().toString(36).substr(2, 9),
+                          name: newOutName.trim(),
+                          category: newOutCat,
+                          qty: q,
+                          unit: newOutUnit,
+                          supplierCost: sup,
+                          clientPrice: cli,
+                        };
+                        setOutsourcedItems(prev => [...prev, item]);
+                        setNewOutName("");
+                        setNewOutSupplierCost("");
+                        setNewOutClientPrice("");
+                        setNewOutQty(1);
+                      }}
+                      className="w-full py-2 bg-purple-600 hover:bg-purple-700 text-white rounded-lg text-xs font-bold shadow-xs flex items-center justify-center gap-1"
+                    >
+                      <Plus className="w-3.5 h-3.5" /> Добавить позицию
+                    </button>
                   </div>
                 </div>
 

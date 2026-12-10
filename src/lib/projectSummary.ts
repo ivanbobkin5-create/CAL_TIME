@@ -7,15 +7,18 @@ export interface ProjectSummaryResult {
   totalFacadePrice: number;
   totalCustomFacadePrice: number;
   totalProductionPrice: number;
+  totalOutsourcedSupplierCost: number;
+  totalOutsourcedClientPrice: number;
   totalOverall: number;
   materials: any[];
   hardware: any[];
   services: any[];
+  outsourcedItems: any[];
 }
 
 export function buildProjectsSummary(
   projects: any[],
-  options?: { useSeparateDelivery?: boolean }
+  options?: { useSeparateDelivery?: boolean; outsourcedItems?: any[] }
 ): ProjectSummaryResult {
   const useSeparateDelivery = options?.useSeparateDelivery ?? false;
 
@@ -26,15 +29,32 @@ export function buildProjectsSummary(
   let totalAssemblyPrice = 0;
   let totalFacadePrice = 0;
   let totalCustomFacadePrice = 0;
+  let totalOutsourcedSupplierCost = 0;
+  let totalOutsourcedClientPrice = 0;
 
   const materials: any[] = [];
   const hardware: any[] = [];
   const services: any[] = [];
+  const outsourcedItems: any[] = [];
+
+  const outsourcedSet = new Map();
+  if (options?.outsourcedItems) {
+    options.outsourcedItems.forEach(item => {
+      outsourcedSet.set(item.id || item.name, item);
+    });
+  }
 
   (projects || []).forEach((p) => {
     if (!p) return;
     const pData = p.data || p;
     const rows = pData?.summaryRows || p?.summaryRows;
+
+    const pOutsourced = pData?.outsourcedItems || p?.outsourcedItems || [];
+    pOutsourced.forEach((item: any) => {
+      if (!outsourcedSet.has(item.id || item.name)) {
+        outsourcedSet.set(item.id || item.name, { ...item, projectName: p.name });
+      }
+    });
 
     if (Array.isArray(rows) && rows.length > 0) {
       rows.forEach((row: any) => {
@@ -216,6 +236,15 @@ export function buildProjectsSummary(
     }
   });
 
+  outsourcedSet.forEach((item) => {
+    const qty = parseFloat(item.qty || item.quantity || 1) || 1;
+    const supCost = Number(item.supplierCost || item.supplierCostPerUnit || 0) * qty;
+    const clPrice = Number(item.clientPrice || item.clientPricePerUnit || item.price || 0) * qty;
+    totalOutsourcedSupplierCost += supCost;
+    totalOutsourcedClientPrice += clPrice;
+    outsourcedItems.push({ ...item, qty, totalSupplierCost: supCost, totalClientPrice: clPrice });
+  });
+
   const totalProductionPrice =
     totalMaterialsPrice + totalFacadePrice + totalCustomFacadePrice;
 
@@ -224,7 +253,8 @@ export function buildProjectsSummary(
     totalHardwarePrice +
     totalServicesPrice +
     totalDeliveryPrice +
-    totalAssemblyPrice;
+    totalAssemblyPrice +
+    totalOutsourcedClientPrice;
 
   const sumOfProjectTotals = (projects || []).reduce(
     (sum, p) => sum + Number(p?.totalPrice || p?.data?.totalPrice || 0),
@@ -251,9 +281,12 @@ export function buildProjectsSummary(
     totalFacadePrice,
     totalCustomFacadePrice,
     totalProductionPrice,
+    totalOutsourcedSupplierCost,
+    totalOutsourcedClientPrice,
     totalOverall: overall,
     materials,
     hardware,
     services,
+    outsourcedItems,
   };
 }

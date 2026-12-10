@@ -408,6 +408,7 @@ export interface ConstructorSceneData {
   kitchen: KitchenConfig;
   technologistNotes?: string;
   sketchCallouts?: SketchCalloutItem[];
+  outsourcedItems?: any[];
   updatedAt: string;
 }
 

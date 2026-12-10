@@ -207,9 +207,25 @@ export const ProjectSetCheckoutModal = ({
     );
   }, [contractDate, leadTimeDays, productionCycle]);
 
+  const [outsourcedItems, setOutsourcedItems] = useState<any[]>(
+    editingSet?.outsourcedItems || editingSet?.data?.outsourcedItems || []
+  );
+  const [newOutName, setNewOutName] = useState("");
+  const [newOutCat, setNewOutCat] = useState("Столешница");
+  const [newOutQty, setNewOutQty] = useState<number | string>(1);
+  const [newOutUnit, setNewOutUnit] = useState("шт");
+  const [newOutSupplierCost, setNewOutSupplierCost] = useState<number | string>("");
+  const [newOutClientPrice, setNewOutClientPrice] = useState<number | string>("");
+
+  useEffect(() => {
+    if (editingSet) {
+      setOutsourcedItems(editingSet.outsourcedItems || editingSet?.data?.outsourcedItems || []);
+    }
+  }, [editingSet]);
+
   const summary = useMemo(() => {
-    return buildProjectsSummary(projects, { useSeparateDelivery });
-  }, [projects, useSeparateDelivery]);
+    return buildProjectsSummary(projects, { useSeparateDelivery, outsourcedItems });
+  }, [projects, useSeparateDelivery, outsourcedItems]);
 
   const contractSum = useMemo(() => {
     const includes = specificationConfig?.contractSumIncludes ?? {
@@ -221,7 +237,7 @@ export const ProjectSetCheckoutModal = ({
     };
 
     return (
-      (includes.materials ? ((summary.totalMaterialsPrice || 0) + (summary.totalFacadePrice || 0) + (summary.totalCustomFacadePrice || 0)) : 0) +
+      (includes.materials ? ((summary.totalMaterialsPrice || 0) + (summary.totalFacadePrice || 0) + (summary.totalCustomFacadePrice || 0) + (summary.totalOutsourcedClientPrice || 0)) : (summary.totalOutsourcedClientPrice || 0)) +
       (includes.hardware ? (summary.totalHardwarePrice || 0) : 0) +
       (includes.services ? (summary.totalServicesPrice || 0) : 0) +
       (includes.delivery ? (summary.totalDeliveryPrice || 0) : 0) +
@@ -237,7 +253,8 @@ export const ProjectSetCheckoutModal = ({
       (summary.totalHardwarePrice || 0) +
       (summary.totalServicesPrice || 0) +
       (summary.totalDeliveryPrice || 0) +
-      (summary.totalAssemblyPrice || 0)
+      (summary.totalAssemblyPrice || 0) +
+      (summary.totalOutsourcedClientPrice || 0)
     );
     return Math.max(0, totalAll - contractSum);
   }, [summary, contractSum]);
@@ -847,6 +864,166 @@ export const ProjectSetCheckoutModal = ({
                 </div>
               </div>
 
+              {/* Outsourced Custom Items Section (Столешницы, стекла, алюминиевые профили) */}
+              <div className="bg-white rounded-[2rem] border border-gray-100 shadow-sm overflow-hidden p-8 space-y-6">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 bg-purple-600 rounded-xl flex items-center justify-center shadow-lg shadow-purple-200">
+                      <Package className="w-5 h-5 text-white" />
+                    </div>
+                    <div>
+                      <h3 className="text-sm font-black text-gray-900 uppercase tracking-widest">
+                        Заказные позиции от сторонних поставщиков
+                      </h3>
+                      <p className="text-xs text-gray-500 mt-0.5">
+                        Столешницы (камень/кварц), рамочные фасады, стекла, зеркала с раздельной себестоимостью и ценой продажи
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                {/* List of added outsourced items */}
+                {outsourcedItems.length > 0 && (
+                  <div className="space-y-3">
+                    {outsourcedItems.map((item, idx) => (
+                      <div key={item.id || idx} className="p-4 bg-purple-50/50 rounded-2xl border border-purple-100 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                        <div className="flex-1 space-y-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-lg bg-purple-100 text-purple-700">
+                              {item.category || "Заказная позиция"}
+                            </span>
+                            <h4 className="text-sm font-black text-gray-900">{item.name}</h4>
+                          </div>
+                          <p className="text-xs text-gray-500">
+                            Количество: <strong className="text-gray-800">{item.qty} {item.unit}</strong>
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-6 w-full md:w-auto justify-between md:justify-end">
+                          <div className="text-right">
+                            <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider block">Закупка (себест.):</span>
+                            <span className="text-xs font-bold text-gray-600">{(Number(item.supplierCost || 0) * Number(item.qty || 1)).toLocaleString()} ₽</span>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[10px] font-bold text-indigo-500 uppercase tracking-wider block">Цена клиенту:</span>
+                            <span className="text-sm font-black text-indigo-600">{(Number(item.clientPrice || 0) * Number(item.qty || 1)).toLocaleString()} ₽</span>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setOutsourcedItems(prev => prev.filter((_, i) => i !== idx))}
+                            className="p-2 text-red-500 hover:bg-red-50 rounded-xl transition-colors"
+                            title="Удалить позицию"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Add new outsourced item form */}
+                <div className="p-5 bg-gray-50/70 rounded-2xl border border-gray-200/60 space-y-4">
+                  <h4 className="text-xs font-black text-gray-700 uppercase tracking-wider">
+                    Добавить позицию от стороннего поставщика
+                  </h4>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
+                    <div className="lg:col-span-2">
+                      <label className="block text-[10px] font-bold text-gray-400 uppercase mb-1">Наименование</label>
+                      <input
+                        type="text"
+                        placeholder="Напр. Столешница кварц 3м"
+                        value={newOutName}
+                        onChange={(e) => setNewOutName(e.target.value)}
+                        className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-purple-500 shadow-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-gray-400 uppercase mb-1">Категория</label>
+                      <select
+                        value={newOutCat}
+                        onChange={(e) => setNewOutCat(e.target.value)}
+                        className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-purple-500 shadow-xs"
+                      >
+                        <option value="Столешница">Столешница</option>
+                        <option value="Рамочный фасад">Рамочный фасад</option>
+                        <option value="Стекло / Зеркало">Стекло / Зеркало</option>
+                        <option value="Другое">Другое</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-gray-400 uppercase mb-1">Кол-во и ед.</label>
+                      <div className="flex gap-1">
+                        <input
+                          type="number"
+                          min="0.01"
+                          step="any"
+                          value={newOutQty}
+                          onChange={(e) => setNewOutQty(e.target.value)}
+                          className="w-3/5 px-2 py-2 bg-white border border-gray-200 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-purple-500 shadow-xs"
+                        />
+                        <select
+                          value={newOutUnit}
+                          onChange={(e) => setNewOutUnit(e.target.value)}
+                          className="w-2/5 px-1 py-2 bg-white border border-gray-200 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-purple-500 shadow-xs"
+                        >
+                          <option value="шт">шт</option>
+                          <option value="м">м</option>
+                          <option value="м²">м²</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-gray-400 uppercase mb-1">Закупка (за ед.)</label>
+                      <input
+                        type="number"
+                        placeholder="100 ₽"
+                        value={newOutSupplierCost}
+                        onChange={(e) => setNewOutSupplierCost(e.target.value)}
+                        className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-purple-500 shadow-xs"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-purple-600 uppercase mb-1">Цена клиенту (за ед.)</label>
+                      <input
+                        type="number"
+                        placeholder="150 ₽"
+                        value={newOutClientPrice}
+                        onChange={(e) => setNewOutClientPrice(e.target.value)}
+                        className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-purple-500 shadow-xs"
+                      />
+                    </div>
+                  </div>
+                  <div className="flex justify-end pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (!newOutName.trim()) return;
+                        const q = parseFloat(String(newOutQty)) || 1;
+                        const sup = parseFloat(String(newOutSupplierCost)) || 0;
+                        const cli = parseFloat(String(newOutClientPrice)) || sup;
+                        const newItem = {
+                          id: Math.random().toString(36).substr(2, 9),
+                          name: newOutName.trim(),
+                          category: newOutCat,
+                          qty: q,
+                          unit: newOutUnit,
+                          supplierCost: sup,
+                          clientPrice: cli,
+                        };
+                        setOutsourcedItems(prev => [...prev, newItem]);
+                        setNewOutName("");
+                        setNewOutSupplierCost("");
+                        setNewOutClientPrice("");
+                        setNewOutQty(1);
+                      }}
+                      className="px-5 py-2.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-black shadow-sm transition-all flex items-center gap-1.5"
+                    >
+                      <Plus className="w-4 h-4" /> Добавить позицию в расчет
+                    </button>
+                  </div>
+                </div>
+              </div>
+
               {/* Sketches / Images Grouped by Project */}
               <section className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm space-y-6">
                 <div>
@@ -1002,6 +1179,7 @@ export const ProjectSetCheckoutModal = ({
                               productionCycle,
                               projectIds: projects.map((p) => p.id),
                               sketches,
+                              outsourcedItems,
                               totalPrice: contractSum,
                               summary,
                               paymentMethod,
@@ -1063,6 +1241,7 @@ export const ProjectSetCheckoutModal = ({
                           productionCycle,
                           projectIds: projects.map((p) => p.id),
                           sketches,
+                          outsourcedItems,
                           totalPrice: contractSum,
                           summary,
                           paymentMethod,
