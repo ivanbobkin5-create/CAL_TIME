@@ -1,6 +1,6 @@
 import React, { useRef, useState, useMemo, useEffect } from "react";
 import { Phone, User, MessageSquare, Send, CheckCircle2, Image as ImageIcon, Briefcase, FileText, Printer, Download, Paperclip, Loader2 } from "lucide-react";
-import { attachDocumentPdfToBitrix24Deal } from "../../services/bitrix24";
+import { attachDocumentPdfToBitrix24Deal, isBitrix24ModeActive, resizeBitrix24WindowToContent } from "../../services/bitrix24";
 import { buildProjectsSummary } from "../../lib/projectSummary";
 
 export const CommercialProposalPrintView = ({
@@ -486,8 +486,21 @@ export const CommercialProposalPrintView = ({
     return { enrichedName, detail };
   };
 
+  useEffect(() => {
+    if (!isBitrix24ModeActive()) return;
+    const raf = requestAnimationFrame(() => resizeBitrix24WindowToContent(45));
+    return () => {
+      cancelAnimationFrame(raf);
+      requestAnimationFrame(() => resizeBitrix24WindowToContent(45));
+    };
+  }, []);
+
   return (
-    <div id="kp-modal-container" className="fixed inset-0 bg-gray-900/40 backdrop-blur-sm z-[150] overflow-y-auto flex justify-center p-4 sm:p-6 font-sans print:bg-white print:p-0">
+    <div
+      id="kp-modal-container"
+      data-b24-fullscreen="true"
+      className="fixed inset-0 bg-gray-900/40 backdrop-blur-sm z-[150] overflow-y-auto flex justify-center p-4 sm:p-6 font-sans print:bg-white print:p-0"
+    >
       
       {/* Dynamic styles injected specifically for cleaner browser printing */}
       <style dangerouslySetInnerHTML={{ __html: `

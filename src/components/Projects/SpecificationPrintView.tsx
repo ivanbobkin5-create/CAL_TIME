@@ -1,7 +1,8 @@
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Download, Loader2, Printer, X } from "lucide-react";
 import { buildProjectsSummary } from "../../lib/projectSummary";
+import { isBitrix24ModeActive, resizeBitrix24WindowToContent } from "../../services/bitrix24";
 
 export const SpecificationPrintView = ({
   projects,
@@ -251,8 +252,20 @@ export const SpecificationPrintView = ({
 
   const sketches: string[] = Array.isArray(setData?.sketches) ? setData.sketches : [];
 
+  useEffect(() => {
+    if (!isBitrix24ModeActive()) return;
+    const raf = requestAnimationFrame(() => resizeBitrix24WindowToContent(45));
+    return () => {
+      cancelAnimationFrame(raf);
+      requestAnimationFrame(() => resizeBitrix24WindowToContent(45));
+    };
+  }, []);
+
   const modalContent = (
-    <div className="spec-print-portal fixed inset-0 z-[200] bg-slate-700/95 overflow-y-auto flex flex-col">
+    <div
+      data-b24-fullscreen="true"
+      className="spec-print-portal fixed inset-0 z-[200] bg-slate-700/95 overflow-y-auto flex flex-col"
+    >
       {/* Sticky Preview Header Bar (hidden in print) */}
       <div className="spec-no-print sticky top-0 z-20 w-full bg-slate-900/95 backdrop-blur border-b border-slate-700 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3 shadow-md">
         <div className="text-white">

@@ -21,6 +21,8 @@ import {
 import { cn } from "../../lib/utils";
 import { SketchAnnotator } from "./SketchAnnotator";
 import { buildProjectsSummary } from "../../lib/projectSummary";
+import { useBitrixModalScroll } from "../../hooks/useBitrixModalScroll";
+import { isBitrix24ModeActive, resizeBitrix24WindowToContent } from "../../services/bitrix24";
 
 interface Project {
   id: string;
@@ -270,8 +272,26 @@ export const ProjectSetCheckoutModal = ({
     return vatSum;
   }, [projects]);
 
+  const { modalRef, paddingTop } = useBitrixModalScroll(true, 760);
+
+  useEffect(() => {
+    if (!isBitrix24ModeActive()) return;
+    const raf = requestAnimationFrame(() => resizeBitrix24WindowToContent(45));
+    return () => {
+      cancelAnimationFrame(raf);
+      requestAnimationFrame(() => resizeBitrix24WindowToContent(45));
+    };
+  }, []);
+
   return (
-    <div className="fixed inset-0 z-[110] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-300">
+    <div
+      ref={modalRef}
+      style={{ paddingTop: paddingTop > 0 ? `${paddingTop}px` : undefined }}
+      className={cn(
+        "fixed inset-0 z-[110] flex justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-300 overflow-y-auto",
+        paddingTop > 0 ? "items-start" : "items-center"
+      )}
+    >
       <div className="bg-gray-50 w-full max-w-5xl max-h-[90vh] rounded-[2.5rem] shadow-2xl flex flex-col overflow-hidden border border-white/20">
         {/* Header */}
         <div className="px-8 py-6 bg-white rounded-t-[2.5rem] border-b border-gray-100 flex items-center justify-between sticky top-0 z-10">

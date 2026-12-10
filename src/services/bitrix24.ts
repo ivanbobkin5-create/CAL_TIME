@@ -44,24 +44,109 @@ let lastResizedHeight = 0;
 let b24LastInteractY = 0;
 let b24TrackerInstalled = false;
 
+export const isBitrix24ModeActive = (): boolean => {
+  if (typeof window === "undefined" || typeof document === "undefined") return false;
+  return Boolean(
+    bx24Context?.isBitrix24 ||
+      (window as any).BX24 ||
+      document.body?.classList.contains("b24-mode") ||
+      document.documentElement?.classList.contains("b24-mode")
+  );
+};
+
+const getVisibleB24ModalDialogHeight = (): number => {
+  if (typeof window === "undefined" || typeof document === "undefined") return 0;
+  let maxDialogHeight = 0;
+  const overlays = document.querySelectorAll<HTMLElement>(
+    '.fixed.inset-0.flex:not([data-b24-lightbox="true"]):not([data-b24-fullscreen="true"]):not(.spec-print-portal):not(#kp-modal-container)'
+  );
+  overlays.forEach((overlay) => {
+    const overlayStyle = window.getComputedStyle(overlay);
+    if (overlayStyle.display === "none" || overlayStyle.visibility === "hidden") return;
+    const dialog = overlay.firstElementChild as HTMLElement | null;
+    if (!dialog) return;
+    const dialogStyle = window.getComputedStyle(dialog);
+    if (dialogStyle.display === "none" || dialogStyle.visibility === "hidden") return;
+    // Skip full-height slide-over drawers (e.g. h-full) from inflating height
+    if (dialog.classList.contains("h-full") || dialog.classList.contains("h-screen")) {
+      maxDialogHeight = Math.max(maxDialogHeight, Math.min(dialog.scrollHeight || 0, 620));
+      return;
+    }
+    const measured = Math.max(dialog.offsetHeight || 0, Math.min(dialog.scrollHeight || 0, 760));
+    if (measured > 0) {
+      maxDialogHeight = Math.max(maxDialogHeight, Math.min(measured, 760));
+    }
+  });
+  return maxDialogHeight;
+};
+
+const hasVisibleB24FullscreenOverlay = (): boolean => {
+  if (typeof window === "undefined" || typeof document === "undefined") return false;
+  const fullscreenEls = document.querySelectorAll<HTMLElement>(
+    '[data-b24-fullscreen="true"], .spec-print-portal, #kp-modal-container'
+  );
+  for (const el of Array.from(fullscreenEls)) {
+    const st = window.getComputedStyle(el);
+    if (st.display !== "none" && st.visibility !== "hidden") return true;
+  }
+  return false;
+};
+
 /**
  * Computes a comfortable top offset (in px) for modals inside stretched Bitrix24 iframes
- * so popups appear in the user's current reading area instead of jumping to the top.
+ * so popups (including tall checkout modals) stay inside the visible viewport without sliding off the bottom.
  */
-export const computeBitrix24ModalTop = (interactY?: number, estimatedModalHeight = 520): number => {
+export const computeBitrix24ModalTop = (
+  interactY?: number,
+  estimatedModalHeight = 520,
+  maxDocHeight?: number
+): number => {
   if (typeof window === "undefined" || typeof document === "undefined") return 16;
-  const docH = Math.max(
+  const measuredOpenModalH = getVisibleB24ModalDialogHeight();
+  const effectiveModalHeight = measuredOpenModalH > 0 ? measuredOpenModalH : estimatedModalHeight;
+  const domDocH = Math.max(
     document.documentElement?.scrollHeight || 0,
     document.body?.scrollHeight || 0,
     window.innerHeight || 0
   );
+  const docH = typeof maxDocHeight === "number" && maxDocHeight > 0 ? maxDocHeight : domDocH;
   const localScroll = window.scrollY || document.documentElement?.scrollTop || 0;
-  const rawY = typeof interactY === "number" && interactY > 0 ? interactY : b24LastInteractY;
+  const rawY = typeof interactY === "number" && interactY >= 0 ? interactY : b24LastInteractY;
   const anchorY = rawY > 0 ? rawY : localScroll;
 
-  const preferredTop = Math.max(16, Math.round(anchorY - Math.min(200, estimatedModalHeight * 0.35)));
-  const maxSafeTop = Math.max(16, docH - estimatedModalHeight - 24);
+  // Keep the modal bottom near/above the user's click Y so tall dialogs (e.g. 760px checkout modal)
+  // never hang off the bottom edge of the Bitrix24 viewport.
+  const anchorAllowance = Math.max(
+    Math.min(220, Math.round(effectiveModalHeight * 0.45)),
+    effectiveModalHeight - 72
+  );
+  const preferredTop = Math.max(16, Math.round(anchorY - anchorAllowance));
+  const maxSafeTop = Math.max(16, docH - effectiveModalHeight - 24);
   return Math.max(16, Math.min(preferredTop, maxSafeTop));
+};
+
+export const syncBitrix24ModalTop = (options?: {
+  interactY?: number;
+  estimatedModalHeight?: number;
+  maxDocHeight?: number;
+  reset?: boolean;
+}): number => {
+  if (typeof window === "undefined" || typeof document === "undefined") return 16;
+  if (options?.reset) {
+    b24LastInteractY = 0;
+  }
+  const top = isBitrix24ModeActive()
+    ? computeBitrix24ModalTop(options?.interactY, options?.estimatedModalHeight ?? 320, options?.maxDocHeight)
+    : 0;
+  document.documentElement.style.setProperty("--b24-modal-top", `${Math.max(16, top)}px`);
+  try {
+    window.dispatchEvent(new CustomEvent("b24:modal-top-change", { detail: { top } }));
+  } catch (_) {}
+  return top;
+};
+
+export const resetBitrix24ModalPosition = (): number => {
+  return syncBitrix24ModalTop({ reset: true, interactY: 0, estimatedModalHeight: 320 });
 };
 
 /**
@@ -126,6 +211,9 @@ export const resizeBitrix24WindowToContent = (extraPadding = 35): number => {
     if (fixedViewportEl) {
       const rect = fixedViewportEl.getBoundingClientRect();
       const targetHeight = Math.max(520, Math.min(920, Math.ceil(rect.top + fixedViewportEl.offsetHeight + 24)));
+      if (isBitrix24ModeActive()) {
+        syncBitrix24ModalTop({ maxDocHeight: targetHeight });
+      }
       if (Math.abs(targetHeight - lastResizedHeight) < 16) {
         return targetHeight;
       }
@@ -182,7 +270,24 @@ export const resizeBitrix24WindowToContent = (extraPadding = 35): number => {
     }
 
     const minHeight = 350;
-    const fullHeight = Math.max(trueContentHeight, minHeight);
+    let fullHeight = Math.max(trueContentHeight, minHeight);
+
+    // Ensure full-screen print/preview overlays have ample iframe height even over compact tabs (e.g. b24_dashboard)
+    if (hasVisibleB24FullscreenOverlay() && isBitrix24ModeActive()) {
+      fullHeight = Math.max(fullHeight, 880);
+    }
+
+    // Clamp open modal top offset against the true non-modal page height so modals never stay stranded
+    // below a newly shrunk tab (e.g. switching from Summary to b24_dashboard right after saving),
+    // and guarantee the iframe is at least tall enough to fit the open modal dialog cleanly.
+    const openModalH = getVisibleB24ModalDialogHeight();
+    if (openModalH > 0 && isBitrix24ModeActive()) {
+      const clampedTop = syncBitrix24ModalTop({
+        estimatedModalHeight: openModalH,
+        maxDocHeight: fullHeight,
+      });
+      fullHeight = Math.max(fullHeight, clampedTop + openModalH + 32);
+    }
 
     if (fullHeight > 80) {
       const targetHeight = Math.ceil(fullHeight) + extraPadding;

@@ -18,7 +18,7 @@ import { BazisHardwareImportModal } from "./components/BazisHardwareImportModal"
 import { ProductKitBuilder } from "./components/ProductKitBuilder";
 import { FastenersPriceTable } from "./components/FastenersPriceTable";
 import type { KitItem } from "./components/ProductKitPickerModal";
-import { initBitrix24, sendToBitrix24Deal, registerBitrix24Placement, fetchBitrix24DealTitle, fetchBitrix24DealDetails, openBitrix24Contact, updateBitrix24DealTitle, syncDealProductRows, resizeBitrix24WindowToContent, fetchBitrix24DealStageInfo, updateBitrixLeftMenuCounter, computeBitrix24ModalTop, installBitrix24ReadingPositionTracker, type Bitrix24Context, type B24DealStageInfo } from "./services/bitrix24";
+import { initBitrix24, sendToBitrix24Deal, registerBitrix24Placement, fetchBitrix24DealTitle, fetchBitrix24DealDetails, openBitrix24Contact, updateBitrix24DealTitle, syncDealProductRows, resizeBitrix24WindowToContent, fetchBitrix24DealStageInfo, updateBitrixLeftMenuCounter, computeBitrix24ModalTop, syncBitrix24ModalTop, resetBitrix24ModalPosition, isBitrix24ModeActive, installBitrix24ReadingPositionTracker, type Bitrix24Context, type B24DealStageInfo } from "./services/bitrix24";
 
 import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "motion/react";
@@ -38461,16 +38461,34 @@ export default function App() {
 
   const alignB24Viewport = useCallback(() => {
     if (typeof window !== "undefined") {
-      const isB24 = Boolean((window as any).BX24 || document.body?.classList.contains("b24-mode"));
-      if (isB24) {
-        const top = computeBitrix24ModalTop(undefined, 320);
+      if (isBitrix24ModeActive()) {
+        const top = syncBitrix24ModalTop({ estimatedModalHeight: 320 });
         setModalPaddingTop(top);
-        document.documentElement.style.setProperty("--b24-modal-top", `${top}px`);
       } else {
         setModalPaddingTop(0);
       }
     }
   }, []);
+
+  useEffect(() => {
+    if (!modal.isOpen || typeof window === "undefined") return;
+    const handleModalTopChange = (e: Event) => {
+      if (!isBitrix24ModeActive()) {
+        setModalPaddingTop(0);
+        return;
+      }
+      const detailTop = (e as CustomEvent<{ top?: number }>)?.detail?.top;
+      if (typeof detailTop === "number" && Number.isFinite(detailTop)) {
+        setModalPaddingTop(detailTop);
+      } else {
+        setModalPaddingTop(computeBitrix24ModalTop(undefined, 320));
+      }
+    };
+    window.addEventListener("b24:modal-top-change", handleModalTopChange as EventListener);
+    return () => {
+      window.removeEventListener("b24:modal-top-change", handleModalTopChange as EventListener);
+    };
+  }, [modal.isOpen]);
 
   const showAlert = useCallback((title: string, message: string) => {
     alignB24Viewport();
@@ -41211,6 +41229,37 @@ export default function App() {
   );
   const [loadedProjectCoefficientsSnapshot, setLoadedProjectCoefficientsSnapshot] = useState<any | null>(null);
   const [selectedProjectCoefficientsMode, setSelectedProjectCoefficientsMode] = useState<'saved' | 'current'>('saved');
+
+  // Reset stale modal vertical offset whenever switching tabs in Bitrix24 (e.g. Saving from Summary -> b24_dashboard)
+  useEffect(() => {
+    if (!b24Context.isBitrix24 || typeof window === "undefined") return;
+    const top = resetBitrix24ModalPosition();
+    if (modal.isOpen) {
+      setModalPaddingTop(top);
+    }
+  }, [b24Context.isBitrix24, activeTab]);
+
+  // Immediately sync iframe height & modal clamping when Bitrix24 modals open or close
+  useEffect(() => {
+    if (!b24Context.isBitrix24 || typeof window === "undefined") return;
+    const raf = requestAnimationFrame(() => {
+      try {
+        resizeBitrix24WindowToContent(45);
+      } catch (_) {}
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [
+    b24Context.isBitrix24,
+    modal.isOpen,
+    isCheckoutModalOpen,
+    Boolean(printSetData),
+    Boolean(printProposalData),
+    showB24Modal,
+    showB24PhotoReportModal,
+    showB24ReclamationModal,
+    showB24NotificationModal,
+    showB2BChatModal,
+  ]);
 
   // Auto-resize Bitrix24 iframe and eliminate double scrollbars
   useEffect(() => {
@@ -52368,7 +52417,7 @@ export default function App() {
 
         {/* Online 3D Constructor Fullscreen Modal (free, controlled by SuperAdmin global switch or owner company) */}
         {isConstructor3DOpen && isConstructor3DAllowed && (
-          <div className="fixed inset-0 z-[500] bg-slate-950/80 backdrop-blur-xs p-2 md:p-4 flex flex-col overflow-hidden">
+          <div data-b24-fullscreen="true" className="fixed inset-0 z-[500] bg-slate-950/80 backdrop-blur-xs p-2 md:p-4 flex flex-col overflow-hidden">
             <FurnitureConstructor3D
               companyId={companyData?.id || "e5om9lzxh"}
               companyName={companyInfo?.name || companyData?.name || "Мебель План"}
