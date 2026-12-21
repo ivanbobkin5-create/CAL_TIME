@@ -23,6 +23,7 @@ export interface ManagerDeal {
   customCountertopsAmount?: number; // Столешницы заказные
   appliancesAmount?: number; // Техника
   goodsAmount?: number; // Сумма Товары (авто: contractAmount - products - countertops - appliances)
+  customCategoryAmounts?: Record<string, number>; // Суммы по заказным категориям с особыми условиями ЗП (categoryId -> сумма)
 
   // График платежей от заказчика:
   prepayment1?: number; // Предоплата (1-я часть)
@@ -53,6 +54,13 @@ export interface ManagerDeal {
 
 export type ExtraPercentBase = 'all' | 'general' | 'products' | 'countertops' | 'appliances' | 'goods';
 
+export interface CustomCategoryBonusRule {
+  categoryId: string;
+  categoryName: string;
+  mode: 'percent' | 'fixed';
+  value: number;
+}
+
 export interface BonusPolicy {
   id: string;
   companyId: string;
@@ -69,6 +77,9 @@ export interface BonusPolicy {
   countertopsPercent: number; // Процент Столешницы заказные
   appliancesPercent: number; // Процент от Техники
   goodsPercent: number; // Процент от Суммы Товары
+
+  // Особые условия по заказным категориям из Настроек -> Товары:
+  customCategoryRules?: Record<string, CustomCategoryBonusRule>;
 
   // Конверсия:
   conversionThresholdPercent: number; // Порог конверсии в % (напр. 30%)

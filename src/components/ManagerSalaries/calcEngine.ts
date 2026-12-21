@@ -125,7 +125,18 @@ export function calculateDealBaseCommission(
   const appComm = (app * (policy.appliancesPercent || 0)) / 100;
   const goodsComm = (goods * (policy.goodsPercent || 0)) / 100;
 
-  return Math.round(prodComm + countComm + appComm + goodsComm);
+  let customComm = 0;
+  if (policy.customCategoryRules && deal.customCategoryAmounts) {
+    Object.values(policy.customCategoryRules).forEach((rule) => {
+      if (!rule || !rule.value) return;
+      const catAmt = deal.customCategoryAmounts?.[rule.categoryId] || 0;
+      if (catAmt > 0) {
+        customComm += rule.mode === 'fixed' ? rule.value : (catAmt * rule.value) / 100;
+      }
+    });
+  }
+
+  return Math.round(prodComm + countComm + appComm + goodsComm + customComm);
 }
 
 /**

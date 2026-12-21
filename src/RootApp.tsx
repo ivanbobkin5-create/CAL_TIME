@@ -6,10 +6,11 @@ import { Calculator } from 'lucide-react';
 import { AppIcon } from './components/Common/AppIcon';
 import { LegalDocumentsView } from './components/Legal/LegalDocumentsView';
 import { PublicWidgetPage } from './components/Constructor3D/PublicWidgetPage';
+import { PublicDetailedCuttingWidget } from './components/Calculator/PublicDetailedCuttingWidget';
 import { PartnerCabinetView } from './components/Partner/PartnerCabinetView';
 import App from './App';
 
-function getInitialView(): 'landing' | 'login' | 'register' | 'app' | 'legal' | 'widget' | 'partner' {
+function getInitialView(): 'landing' | 'login' | 'register' | 'app' | 'legal' | 'widget' | 'detailed_widget' | 'partner' {
   if (typeof window === 'undefined') return 'landing';
 
   const s = window.location.search || '';
@@ -18,6 +19,10 @@ function getInitialView(): 'landing' | 'login' | 'register' | 'app' | 'legal' | 
 
   if (p.startsWith('/widget/constructor/')) {
     return 'widget';
+  }
+
+  if (p.startsWith('/widget/detailed-cutting/')) {
+    return 'detailed_widget';
   }
 
   // Partner cabinet / login / invite routes: open PartnerCabinetView immediately!
@@ -70,7 +75,7 @@ function getInitialView(): 'landing' | 'login' | 'register' | 'app' | 'legal' | 
 }
 
 export default function RootApp() {
-  const [view, setView] = useState<'landing' | 'login' | 'register' | 'app' | 'legal' | 'widget' | 'partner'>(getInitialView);
+  const [view, setView] = useState<'landing' | 'login' | 'register' | 'app' | 'legal' | 'widget' | 'detailed_widget' | 'partner'>(getInitialView);
 
   useEffect(() => {
     const handlePopState = () => {
@@ -219,6 +224,12 @@ export default function RootApp() {
     const parts = (window.location.pathname || '').split('/').filter(Boolean);
     const widgetCompanyId = parts[2] || 'e5om9lzxh';
     return <PublicWidgetPage companyId={widgetCompanyId} />;
+  }
+
+  if (view === 'detailed_widget') {
+    const parts = (window.location.pathname || '').split('/').filter(Boolean);
+    const widgetCompanyId = parts[2] || 'e5om9lzxh';
+    return <PublicDetailedCuttingWidget companyId={widgetCompanyId} />;
   }
 
   if (view === 'partner') {

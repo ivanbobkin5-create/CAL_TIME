@@ -39,7 +39,7 @@ export default defineConfig(({mode}) => {
       minify: 'esbuild',
     },
     optimizeDeps: {
-      entries: ['index.html', 'src/**/*.{ts,tsx}'],
+      entries: ['index.html'],
       include: [
         'react',
         'react-dom',
@@ -70,10 +70,8 @@ export default defineConfig(({mode}) => {
     },
     server: {
       hmr: false,
+      ws: false,
       allowedHosts: true,
-      warmup: {
-        clientFiles: ['./src/main.tsx', './src/RootApp.tsx', './src/App.tsx'],
-      },
     },
   };
 });

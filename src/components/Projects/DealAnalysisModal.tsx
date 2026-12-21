@@ -240,7 +240,12 @@ export const DealAnalysisModal = ({
         (row.type === "product" && !rawProd) ||
         (row.type === "service" && (row.isFromProduction || row.isProductionService || row.createdByProduction));
 
-      let baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+      const isSalonOrDesignerRole = !isProductionView && (companyType === "Салон" || companyType === "Дизайнер");
+      const isMaterialRow = row.type === "material" || row.type === "edge" || row.isCustomFacade;
+      let baseCost =
+        (!isSalonOrDesignerRole && isMaterialRow && row.basePurchasePrice !== undefined && row.basePurchasePrice > 0)
+          ? row.basePurchasePrice
+          : (row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0);
       let appliedMCoeff = 1;
 
       if (row.isStandardEquipment) {
@@ -251,9 +256,18 @@ export const DealAnalysisModal = ({
         if (row.rawProduct?.purchasePrice !== undefined && row.rawProduct.purchasePrice > 0) {
           baseCost = row.rawProduct.purchasePrice;
           appliedMCoeff = mCoeff;
-        } else if (row.type === "material" || row.type === "edge" || row.isCustomFacade) {
-          baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
-          appliedMCoeff = mCoeff;
+        } else if (isMaterialRow) {
+          if (isSalonOrDesignerRole) {
+            // Salon sees the material price already marked up by production as their cost
+            baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+            appliedMCoeff = mCoeff;
+          } else {
+            // Production sees the base material cost entered by manager
+            baseCost = (row.basePurchasePrice !== undefined && row.basePurchasePrice > 0)
+              ? row.basePurchasePrice
+              : (row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0);
+            appliedMCoeff = 1;
+          }
         } else {
           // For product/service rows without rawProduct.purchasePrice, row.rawPrice already includes manufacturer markup if saved in contract mode
           const rowCoefVal = parseFloat(row.coef) || 1.0;

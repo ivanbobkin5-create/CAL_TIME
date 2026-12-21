@@ -32,6 +32,12 @@ import { smartDecodeFile } from "./utils/fileEncodingDetector";
 import { isB3DFile, parseB3DFile, parseB3DFromZip, combineB3DResults } from "./utils/b3dReader";
 import { DEFAULT_SYSTEM_BRANDS, SystemBrandItem, parseFormatDimensions } from "./constants/systemBrands";
 import { PartnerCabinetView } from "./components/Partner/PartnerCabinetView";
+import { DetailedCuttingWorkspace } from "./components/Calculator/DetailedCuttingWorkspace";
+import { EmbedDetailedCuttingModal } from "./components/Calculator/EmbedDetailedCuttingModal";
+import type {
+  DetailedCuttingMaterialGroup,
+  DetailedCuttingPartRow,
+} from "./components/Calculator/detailedCuttingExcel";
 import {
   CategorySchemaModal,
   type CategoryFilterParam,
@@ -2502,6 +2508,29 @@ export interface MaterialWorkCost {
   edgeWorkPrices?: Record<string, number>;
 }
 
+export interface CustomOrderCategory {
+  id: string;
+  name: string;
+  supplierId?: string;
+  supplierName?: string;
+  coefficient: number;
+  specialSalaryConditions?: boolean;
+  createdAt?: string;
+}
+
+export interface CustomOrderItem {
+  id: string;
+  categoryId: string;
+  categoryName: string;
+  name: string;
+  purchasePrice: number;
+  quantity: number;
+  unit: string;
+  note?: string;
+  includeInProduct: boolean; // true -> входит в состав изделия, false -> список товаров/фурнитуры
+  coefficientOverride?: number;
+}
+
 interface OwnProductionConfig {
   ldspBrands: LdspBrandFormat[];
   edgeTypes: { eva: boolean; pur: boolean };
@@ -2518,6 +2547,7 @@ interface OwnProductionConfig {
   extraFacadeTypes?: ExtraFacadeType[];
   edgeMultiplicity?: Record<string, number>; // "brandId:thickness" -> multiplicity
   edgeNotAvailable?: Record<string, boolean>; // "brandId:thickness" -> boolean
+  edgeReservePercent?: number; // extra reserve % for edge banding before multiplicity rounding
   salonCoefficients?: Record<string, Record<string, number>>; // salonId -> { category -> coefficient }
   specialConditionIds?: string[]; // IDs of salons with special conditions enabled
   standardCoefficients?: Record<string, number>; // standard coefficients for all salons
@@ -2525,6 +2555,12 @@ interface OwnProductionConfig {
   productionCycle?: "working" | "calendar";
   clientCalcModesEnabled?: boolean;
   clientCalcModes?: {
+    retail?: "coefficients" | "area" | "sheet";
+    salon?: "coefficients" | "area" | "sheet";
+    designer?: "coefficients" | "area" | "sheet";
+    custom?: Record<string, "coefficients" | "area" | "sheet">;
+  };
+  priorityCalcModes?: {
     retail?: "coefficients" | "area" | "sheet";
     salon?: "coefficients" | "area" | "sheet";
     designer?: "coefficients" | "area" | "sheet";
@@ -2539,6 +2575,7 @@ interface OwnProductionConfig {
   };
   areaWorkCosts?: Record<string, MaterialWorkCost>;
   sheetWorkCosts?: Record<string, MaterialWorkCost>;
+  materialMarkupPercent?: number;
 }
 
 const STANDARD_MATERIAL_WORK_TYPES = [
@@ -3552,6 +3589,36 @@ const ProductionView = ({
                           идет по фактическому количеству. Наценка применяется к
                           фактическому расходу.
                         </p>
+                        <div className="mt-4 pt-4 border-t border-blue-200/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div>
+                            <label className="block text-sm font-bold text-blue-900">
+                              Запас кромки (%)
+                            </label>
+                            <p className="text-[11px] text-blue-700/80 mt-0.5">
+                              Прибавляется к расчётной длине до округления по кратности. Например: 100 м + 20% = 120 м (при кратности 25 м → 125 м).
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <input
+                              type="number"
+                              min="0"
+                              max="200"
+                              step="1"
+                              value={ownProductionConfig.edgeReservePercent ?? ""}
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                const val = raw === "" ? 0 : Math.max(0, parseFloat(raw) || 0);
+                                setOwnProductionConfig((prev) => ({
+                                  ...prev,
+                                  edgeReservePercent: val,
+                                }));
+                              }}
+                              placeholder="0"
+                              className="w-24 px-3 py-1.5 bg-white border border-blue-200 rounded-lg text-center font-bold text-gray-900 focus:ring-2 focus:ring-blue-500 outline-none"
+                            />
+                            <span className="text-sm font-bold text-blue-900">%</span>
+                          </div>
+                        </div>
                       </div>
                     )}
                 </div>
@@ -4154,6 +4221,11 @@ interface Detail {
   rotated?: boolean;
   canRotate?: boolean;
   manuallyRotated?: boolean;
+  origWidth?: number;
+  origHeight?: number;
+  oversized?: boolean;
+  edgeThicknessOverride?: string;
+  edgeDecorOverride?: string;
 }
 
 interface SheetConfig {
@@ -4240,17 +4312,28 @@ const packDetails = (
 ) => {
   const sheets: Detail[][] = [];
 
-  // Preprocess details to clamp dimensions that exceed sheet boundaries (e.g. raw sheet materials from Bazis)
+  // Preserve real part dimensions (never silently clamp oversized parts like 2700 -> 2044).
+  // When "Умная текстура" (isTextureAligned) is not enabled and the part is not manually rotated,
+  // orient the longer side along the sheet's longer axis (e.g. 2800 mm instead of 2070 mm).
+  const isSheetLandscape = sheetWidth >= sheetHeight;
   const preprocessedDetails = details.map((d) => {
-    let w = d.width;
-    let h = d.height;
-    if (w + kerf > sheetWidth) {
-      w = Math.max(1, sheetWidth - kerf);
+    const base: Detail = {
+      ...d,
+      origWidth: d.origWidth ?? d.width,
+      origHeight: d.origHeight ?? d.height,
+    };
+    const isLongAxisMismatch =
+      (isSheetLandscape && base.height > base.width) ||
+      (!isSheetLandscape && base.width > base.height);
+    if (!isTextureAligned && !base.manuallyRotated && isLongAxisMismatch) {
+      return {
+        ...base,
+        width: base.height,
+        height: base.width,
+        rotated: !base.rotated,
+      };
     }
-    if (h + kerf > sheetHeight) {
-      h = Math.max(1, sheetHeight - kerf);
-    }
-    return { ...d, width: w, height: h };
+    return base;
   });
 
   // Sort by area descending for better packing, tie-break by max dimension
@@ -4274,13 +4357,10 @@ const packDetails = (
 
     for (const detail of sortedDetails) {
       let placed = false;
-      const hasWoodTexture = isTextureAligned || (
-        (detail.color && /дуб|ясень|орех|сосна|дерево|венге|бук|текстур|шимо|бодега|wood|oak|ash|walnut|pine|wenge|shimo/i.test(detail.color)) ||
-        (detail.name && /дуб|ясень|орех|сосна|дерево|венге|бук|текстур|шимо|бодега|wood|oak|ash|walnut|pine|wenge|shimo/i.test(detail.name))
-      );
+      const lockTextureDirection = Boolean(isTextureAligned);
       const physicallyMustRotate = (detail.width + kerf > sheetWidth || detail.height + kerf > sheetHeight) &&
         (detail.height + kerf <= sheetWidth && detail.width + kerf <= sheetHeight);
-      const canRotateDetail = physicallyMustRotate || (detail.manuallyRotated ? false : (hasWoodTexture ? false : (allowRotation || detail.canRotate)));
+      const canRotateDetail = physicallyMustRotate || (detail.manuallyRotated ? false : (lockTextureDirection ? false : (allowRotation || detail.canRotate)));
 
       // 1. Try to fit on ANY existing shelf on existing sheets
       for (let sIdx = 0; sIdx < sheets.length; sIdx++) {
@@ -4295,7 +4375,7 @@ const packDetails = (
               packedX: shelf.usedX,
               packedY: shelf.y,
               label: `${detail.width}x${detail.height}`,
-              rotated: false,
+              rotated: Boolean(detail.rotated),
             });
             shelf.usedX += detail.width + kerf;
             placed = true;
@@ -4311,7 +4391,7 @@ const packDetails = (
               packedX: shelf.usedX,
               packedY: shelf.y,
               label: `${detail.height}x${detail.width}`,
-              rotated: true,
+              rotated: !detail.rotated,
             });
             shelf.usedX += detail.height + kerf;
             placed = true;
@@ -4335,7 +4415,7 @@ const packDetails = (
             packedX: 0,
             packedY: nextY,
             label: `${detail.width}x${detail.height}`,
-            rotated: false,
+            rotated: Boolean(detail.rotated),
           });
           placed = true;
           break;
@@ -4352,7 +4432,7 @@ const packDetails = (
             packedX: 0,
             packedY: nextY,
             label: `${detail.height}x${detail.width}`,
-            rotated: true,
+            rotated: !detail.rotated,
           });
           placed = true;
           break;
@@ -4371,7 +4451,7 @@ const packDetails = (
               packedX: 0,
               packedY: 0,
               label: `${detail.width}x${detail.height}`,
-              rotated: false,
+              rotated: Boolean(detail.rotated),
             },
           ]);
           sheetShelves.push([{ y: 0, height: detail.height, usedX: detail.width + kerf }]);
@@ -4387,12 +4467,36 @@ const packDetails = (
                 packedX: 0,
                 packedY: 0,
                 label: `${detail.height}x${detail.width}`,
-                rotated: true,
+                rotated: !detail.rotated,
               },
             ]);
             sheetShelves.push([{ y: 0, height: detail.width, usedX: detail.height + kerf }]);
             placed = true;
           }
+        }
+        // Oversized part that cannot fit on any sheet even rotated: keep real dims on dedicated sheet
+        if (!placed) {
+          const flipOversized =
+            !isTextureAligned &&
+            !detail.manuallyRotated &&
+            ((isSheetLandscape && detail.height > detail.width) ||
+              (!isSheetLandscape && detail.width > detail.height));
+          const ovW = flipOversized ? detail.height : detail.width;
+          const ovH = flipOversized ? detail.width : detail.height;
+          sheets.push([
+            {
+              ...detail,
+              width: ovW,
+              height: ovH,
+              packedX: 0,
+              packedY: 0,
+              label: `${ovW}x${ovH}`,
+              rotated: flipOversized ? !detail.rotated : Boolean(detail.rotated),
+              oversized: true,
+            },
+          ]);
+          sheetShelves.push([{ y: 0, height: ovH, usedX: ovW + kerf }]);
+          placed = true;
         }
       }
     }
@@ -4473,16 +4577,7 @@ const packDetails = (
 
     for (const detail of sortedDetails) {
       let placed = false;
-      const hasWoodTexture =
-        isTextureAligned ||
-        (detail.color &&
-          /дуб|ясень|орех|сосна|дерево|венге|бук|текстур|шимо|бодега|wood|oak|ash|walnut|pine|wenge|shimo/i.test(
-            detail.color,
-          )) ||
-        (detail.name &&
-          /дуб|ясень|орех|сосна|дерево|венге|бук|текстур|шимо|бодега|wood|oak|ash|walnut|pine|wenge|shimo/i.test(
-            detail.name,
-          ));
+      const lockTextureDirection = Boolean(isTextureAligned);
       const physicallyMustRotate =
         (detail.width + kerf > sheetWidth || detail.height + kerf > sheetHeight) &&
         detail.height + kerf <= sheetWidth &&
@@ -4491,7 +4586,7 @@ const packDetails = (
         physicallyMustRotate ||
         (detail.manuallyRotated
           ? false
-          : hasWoodTexture
+          : lockTextureDirection
             ? false
             : allowRotation || detail.canRotate);
 
@@ -4560,7 +4655,7 @@ const packDetails = (
             packedX: bestRect.x,
             packedY: bestRect.y,
             label: `${w}x${h}`,
-            rotated: bestRotated,
+            rotated: bestRotated ? !detail.rotated : Boolean(detail.rotated),
           });
 
           const occW = Math.min(w + kerf, sheetWidth - bestRect.x);
@@ -4594,7 +4689,7 @@ const packDetails = (
               packedX: 0,
               packedY: 0,
               label: `${w}x${h}`,
-              rotated: useRotated,
+              rotated: useRotated ? !detail.rotated : Boolean(detail.rotated),
             },
           ]);
 
@@ -4603,6 +4698,29 @@ const packDetails = (
           const occH = Math.min(h + kerf, sheetHeight);
           free = splitFreeRect(free, { x: 0, y: 0, w: occW, h: occH });
           sheetFreeRects.push(free);
+          placed = true;
+        } else {
+          // Oversized part that cannot fit on any sheet even rotated: keep real dims on dedicated sheet
+          const flipOversized =
+            !isTextureAligned &&
+            !detail.manuallyRotated &&
+            ((isSheetLandscape && detail.height > detail.width) ||
+              (!isSheetLandscape && detail.width > detail.height));
+          const ovW = flipOversized ? detail.height : detail.width;
+          const ovH = flipOversized ? detail.width : detail.height;
+          sheets.push([
+            {
+              ...detail,
+              width: ovW,
+              height: ovH,
+              packedX: 0,
+              packedY: 0,
+              label: `${ovW}x${ovH}`,
+              rotated: flipOversized ? !detail.rotated : Boolean(detail.rotated),
+              oversized: true,
+            },
+          ]);
+          sheetFreeRects.push([]);
           placed = true;
         }
       }
@@ -7860,6 +7978,10 @@ const CalculatorView = ({
   rotations,
   toggleRotation,
   toggleDetailRotation,
+  updateDetailEdgeOverride,
+  toggleMaterialAsFacade,
+  updateMaterialThickness,
+  updateDetailDimensions,
   textureAlignments,
   toggleTextureAlignment,
   edgeThickness,
@@ -7909,6 +8031,18 @@ const CalculatorView = ({
   isModularProgram = false,
   setActiveTab,
   b24Context,
+  companyId,
+  companyName,
+  notificationEmail = "",
+  onSaveNotificationEmail,
+  catalogMaterials,
+  detailedCuttingGroups = [],
+  setDetailedCuttingGroups,
+  detailedCuttingParts = [],
+  setDetailedCuttingParts,
+  isDetailedCuttingOpen = false,
+  setIsDetailedCuttingOpen,
+  onApplyDetailedCutting,
 }: {
   customEdgeMapping?: Record<string, { edgeBrand?: string; edgeDecor?: string }>;
   onOpenNotifications?: () => void;
@@ -7926,6 +8060,21 @@ const CalculatorView = ({
   isModularProgram?: boolean;
   setActiveTab?: (tab: any) => void;
   b24Context?: any;
+  companyId?: string;
+  companyName?: string;
+  notificationEmail?: string;
+  onSaveNotificationEmail?: (email: string) => Promise<void> | void;
+  catalogMaterials?: Record<string, string[]>;
+  detailedCuttingGroups?: DetailedCuttingMaterialGroup[];
+  setDetailedCuttingGroups?: React.Dispatch<React.SetStateAction<DetailedCuttingMaterialGroup[]>>;
+  detailedCuttingParts?: DetailedCuttingPartRow[];
+  setDetailedCuttingParts?: React.Dispatch<React.SetStateAction<DetailedCuttingPartRow[]>>;
+  isDetailedCuttingOpen?: boolean;
+  setIsDetailedCuttingOpen?: React.Dispatch<React.SetStateAction<boolean>>;
+  onApplyDetailedCutting?: (
+    groups: DetailedCuttingMaterialGroup[],
+    parts: DetailedCuttingPartRow[],
+  ) => void;
   handleFileUpload: (event: React.ChangeEvent<HTMLInputElement>) => void;
   handlePro100FileUpload?: (event: React.ChangeEvent<HTMLInputElement>) => void;
   handleBazisFileUpload?: (event: React.ChangeEvent<HTMLInputElement>) => void;
@@ -7963,6 +8112,21 @@ const CalculatorView = ({
   rotations: Record<string, boolean>;
   toggleRotation: (key: string) => void;
   toggleDetailRotation: (key: string, detailId: string) => void;
+  updateDetailEdgeOverride?: (
+    key: string,
+    detailId: string,
+    patch: {
+      edgeThicknessOverride?: string;
+      edgeDecorOverride?: string;
+      edgeSides?: { top: boolean; bottom: boolean; left: boolean; right: boolean };
+    },
+  ) => void;
+  toggleMaterialAsFacade?: (key: string) => void;
+  updateMaterialThickness?: (key: string, newThickness: number) => void;
+  updateDetailDimensions?: (
+    key: string,
+    updates: Array<{ detailId: string; width: number; height: number }>,
+  ) => void;
   textureAlignments: Record<string, boolean>;
   toggleTextureAlignment: (key: string) => void;
   edgeThickness: Record<string, string>;
@@ -8016,6 +8180,35 @@ const CalculatorView = ({
   const [showInstructionHelp, setShowInstructionHelp] = useState(false);
   const [showChecklistWindow, setShowChecklistWindow] = useState(false);
   const [isManualSaving, setIsManualSaving] = useState(false);
+  const [isDetailedEmbedOpen, setIsDetailedEmbedOpen] = useState(false);
+  const [activeDetailForEdge, setActiveDetailForEdge] = useState<{
+    key: string;
+    detail: Detail;
+    thickness: string;
+    decor: string;
+    sides: { top: boolean; bottom: boolean; left: boolean; right: boolean };
+  } | null>(null);
+  const [editingThicknessKey, setEditingThicknessKey] = useState<string | null>(null);
+  const [thicknessInputVal, setThicknessInputVal] = useState<string>("");
+  const [dismissedDvpHdfNotice, setDismissedDvpHdfNotice] = useState(false);
+  const [oversizedEdits, setOversizedEdits] = useState<Record<string, { width: string; height: string }>>({});
+
+  const getStandardThicknessesForType = (matType: string): number[] => {
+    const t = String(matType || "").trim().toUpperCase();
+    if (t.includes("ХДФ") || t.includes("ДВП")) return [3, 3.2, 4];
+    if (t.includes("МДФ")) return [3, 6, 8, 10, 16, 18, 19, 22, 25, 28, 32, 38];
+    if (t.includes("ФАСАД")) return [16, 18, 19, 22, 25];
+    if (t.includes("СТОЛЕШНИЦ")) return [26, 28, 38, 40, 60];
+    if (t.includes("СТЕНОВ")) return [3, 4, 6, 8, 10, 16];
+    return [10, 16, 18, 22, 25, 28, 32, 38];
+  };
+
+  const isUnusualMaterialThickness = (matType: string, rawThickness: any): boolean => {
+    const num = Number(String(rawThickness ?? "").replace(",", "."));
+    if (!Number.isFinite(num) || num <= 0) return true;
+    const std = getStandardThicknessesForType(matType);
+    return !std.some((s) => Math.abs(s - num) < 0.05);
+  };
 
   const effectiveChecklistType: FurnitureType = (
     furnitureType && furnitureType in FURNITURE_CHECKLISTS
@@ -8049,9 +8242,17 @@ const CalculatorView = ({
         searchTerms.push(key.toLowerCase(), ...list);
       }
     });
+    const isPlinthCheck = lowerItemName.includes("цоколь");
+    const isLegsCheck = lowerItemName.includes("опор") || lowerItemName.includes("ножк");
     if (Array.isArray(summaryRows) && summaryRows.some((row: any) => {
       const n = String(row?.name || "").toLowerCase();
       const s = String(row?.sub || "").toLowerCase();
+      if (isPlinthCheck) {
+        return searchTerms.some((term) => n.includes(term)) && !/(опор|ножк|подпят)/.test(n);
+      }
+      if (isLegsCheck) {
+        return searchTerms.some((term) => n.includes(term));
+      }
       return searchTerms.some((term) => n.includes(term) || s.includes(term));
     })) {
       return true;
@@ -8060,6 +8261,13 @@ const CalculatorView = ({
       const n = String(p?.name || "").toLowerCase();
       const c = String(p?.category || "").toLowerCase();
       const d = String(p?.description || "").toLowerCase();
+      if (isPlinthCheck) {
+        // Do not falsely match legs inside the shared category "Крепежные элементы и цоколь"
+        return searchTerms.some((term) => n.includes(term) || d.includes(term)) && !/(опор|ножк|подпят)/.test(n);
+      }
+      if (isLegsCheck) {
+        return searchTerms.some((term) => n.includes(term) || d.includes(term));
+      }
       return searchTerms.some((term) => n.includes(term) || c.includes(term) || d.includes(term));
     })) {
       return true;
@@ -8579,7 +8787,7 @@ const CalculatorView = ({
 
         <div className="mb-8 p-6 bg-gray-50 rounded-2xl border border-gray-200 grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
           <div className="lg:col-span-2 flex flex-col justify-between gap-4">
-            <div className={`grid grid-cols-1 gap-4 items-stretch ${onOpenConstructor3D ? "sm:grid-cols-3" : "sm:grid-cols-2"}`}>
+            <div className={`grid grid-cols-1 gap-4 items-stretch ${onOpenConstructor3D ? "sm:grid-cols-2 xl:grid-cols-4" : "sm:grid-cols-3"}`}>
               {/* Online 3D Constructor dedicated button */}
               {onOpenConstructor3D && (
                 <div className="relative group flex flex-col h-full" onClick={onOpenConstructor3D}>
@@ -8647,6 +8855,33 @@ const CalculatorView = ({
                       Модель .B3D, .ZIP или отчеты
                     </span>
                   </div>
+                </div>
+              </div>
+
+              {/* Detailed Cutting (Подетальный расчет) 4th method */}
+              <div
+                className="relative group flex flex-col h-full"
+                onClick={() => setIsDetailedCuttingOpen && setIsDetailedCuttingOpen((prev) => !prev)}
+              >
+                <label className="h-6 mb-2 text-xs font-bold uppercase tracking-wider text-emerald-900 flex items-center justify-between gap-1.5 cursor-pointer whitespace-nowrap">
+                  <span className="truncate">Подетальный</span>
+                  <span className="text-[10px] bg-emerald-100 text-emerald-800 font-black px-1.5 py-0.5 rounded shrink-0">ТАБЛИЦА</span>
+                </label>
+                <div
+                  className={cn(
+                    "flex-1 min-h-[116px] border-2 border-dashed rounded-xl px-3 py-3.5 text-center transition-all shadow-xs cursor-pointer flex flex-col items-center justify-center",
+                    isDetailedCuttingOpen
+                      ? "border-emerald-500 bg-emerald-50/80 ring-2 ring-emerald-500/20"
+                      : "border-emerald-200 group-hover:border-emerald-500 bg-white group-hover:bg-emerald-50/40",
+                  )}
+                >
+                  <TableProperties className="w-6 h-6 text-emerald-600 mx-auto mb-2 shrink-0 group-hover:scale-110 transition-transform" />
+                  <span className="text-xs font-bold text-gray-900 leading-tight block">
+                    Подетальный расчёт
+                  </span>
+                  <span className="text-[11px] text-gray-500 leading-tight block mt-1">
+                    Таблица деталей и Excel
+                  </span>
                 </div>
               </div>
             </div>
@@ -8722,7 +8957,28 @@ const CalculatorView = ({
           </div>
         </div>
 
-
+        {isDetailedCuttingOpen && setDetailedCuttingGroups && setDetailedCuttingParts && (
+          <div className="mb-8">
+            <DetailedCuttingWorkspace
+              companyName={companyName}
+              catalogMaterials={catalogMaterials}
+              ldspBrands={
+                (productionFormat === "contract" && productionSettings?.production?.ldspBrands) ||
+                ownProductionConfig?.ldspBrands
+              }
+              groups={detailedCuttingGroups}
+              setGroups={setDetailedCuttingGroups}
+              parts={detailedCuttingParts}
+              setParts={setDetailedCuttingParts}
+              trimming={trimming}
+              kerf={kerf}
+              cuttingType={cuttingType}
+              isWidgetMode={false}
+              onApplyToCalculator={onApplyDetailedCutting}
+              onOpenEmbedModal={() => setIsDetailedEmbedOpen(true)}
+            />
+          </div>
+        )}
 
         {results && (
           <div className="space-y-8">
@@ -8733,6 +8989,75 @@ const CalculatorView = ({
                   Настройка материалов
                 </h2>
               </div>
+              {(() => {
+                if (dismissedDvpHdfNotice) return null;
+                const unmergedKeys = Object.keys(results).filter((k) => !mergedMaterials[k]);
+                const dvpKeys = unmergedKeys.filter((k) =>
+                  String(results[k]?.type || "").toUpperCase().includes("ДВП"),
+                );
+                const hdfKeys = unmergedKeys.filter((k) =>
+                  String(results[k]?.type || "").toUpperCase().includes("ХДФ"),
+                );
+                if (dvpKeys.length === 0 || hdfKeys.length === 0) return null;
+                const dvpKey = dvpKeys[0];
+                const hdfKey = hdfKeys[0];
+                const dvpItem = results[dvpKey];
+                const hdfItem = results[hdfKey];
+                const diffThickness =
+                  Number(dvpItem.thickness) !== Number(hdfItem.thickness);
+                const dvpLabel = `${dvpItem.type} ${dvpItem.thickness} мм (${selectedDecor[dvpKey] || dvpItem.color || dvpItem.name})`;
+                const hdfLabel = `${hdfItem.type} ${hdfItem.thickness} мм (${selectedDecor[hdfKey] || hdfItem.color || hdfItem.name})`;
+                return (
+                  <div className="mb-4 p-4 bg-amber-50 border border-amber-300 rounded-xl flex flex-col gap-3">
+                    <div className="flex items-start gap-2.5 text-sm text-amber-950">
+                      <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold">
+                          В проекте найдены и ДВП ({dvpItem.thickness} мм), и ХДФ ({hdfItem.thickness} мм)
+                        </div>
+                        <p className="text-xs text-amber-900/80 mt-0.5">
+                          {diffThickness
+                            ? "У них указана разная толщина. Вы точно хотите считать их как разные материалы или объединить в один?"
+                            : "Вы хотите считать их как разные материалы или объединить в один общий раскрой?"}
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pl-7">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMergedMaterials((prev) => ({
+                            ...prev,
+                            [dvpKey]: hdfKey,
+                          }))
+                        }
+                        className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 text-white rounded-lg text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        Считать всё как {hdfLabel}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setMergedMaterials((prev) => ({
+                            ...prev,
+                            [hdfKey]: dvpKey,
+                          }))
+                        }
+                        className="px-3 py-1.5 bg-white hover:bg-amber-100 text-amber-900 border border-amber-300 rounded-lg text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        Считать всё как {dvpLabel}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setDismissedDvpHdfNotice(true)}
+                        className="px-3 py-1.5 text-amber-800 hover:bg-amber-100 rounded-lg text-xs font-semibold transition-colors cursor-pointer"
+                      >
+                        Оставить раздельно
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
               <div className="grid gap-4">
                 {Object.keys(results)
                   .filter((key) => {
@@ -8748,8 +9073,96 @@ const CalculatorView = ({
                     return (
                       <div
                         key={key}
-                        className="p-4 bg-white border border-gray-200 rounded-xl shadow-sm space-y-4"
+                        className={cn(
+                          "p-4 bg-white border rounded-xl shadow-sm space-y-4",
+                          isUnusualMaterialThickness(item.type, item.thickness)
+                            ? "border-amber-300"
+                            : "border-gray-200",
+                        )}
                       >
+                        {(isUnusualMaterialThickness(item.type, item.thickness) || editingThicknessKey === key) && (
+                          <div className={cn(
+                            "p-3 rounded-xl border flex flex-col gap-2.5",
+                            isUnusualMaterialThickness(item.type, item.thickness)
+                              ? "bg-amber-50 border-amber-200 text-amber-950"
+                              : "bg-blue-50 border-blue-200 text-blue-950",
+                          )}>
+                            {isUnusualMaterialThickness(item.type, item.thickness) && (
+                              <div className="flex items-start gap-2 text-xs font-semibold">
+                                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                                <span>
+                                  Нестандартная толщина! Точно ли материал <strong>{item.type} {item.thickness} мм</strong>? Если в проекте ошибка, измените толщину вручную.
+                                </span>
+                              </div>
+                            )}
+                            {updateMaterialThickness && (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[11px] font-bold opacity-80">Выбрать:</span>
+                                {getStandardThicknessesForType(item.type).slice(0, 6).map((stdVal) => (
+                                  <button
+                                    key={stdVal}
+                                    type="button"
+                                    onClick={() => {
+                                      updateMaterialThickness(key, stdVal);
+                                      setEditingThicknessKey(null);
+                                    }}
+                                    className={cn(
+                                      "px-2 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer",
+                                      Number(item.thickness) === stdVal
+                                        ? "bg-blue-600 text-white border-blue-600"
+                                        : "bg-white text-gray-800 border-gray-300 hover:bg-gray-100",
+                                    )}
+                                  >
+                                    {stdVal} мм
+                                  </button>
+                                ))}
+                                <div className="flex items-center gap-1 ml-1">
+                                  <input
+                                    type="number"
+                                    step={0.1}
+                                    min={1}
+                                    max={100}
+                                    value={editingThicknessKey === key ? thicknessInputVal : String(item.thickness ?? "")}
+                                    onFocus={() => {
+                                      if (editingThicknessKey !== key) {
+                                        setEditingThicknessKey(key);
+                                        setThicknessInputVal(String(item.thickness ?? ""));
+                                      }
+                                    }}
+                                    onChange={(e) => {
+                                      setEditingThicknessKey(key);
+                                      setThicknessInputVal(e.target.value);
+                                    }}
+                                    className="w-16 px-2 py-1 bg-white border border-gray-300 rounded-lg text-xs font-bold text-gray-900 outline-none focus:border-blue-500"
+                                  />
+                                  <span className="text-[11px] font-bold">мм</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const parsed = parseFloat(String(thicknessInputVal).replace(",", "."));
+                                      if (Number.isFinite(parsed) && parsed > 0) {
+                                        updateMaterialThickness(key, parsed);
+                                        setEditingThicknessKey(null);
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                                  >
+                                    Применить
+                                  </button>
+                                  {editingThicknessKey === key && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingThicknessKey(null)}
+                                      className="px-2 py-1 text-gray-600 hover:bg-gray-200/70 rounded-lg text-[11px] font-bold cursor-pointer"
+                                    >
+                                      Закрыть
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                           <div className="flex items-center gap-3">
                             <div
@@ -8766,8 +9179,22 @@ const CalculatorView = ({
                               <span className="font-bold text-gray-800 block">
                                 {item.color}
                               </span>
-                              <span className="text-xs text-gray-500">
-                                Толщина: {item.thickness} мм | Тип: {item.type}
+                              <span className="text-xs text-gray-500 flex flex-wrap items-center gap-2">
+                                <span>
+                                  Толщина: <strong className={cn(isUnusualMaterialThickness(item.type, item.thickness) && "text-amber-700")}>{item.thickness} мм</strong> | Тип: {item.type}
+                                </span>
+                                {updateMaterialThickness && editingThicknessKey !== key && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingThicknessKey(key);
+                                      setThicknessInputVal(String(item.thickness ?? ""));
+                                    }}
+                                    className="text-[11px] font-bold text-blue-600 hover:underline cursor-pointer"
+                                  >
+                                    Изменить толщину
+                                  </button>
+                                )}
                               </span>
                             </div>
                           </div>
@@ -8980,9 +9407,25 @@ const CalculatorView = ({
                           </div>
                         </div>
 
-                        {/* Merge Logic for regular materials */}
+                        {/* Facade reclassification toggle + Merge Logic for regular materials */}
                         {item.type !== "Фасад" && (
-                          <div className="pt-2">
+                          <div className="pt-2 space-y-2">
+                            {toggleMaterialAsFacade &&
+                              item.type !== "ХДФ" &&
+                              item.type !== "ДВП" &&
+                              item.type !== "Столешница" &&
+                              item.type !== "Стеновая панель" && (
+                                <div className="flex items-center justify-end">
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleMaterialAsFacade(key)}
+                                    className="px-3 py-1.5 bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 rounded-lg text-xs font-bold transition-colors cursor-pointer"
+                                    title="Перенести материал в категорию фасадов для расчёта по фасадным коэффициентам"
+                                  >
+                                    Считать как фасады
+                                  </button>
+                                </div>
+                              )}
                             {Object.keys(results)
                               .filter(
                                 (lk) => {
@@ -9312,8 +9755,96 @@ const CalculatorView = ({
                     return (
                       <div
                         key={key}
-                        className="p-4 bg-white border border-gray-200 rounded-xl shadow-sm space-y-4"
+                        className={cn(
+                          "p-4 bg-white border rounded-xl shadow-sm space-y-4",
+                          isUnusualMaterialThickness(item.type, item.thickness)
+                            ? "border-amber-300"
+                            : "border-gray-200",
+                        )}
                       >
+                        {(isUnusualMaterialThickness(item.type, item.thickness) || editingThicknessKey === key) && (
+                          <div className={cn(
+                            "p-3 rounded-xl border flex flex-col gap-2.5",
+                            isUnusualMaterialThickness(item.type, item.thickness)
+                              ? "bg-amber-50 border-amber-200 text-amber-950"
+                              : "bg-blue-50 border-blue-200 text-blue-950",
+                          )}>
+                            {isUnusualMaterialThickness(item.type, item.thickness) && (
+                              <div className="flex items-start gap-2 text-xs font-semibold">
+                                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                                <span>
+                                  Нестандартная толщина! Точно ли фасад <strong>{item.thickness} мм</strong>? Если в проекте ошибка, измените толщину вручную.
+                                </span>
+                              </div>
+                            )}
+                            {updateMaterialThickness && (
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="text-[11px] font-bold opacity-80">Выбрать:</span>
+                                {getStandardThicknessesForType(item.type).map((stdVal) => (
+                                  <button
+                                    key={stdVal}
+                                    type="button"
+                                    onClick={() => {
+                                      updateMaterialThickness(key, stdVal);
+                                      setEditingThicknessKey(null);
+                                    }}
+                                    className={cn(
+                                      "px-2 py-1 rounded-lg text-[11px] font-bold border transition-colors cursor-pointer",
+                                      Number(item.thickness) === stdVal
+                                        ? "bg-blue-600 text-white border-blue-600"
+                                        : "bg-white text-gray-800 border-gray-300 hover:bg-gray-100",
+                                    )}
+                                  >
+                                    {stdVal} мм
+                                  </button>
+                                ))}
+                                <div className="flex items-center gap-1 ml-1">
+                                  <input
+                                    type="number"
+                                    step={0.1}
+                                    min={1}
+                                    max={100}
+                                    value={editingThicknessKey === key ? thicknessInputVal : String(item.thickness ?? "")}
+                                    onFocus={() => {
+                                      if (editingThicknessKey !== key) {
+                                        setEditingThicknessKey(key);
+                                        setThicknessInputVal(String(item.thickness ?? ""));
+                                      }
+                                    }}
+                                    onChange={(e) => {
+                                      setEditingThicknessKey(key);
+                                      setThicknessInputVal(e.target.value);
+                                    }}
+                                    className="w-16 px-2 py-1 bg-white border border-gray-300 rounded-lg text-xs font-bold text-gray-900 outline-none focus:border-blue-500"
+                                  />
+                                  <span className="text-[11px] font-bold">мм</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const parsed = parseFloat(String(thicknessInputVal).replace(",", "."));
+                                      if (Number.isFinite(parsed) && parsed > 0) {
+                                        updateMaterialThickness(key, parsed);
+                                        setEditingThicknessKey(null);
+                                      }
+                                    }}
+                                    className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-[11px] font-bold cursor-pointer"
+                                  >
+                                    Применить
+                                  </button>
+                                  {editingThicknessKey === key && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setEditingThicknessKey(null)}
+                                      className="px-2 py-1 text-gray-600 hover:bg-gray-200/70 rounded-lg text-[11px] font-bold cursor-pointer"
+                                    >
+                                      Закрыть
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        )}
                         <div className="flex items-center justify-between">
                           <div className="flex items-center gap-3">
                             <div className="w-10 h-10 bg-purple-50 rounded-lg flex items-center justify-center">
@@ -9323,44 +9854,70 @@ const CalculatorView = ({
                               <span className="font-bold text-gray-800 block">
                                 {item.color}
                               </span>
-                              <span className="text-xs text-gray-500">
-                                Толщина: {item.thickness} мм
+                              <span className="text-xs text-gray-500 flex flex-wrap items-center gap-2">
+                                <span>
+                                  Толщина: <strong className={cn(isUnusualMaterialThickness(item.type, item.thickness) && "text-amber-700")}>{item.thickness} мм</strong>
+                                </span>
+                                {updateMaterialThickness && editingThicknessKey !== key && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditingThicknessKey(key);
+                                      setThicknessInputVal(String(item.thickness ?? ""));
+                                    }}
+                                    className="text-[11px] font-bold text-blue-600 hover:underline cursor-pointer"
+                                  >
+                                    Изменить толщину
+                                  </button>
+                                )}
                               </span>
                             </div>
                           </div>
-                          <div className="flex gap-2 p-1 bg-gray-100 rounded-lg">
-                            <button
-                              onClick={() =>
-                                setFacadeType((prev) => ({
-                                  ...prev,
-                                  [key]: "sheet",
-                                }))
-                              }
-                              className={cn(
-                                "px-3 py-1 rounded-md text-xs font-bold transition-all",
-                                (facadeType[key] || "sheet") === "sheet"
-                                  ? "bg-white text-blue-600 shadow-sm"
-                                  : "text-gray-500",
-                              )}
-                            >
-                              ПЛИТНЫЕ
-                            </button>
-                            <button
-                              onClick={() =>
-                                setFacadeType((prev) => ({
-                                  ...prev,
-                                  [key]: "custom",
-                                }))
-                              }
-                              className={cn(
-                                "px-3 py-1 rounded-md text-xs font-bold transition-all",
-                                facadeType[key] === "custom"
-                                  ? "bg-white text-blue-600 shadow-sm"
-                                  : "text-gray-500",
-                              )}
-                            >
-                              ЗАКАЗНЫЕ
-                            </button>
+                          <div className="flex items-center gap-2">
+                            {(item as any).originalType && toggleMaterialAsFacade && (
+                              <button
+                                type="button"
+                                onClick={() => toggleMaterialAsFacade(key)}
+                                className="px-2.5 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-600 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                                title="Вернуть материал в категорию корпусных материалов"
+                              >
+                                Вернуть в корпус
+                              </button>
+                            )}
+                            <div className="flex gap-2 p-1 bg-gray-100 rounded-lg">
+                              <button
+                                onClick={() =>
+                                  setFacadeType((prev) => ({
+                                    ...prev,
+                                    [key]: "sheet",
+                                  }))
+                                }
+                                className={cn(
+                                  "px-3 py-1 rounded-md text-xs font-bold transition-all",
+                                  (facadeType[key] || "sheet") === "sheet"
+                                    ? "bg-white text-blue-600 shadow-sm"
+                                    : "text-gray-500",
+                                )}
+                              >
+                                ПЛИТНЫЕ
+                              </button>
+                              <button
+                                onClick={() =>
+                                  setFacadeType((prev) => ({
+                                    ...prev,
+                                    [key]: "custom",
+                                  }))
+                                }
+                                className={cn(
+                                  "px-3 py-1 rounded-md text-xs font-bold transition-all",
+                                  facadeType[key] === "custom"
+                                    ? "bg-white text-blue-600 shadow-sm"
+                                    : "text-gray-500",
+                                )}
+                              >
+                                ЗАКАЗНЫЕ
+                              </button>
+                            </div>
                           </div>
                         </div>
 
@@ -10344,6 +10901,180 @@ const CalculatorView = ({
                       </div>
                     </div>
 
+                    {sheetConfigs[key] && (() => {
+                      const sheetWCheck = sheetConfigs[key].width - trimming * 2;
+                      const sheetHCheck = sheetConfigs[key].height - trimming * 2;
+                      const maxW = Math.max(1, sheetWCheck - kerf);
+                      const maxH = Math.max(1, sheetHCheck - kerf);
+                      const longSheetMax = Math.max(maxW, maxH);
+                      const shortSheetMax = Math.min(maxW, maxH);
+
+                      const combinedForCheck = [...item.details];
+                      Object.entries(mergedMaterials).forEach(([mKey, targetKey]) => {
+                        if (targetKey === key && results[mKey]) {
+                          combinedForCheck.push(...results[mKey].details);
+                        }
+                      });
+                      const oversizedList = packDetails(
+                        combinedForCheck,
+                        sheetWCheck,
+                        sheetHCheck,
+                        kerf,
+                        rotations[key] || false,
+                        cuttingType,
+                        textureAlignments[key] || false,
+                      )
+                        .flat()
+                        .filter((d: Detail) => d.oversized);
+
+                      if (oversizedList.length === 0) return null;
+
+                      const getRecommendedSize = (d: Detail) => {
+                        const isLandscapeSheet = maxW >= maxH;
+                        const detailLandscape = d.width >= d.height;
+                        if (isLandscapeSheet === detailLandscape) {
+                          return {
+                            w: Math.min(d.width, maxW),
+                            h: Math.min(d.height, maxH),
+                          };
+                        }
+                        if (!textureAlignments[key] && !d.manuallyRotated) {
+                          const longSide = Math.min(Math.max(d.width, d.height), longSheetMax);
+                          const shortSide = Math.min(Math.min(d.width, d.height), shortSheetMax);
+                          return isLandscapeSheet
+                            ? { w: longSide, h: shortSide }
+                            : { w: shortSide, h: longSide };
+                        }
+                        return {
+                          w: Math.min(d.width, maxW),
+                          h: Math.min(d.height, maxH),
+                        };
+                      };
+
+                      const ownDetailIds = new Set((item.details || []).map((dd: Detail) => dd.id));
+
+                      return (
+                        <div className="px-4 py-3 bg-red-50 border-t border-red-200 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-start gap-2 text-xs text-red-900">
+                              <AlertTriangle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+                              <div>
+                                <div className="font-bold">
+                                  Детали не вошли в раскрой ({oversizedList.length} шт.)
+                                </div>
+                                <div className="text-[11px] text-red-800/80">
+                                  Превышают рабочий размер листа {maxW} × {maxH} мм (лист {sheetConfigs[key].width} × {sheetConfigs[key].height}, обпил {trimming} мм × 2, пропил {kerf} мм).
+                                </div>
+                              </div>
+                            </div>
+                            {updateDetailDimensions && oversizedList.some((d) => ownDetailIds.has(d.id)) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const batch = oversizedList
+                                    .filter((d) => ownDetailIds.has(d.id))
+                                    .map((d) => {
+                                      const rec = getRecommendedSize(d);
+                                      return { detailId: d.id, width: rec.w, height: rec.h };
+                                    });
+                                  if (batch.length > 0) updateDetailDimensions(key, batch);
+                                }}
+                                className="px-3 py-1.5 bg-red-600 hover:bg-red-700 text-white rounded-lg text-[11px] font-bold transition-colors cursor-pointer shrink-0"
+                              >
+                                Уменьшить все до макс.
+                              </button>
+                            )}
+                          </div>
+                          <div className="space-y-1.5">
+                            {oversizedList.map((d, idx) => {
+                              const rec = getRecommendedSize(d);
+                              const editKey = `${key}:${d.id}`;
+                              const curEdit = oversizedEdits[editKey];
+                              const wVal = curEdit ? curEdit.width : String(rec.w);
+                              const hVal = curEdit ? curEdit.height : String(rec.h);
+                              const canEditHere = ownDetailIds.has(d.id) && Boolean(updateDetailDimensions);
+                              return (
+                                <div
+                                  key={`${d.id}-${idx}`}
+                                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 bg-white border border-red-200 rounded-lg px-3 py-2 text-xs"
+                                >
+                                  <div className="min-w-0">
+                                    <span className="font-bold text-gray-900">{d.name}</span>
+                                    <span className="text-red-700 font-mono font-bold ml-2">
+                                      {d.width} × {d.height} мм
+                                    </span>
+                                  </div>
+                                  {canEditHere ? (
+                                    <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        value={wVal}
+                                        onChange={(e) =>
+                                          setOversizedEdits((prev) => ({
+                                            ...prev,
+                                            [editKey]: { width: e.target.value, height: hVal },
+                                          }))
+                                        }
+                                        className="w-16 px-2 py-1 border border-gray-300 rounded-md font-mono text-xs text-center outline-none focus:border-blue-500"
+                                      />
+                                      <span className="text-gray-400">×</span>
+                                      <input
+                                        type="number"
+                                        min={1}
+                                        value={hVal}
+                                        onChange={(e) =>
+                                          setOversizedEdits((prev) => ({
+                                            ...prev,
+                                            [editKey]: { width: wVal, height: e.target.value },
+                                          }))
+                                        }
+                                        className="w-16 px-2 py-1 border border-gray-300 rounded-md font-mono text-xs text-center outline-none focus:border-blue-500"
+                                      />
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          const nw = Math.max(1, parseFloat(wVal) || rec.w);
+                                          const nh = Math.max(1, parseFloat(hVal) || rec.h);
+                                          updateDetailDimensions!(key, [{ detailId: d.id, width: nw, height: nh }]);
+                                          setOversizedEdits((prev) => {
+                                            const next = { ...prev };
+                                            delete next[editKey];
+                                            return next;
+                                          });
+                                        }}
+                                        className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-md text-[11px] font-bold cursor-pointer"
+                                      >
+                                        Применить
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          updateDetailDimensions!(key, [{ detailId: d.id, width: rec.w, height: rec.h }]);
+                                          setOversizedEdits((prev) => {
+                                            const next = { ...prev };
+                                            delete next[editKey];
+                                            return next;
+                                          });
+                                        }}
+                                        className="px-2.5 py-1 bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 rounded-md text-[11px] font-bold cursor-pointer"
+                                      >
+                                        Макс. ({rec.w}×{rec.h})
+                                      </button>
+                                    </div>
+                                  ) : (
+                                    <span className="text-[11px] text-gray-500 italic">
+                                      Из объединенного материала
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {expandedResults.has(key) && sheetConfigs[key] && (
                       <div className="p-6 bg-gray-50 border-t border-gray-200">
                         <div className="space-y-8">
@@ -10503,6 +11234,9 @@ const CalculatorView = ({
                                                 `${key}-${sheetIndex}-${i}`,
                                               ) &&
                                               "bg-red-500 text-white border-red-700",
+                                            (d.edgeThicknessOverride || d.edgeDecorOverride) &&
+                                              "ring-2 ring-amber-400 ring-inset",
+                                            d.oversized && "bg-amber-50 border-amber-500",
                                           )}
                                           onClick={() => {
                                             if (isGluingMode) {
@@ -10514,13 +11248,27 @@ const CalculatorView = ({
                                                     )
                                                   : [...prev, newId],
                                               );
+                                            } else if (updateDetailEdgeOverride && item.type !== "ХДФ") {
+                                              const baseSides = d.edgeSides || {
+                                                top: false,
+                                                bottom: false,
+                                                left: false,
+                                                right: false,
+                                              };
+                                              setActiveDetailForEdge({
+                                                key,
+                                                detail: d,
+                                                thickness: d.edgeThicknessOverride || "",
+                                                decor: d.edgeDecorOverride || "",
+                                                sides: { ...baseSides },
+                                              });
                                             }
                                           }}
                                           style={{
-                                            left: `${((d.packedX! + trimming) / sheetConfigs[key].width) * 100}%`,
-                                            top: `${((d.packedY! + trimming) / sheetConfigs[key].height) * 100}%`,
-                                            width: `${(d.width / sheetConfigs[key].width) * 100}%`,
-                                            height: `${(d.height / sheetConfigs[key].height) * 100}%`,
+                                            left: `${d.oversized && d.width > sheetW ? 0 : Math.max(0, Math.min(98, ((d.packedX! + trimming) / sheetConfigs[key].width) * 100))}%`,
+                                            top: `${d.oversized && d.height > sheetH ? 0 : Math.max(0, Math.min(98, ((d.packedY! + trimming) / sheetConfigs[key].height) * 100))}%`,
+                                            width: `${Math.min(100, (d.width / sheetConfigs[key].width) * 100)}%`,
+                                            height: `${Math.min(100, (d.height / sheetConfigs[key].height) * 100)}%`,
                                             backgroundImage: (
                                               (textureAlignments[key] || false) ||
                                               (d.color && /дуб|ясень|орех|сосна|дерево|венге|бук|текстур|шимо|бодега|wood|oak|ash|walnut|pine|wenge|shimo/i.test(d.color)) ||
@@ -10580,6 +11328,20 @@ const CalculatorView = ({
                                             <span className="text-blue-600 font-mono mt-0.5 whitespace-nowrap">
                                               {d.width}×{d.height}
                                             </span>
+                                            {(d.edgeThicknessOverride || d.oversized) && (
+                                              <div className="flex items-center gap-1 mt-0.5">
+                                                {d.edgeThicknessOverride && (
+                                                  <span className="px-1 py-0 bg-amber-500 text-white text-[8px] font-bold rounded leading-tight">
+                                                    {d.edgeThicknessOverride} мм
+                                                  </span>
+                                                )}
+                                                {d.oversized && (
+                                                  <span className="px-1 py-0 bg-red-600 text-white text-[8px] font-bold rounded leading-tight">
+                                                    &gt; листа
+                                                  </span>
+                                                )}
+                                              </div>
+                                            )}
                                           </div>
 
                                           <button
@@ -10671,6 +11433,175 @@ const CalculatorView = ({
       </div>
 
       {/* Old Save Modal Removed */}
+
+      {activeDetailForEdge && updateDetailEdgeOverride && (
+        <div
+          className="fixed inset-0 bg-black/50 backdrop-blur-xs z-[130] flex items-center justify-center p-4"
+          onClick={() => setActiveDetailForEdge(null)}
+        >
+          <div
+            className="bg-white rounded-2xl shadow-2xl border border-gray-200 w-full max-w-md p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h4 className="text-base font-extrabold text-gray-900">
+                  Индивидуальная кромка детали
+                </h4>
+                <p className="text-xs text-gray-500 mt-0.5">
+                  {activeDetailForEdge.detail.name} ({activeDetailForEdge.detail.width} × {activeDetailForEdge.detail.height} мм)
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveDetailForEdge(null)}
+                className="p-1 text-gray-400 hover:text-gray-700 rounded-lg"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-3">
+              <div>
+                <label className="block text-xs font-bold text-gray-600 uppercase mb-1.5">
+                  Толщина кромки для этой детали
+                </label>
+                <select
+                  value={activeDetailForEdge.thickness}
+                  onChange={(e) =>
+                    setActiveDetailForEdge((prev) =>
+                      prev ? { ...prev, thickness: e.target.value } : prev,
+                    )
+                  }
+                  className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm font-semibold text-gray-800 bg-gray-50 focus:bg-white focus:border-blue-400 outline-none"
+                >
+                  <option value="">
+                    По умолчанию ({edgeThickness[activeDetailForEdge.key] || (results[activeDetailForEdge.key]?.type === "Фасад" ? "1.0" : "0.4")} мм)
+                  </option>
+                  <option value="0.4">0.4 мм</option>
+                  <option value="0.8">0.8 мм</option>
+                  <option value="1.0">1.0 мм</option>
+                  <option value="2.0">2.0 мм</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-600 uppercase mb-1.5">
+                  Декор кромки (необязательно)
+                </label>
+                <input
+                  type="text"
+                  value={activeDetailForEdge.decor}
+                  onChange={(e) =>
+                    setActiveDetailForEdge((prev) =>
+                      prev ? { ...prev, decor: e.target.value } : prev,
+                    )
+                  }
+                  placeholder={edgeDecor[activeDetailForEdge.key] || "Как у основного материала"}
+                  className="w-full px-3 py-2 border border-gray-200 rounded-xl text-sm text-gray-800 bg-gray-50 focus:bg-white focus:border-blue-400 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-600 uppercase mb-1.5">
+                  Стороны кромления
+                </label>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      ["top", "Сверху"],
+                      ["bottom", "Снизу"],
+                      ["left", "Слева"],
+                      ["right", "Справа"],
+                    ] as const
+                  ).map(([side, label]) => (
+                    <label
+                      key={side}
+                      className={cn(
+                        "flex items-center gap-2 px-3 py-2 rounded-xl border text-xs font-bold cursor-pointer transition-colors",
+                        activeDetailForEdge.sides[side]
+                          ? "bg-red-50 border-red-300 text-red-700"
+                          : "bg-gray-50 border-gray-200 text-gray-600 hover:bg-gray-100",
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={activeDetailForEdge.sides[side]}
+                        onChange={(e) =>
+                          setActiveDetailForEdge((prev) =>
+                            prev
+                              ? {
+                                  ...prev,
+                                  sides: { ...prev.sides, [side]: e.target.checked },
+                                }
+                              : prev,
+                          )
+                        }
+                        className="rounded border-gray-300 text-red-600 focus:ring-red-500"
+                      />
+                      <span>{label}</span>
+                    </label>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-gray-100">
+              <button
+                type="button"
+                onClick={() => {
+                  updateDetailEdgeOverride(activeDetailForEdge.key, activeDetailForEdge.detail.id, {
+                    edgeThicknessOverride: undefined,
+                    edgeDecorOverride: undefined,
+                  });
+                  setActiveDetailForEdge(null);
+                }}
+                className="px-3 py-2 text-xs font-bold text-gray-500 hover:text-gray-800 rounded-xl hover:bg-gray-100 transition-colors cursor-pointer"
+              >
+                Сбросить
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setActiveDetailForEdge(null)}
+                  className="px-4 py-2 text-xs font-bold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors cursor-pointer"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    updateDetailEdgeOverride(activeDetailForEdge.key, activeDetailForEdge.detail.id, {
+                      edgeThicknessOverride: activeDetailForEdge.thickness || undefined,
+                      edgeDecorOverride: activeDetailForEdge.decor.trim() || undefined,
+                      edgeSides: activeDetailForEdge.sides,
+                    });
+                    setActiveDetailForEdge(null);
+                  }}
+                  className="px-4 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 rounded-xl shadow-sm transition-colors cursor-pointer"
+                >
+                  Сохранить
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {isDetailedEmbedOpen && (
+        <EmbedDetailedCuttingModal
+          isOpen={isDetailedEmbedOpen}
+          onClose={() => setIsDetailedEmbedOpen(false)}
+          companyId={companyId || "default"}
+          companyName={companyName}
+          notificationEmail={notificationEmail}
+          onSaveNotificationEmail={async (email) => {
+            if (onSaveNotificationEmail) {
+              await onSaveNotificationEmail(email);
+            }
+          }}
+        />
+      )}
     </div>
   );
 };
@@ -11667,6 +12598,7 @@ const Bitrix24DashboardView = ({
   currentProjectTotal,
   onLoadProject,
   onNewVariant,
+  onDuplicateProject,
   onSendProjectToB24,
   onOpenCommercialProposal,
   onCheckoutSelectedProjects,
@@ -11694,6 +12626,7 @@ const Bitrix24DashboardView = ({
   currentProjectTotal: number;
   onLoadProject: (project: any) => void;
   onNewVariant: () => void;
+  onDuplicateProject?: (project: any) => void;
   onSendProjectToB24: (project: any) => void;
   onOpenCommercialProposal: (project: any) => void;
   onCheckoutSelectedProjects: (selectedProjects: any[]) => void;
@@ -12009,6 +12942,18 @@ const Bitrix24DashboardView = ({
                   </button>
                 )}
 
+                {!isAnyFormalized && selectedProjects.length === 1 && onDuplicateProject && (
+                  <button
+                    type="button"
+                    onClick={() => onDuplicateProject(selectedProjects[0])}
+                    className="flex items-center gap-1.5 px-4 py-2 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 rounded-xl font-bold text-xs transition-all cursor-pointer border border-indigo-200"
+                    title="Создать полную копию выбранного варианта"
+                  >
+                    <Copy className="w-4 h-4" />
+                    <span>Создать на основании</span>
+                  </button>
+                )}
+
                 {/* Dynamic Button: "Оформить" vs "Собрать комплект (Оформить)" */}
                 {!isAnyFormalized && (
                   <button
@@ -12257,6 +13202,13 @@ const SummaryView = ({
   rotations,
   cuttingType,
   calcMode,
+  calcModeOverride = "",
+  setCalcModeOverride,
+  areaBasisOverride = "",
+  setAreaBasisOverride,
+  customOrderCategories = [],
+  customOrderItems = [],
+  setCustomOrderItems,
   coefficients,
   edgeToEdge,
   edgePrices,
@@ -12282,6 +13234,7 @@ const SummaryView = ({
   setRemovedFittings,
   catalogProducts = [],
   addedServices,
+  onRemoveService,
   serviceData,
   assemblyPercentage,
   assemblyPercentages,
@@ -12394,6 +13347,7 @@ const SummaryView = ({
   setRemovedFittings?: React.Dispatch<React.SetStateAction<Record<string, boolean>>>;
   catalogProducts?: any[];
   addedServices: any[];
+  onRemoveService?: (serviceId?: string | number, serviceIndex?: number, serviceName?: string) => void;
   serviceData: any;
   assemblyPercentage: number;
   assemblyPercentages?: Record<string, number>;
@@ -12459,8 +13413,175 @@ const SummaryView = ({
   b24DealIdInput?: string;
   setB24DealIdInput?: (id: string) => void;
   liveCoefficients?: any;
+  calcModeOverride?: "" | "sheet" | "area" | "coefficients";
+  setCalcModeOverride?: React.Dispatch<React.SetStateAction<"" | "sheet" | "area" | "coefficients">>;
+  areaBasisOverride?: "" | "material_volume" | "finished_parts";
+  setAreaBasisOverride?: React.Dispatch<React.SetStateAction<"" | "material_volume" | "finished_parts">>;
+  customOrderCategories?: CustomOrderCategory[];
+  customOrderItems?: CustomOrderItem[];
+  setCustomOrderItems?: React.Dispatch<React.SetStateAction<CustomOrderItem[]>>;
 }) => {
   const [activeWorktopForCut, setActiveWorktopForCut] = useState<any | null>(null);
+  const [customOrderModalOpen, setCustomOrderModalOpen] = useState(false);
+  const [editingCustomOrderItem, setEditingCustomOrderItem] = useState<{
+    id?: string;
+    categoryId: string;
+    name: string;
+    purchasePrice: string;
+    quantity: string;
+    unit: string;
+    note: string;
+    includeInProduct: boolean;
+  } | null>(null);
+
+  const openAddCustomOrderModal = () => {
+    const firstCat = customOrderCategories[0];
+    setEditingCustomOrderItem({
+      categoryId: firstCat?.id || "",
+      name: "",
+      purchasePrice: "",
+      quantity: "1",
+      unit: "шт",
+      note: "",
+      includeInProduct: false,
+    });
+    setCustomOrderModalOpen(true);
+  };
+
+  const openEditCustomOrderModal = (item: CustomOrderItem) => {
+    setEditingCustomOrderItem({
+      id: item.id,
+      categoryId: item.categoryId,
+      name: item.name,
+      purchasePrice: item.purchasePrice ? String(item.purchasePrice) : "",
+      quantity: String(item.quantity ?? 1),
+      unit: item.unit || "шт",
+      note: item.note || "",
+      includeInProduct: Boolean(item.includeInProduct),
+    });
+    setCustomOrderModalOpen(true);
+  };
+
+  const handleSaveCustomOrderItemModal = () => {
+    if (!editingCustomOrderItem || !setCustomOrderItems) return;
+    const cat = customOrderCategories.find((c) => c.id === editingCustomOrderItem.categoryId);
+    const trimmedName = editingCustomOrderItem.name.trim();
+    if (!trimmedName) {
+      if (showAlert) showAlert("Ошибка", "Укажите наименование заказной позиции");
+      return;
+    }
+    const parsedPurchase = parseFloat(String(editingCustomOrderItem.purchasePrice).replace(",", "."));
+    const purchasePrice = !isNaN(parsedPurchase) && parsedPurchase >= 0 ? parsedPurchase : 0;
+    const parsedQty = parseFloat(String(editingCustomOrderItem.quantity).replace(",", "."));
+    const quantity = !isNaN(parsedQty) && parsedQty > 0 ? parsedQty : 1;
+
+    const itemPayload: CustomOrderItem = {
+      id: editingCustomOrderItem.id || `coi_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      categoryId: cat?.id || editingCustomOrderItem.categoryId || "custom",
+      categoryName: cat?.name || "Заказная позиция",
+      name: trimmedName,
+      purchasePrice,
+      quantity,
+      unit: editingCustomOrderItem.unit.trim() || "шт",
+      note: editingCustomOrderItem.note.trim() || undefined,
+      includeInProduct: Boolean(editingCustomOrderItem.includeInProduct),
+    };
+
+    const nextItems = editingCustomOrderItem.id
+      ? customOrderItems.map((it) => (it.id === editingCustomOrderItem.id ? itemPayload : it))
+      : [...customOrderItems, itemPayload];
+    setCustomOrderItems(nextItems);
+    setCustomOrderModalOpen(false);
+    setEditingCustomOrderItem(null);
+  };
+
+  const handleDeleteCustomOrderItem = (itemId: string) => {
+    if (!setCustomOrderItems) return;
+    setCustomOrderItems(customOrderItems.filter((it) => it.id !== itemId));
+  };
+
+  // Resolve priority default pricing method from Settings -> Markups (stars) & clientCalcModes
+  const resolveDefaultSummaryCalcMode = (): "sheet" | "area" | "coefficients" => {
+    const prio = ownProductionConfig?.priorityCalcModes;
+    if (prio) {
+      if (selectedSalonId && prio.custom?.[selectedSalonId]) {
+        return prio.custom[selectedSalonId]!;
+      }
+      if (selectedSalonId || customerType === "wholesale") {
+        if (prio.salon) return prio.salon;
+      } else if (customerType === "designer") {
+        if (prio.designer) return prio.designer;
+      } else if (prio.retail) {
+        return prio.retail;
+      }
+    }
+    if (ownProductionConfig?.clientCalcModesEnabled && ownProductionConfig?.clientCalcModes) {
+      if (selectedSalonId && ownProductionConfig.clientCalcModes.custom?.[selectedSalonId]) {
+        return ownProductionConfig.clientCalcModes.custom[selectedSalonId]!;
+      }
+      if (selectedSalonId || customerType === "wholesale") {
+        return ownProductionConfig.clientCalcModes.salon || calcMode;
+      }
+      if (customerType === "designer") {
+        return ownProductionConfig.clientCalcModes.designer || calcMode;
+      }
+      return ownProductionConfig.clientCalcModes.retail || calcMode;
+    }
+    return calcMode;
+  };
+
+  const resolveDefaultSummaryAreaBasis = (): "material_volume" | "finished_parts" => {
+    if (selectedSalonId && ownProductionConfig?.clientAreaCalcBasis?.custom?.[selectedSalonId]) {
+      return ownProductionConfig.clientAreaCalcBasis.custom[selectedSalonId]!;
+    }
+    if (selectedSalonId || customerType === "wholesale") {
+      return (
+        ownProductionConfig?.clientAreaCalcBasis?.salon ||
+        ownProductionConfig?.areaCalculationBasis ||
+        "material_volume"
+      );
+    }
+    if (customerType === "designer") {
+      return (
+        ownProductionConfig?.clientAreaCalcBasis?.designer ||
+        ownProductionConfig?.areaCalculationBasis ||
+        "material_volume"
+      );
+    }
+    return (
+      ownProductionConfig?.clientAreaCalcBasis?.retail ||
+      ownProductionConfig?.areaCalculationBasis ||
+      "material_volume"
+    );
+  };
+
+  const defaultSummaryCalcMode = resolveDefaultSummaryCalcMode();
+  const activeSummaryCalcMode: "sheet" | "area" | "coefficients" =
+    (calcModeOverride || defaultSummaryCalcMode) as "sheet" | "area" | "coefficients";
+  const defaultSummaryAreaBasis = resolveDefaultSummaryAreaBasis();
+  const activeSummaryAreaBasis: "material_volume" | "finished_parts" =
+    (areaBasisOverride || defaultSummaryAreaBasis) as "material_volume" | "finished_parts";
+
+  // Helper to resolve markup coefficient for a custom order category across Markups & client types
+  const resolveCustomCategoryCoeff = (catId: string, catName: string): number => {
+    const catMeta = customOrderCategories.find((c) => c.id === catId || c.name === catName);
+    const fallbackCoeff = catMeta?.coefficient && catMeta.coefficient > 0 ? catMeta.coefficient : 1.3;
+    const catKey = `cat_${catName}`;
+    if (customerType === "wholesale") {
+      if (selectedSalonId && ownProductionConfig?.salonCoefficients?.[selectedSalonId]?.[catKey] !== undefined) {
+        return Number(ownProductionConfig.salonCoefficients[selectedSalonId][catKey]) || fallbackCoeff;
+      }
+      if (ownProductionConfig?.standardCoefficients?.[catKey] !== undefined) {
+        return Number(ownProductionConfig.standardCoefficients[catKey]) || fallbackCoeff;
+      }
+    }
+    const roleKey = customerType === "designer" ? "designer" : customerType === "wholesale" ? "wholesale" : "retail";
+    const fromCoeffs = coefficients?.[roleKey]?.products?.[catName];
+    if (fromCoeffs !== undefined && Number(fromCoeffs) > 0) {
+      return Number(fromCoeffs);
+    }
+    return fallbackCoeff;
+  };
 
   const handleUpdateFastenerPrice = (fastenerId: string, newPrice: number) => {
     if (!setBazisFasteners) return;
@@ -12620,6 +13741,13 @@ const SummaryView = ({
     productionFormat === "contract" && productionSettings?.production
       ? productionSettings.production
       : ownProductionConfig;
+
+  const materialMarkupPercent = Number(
+    (productionFormat === "contract" && productionSettings?.production?.materialMarkupPercent !== undefined
+      ? productionSettings.production.materialMarkupPercent
+      : ownProductionConfig?.materialMarkupPercent) || 0,
+  );
+  const matMarkupMult = 1 + Math.max(0, materialMarkupPercent) / 100;
 
   const materialKeys = results ? Object.keys(results) : [];
   const allowedTypes = [
@@ -12781,10 +13909,14 @@ const SummaryView = ({
 
         // If manual, use a unique key for this specific material row to avoid price sharing
         const priceKey = isManualMaterial ? `manual_${key}` : basePriceKey;
-        let price = prices[priceKey] || 0;
+        let basePurchasePrice = prices[priceKey] || 0;
         if (!isManualMaterial && typeof decor === "string") {
-          price = resolveMaterialPrice(decor, item.thickness, prices);
+          basePurchasePrice = resolveMaterialPrice(decor, item.thickness, prices);
         }
+        const price =
+          matMarkupMult > 1 && basePurchasePrice > 0
+            ? Math.round(basePurchasePrice * matMarkupMult)
+            : basePurchasePrice;
 
         const isCustomFacade =
           item.type === "Фасад" && facadeType[key] === "custom";
@@ -12885,12 +14017,16 @@ const SummaryView = ({
 
           // Prioritize manager custom price if entered, otherwise grid basePrice, otherwise fallback price
           const userCustomPrice = prices[priceKey];
-          const rawPrice =
+          const rawBaseFacadePrice =
             userCustomPrice !== undefined && userCustomPrice > 0
               ? userCustomPrice
               : basePrice > 0
               ? basePrice
-              : price || 0;
+              : basePurchasePrice || 0;
+          const rawPrice =
+            matMarkupMult > 1 && rawBaseFacadePrice > 0
+              ? Math.round(rawBaseFacadePrice * matMarkupMult)
+              : rawBaseFacadePrice;
           const facadeCoef = resolveBrandCoefficient("facadeCustom", brand);
 
           // APPLY MIN VOLUME CHECK
@@ -12909,6 +14045,8 @@ const SummaryView = ({
             qty: qtyText,
             price: rawPrice,
             rawPrice: rawPrice,
+            basePurchasePrice: rawBaseFacadePrice,
+            materialMarkupPercent,
             priceKey: priceKey,
             total: Math.round(itemCost),
             coef: facadeCoef,
@@ -12942,36 +14080,8 @@ const SummaryView = ({
             totalLdspArea += sheetCount * sheetArea;
           }
 
-          let effectiveCalcMode = calcMode;
-          if (ownProductionConfig?.clientCalcModesEnabled && ownProductionConfig?.clientCalcModes) {
-            if (selectedSalonId && ownProductionConfig.clientCalcModes.custom?.[selectedSalonId]) {
-              effectiveCalcMode = ownProductionConfig.clientCalcModes.custom[selectedSalonId]!;
-            } else if (selectedSalonId || customerType === "wholesale") {
-              effectiveCalcMode = ownProductionConfig.clientCalcModes.salon || calcMode;
-            } else if (customerType === "designer") {
-              effectiveCalcMode = ownProductionConfig.clientCalcModes.designer || calcMode;
-            } else {
-              effectiveCalcMode = ownProductionConfig.clientCalcModes.retail || calcMode;
-            }
-          }
-
-          let effectiveAreaBasis: "material_volume" | "finished_parts" =
-            ownProductionConfig?.areaCalculationBasis || "material_volume";
-          if (selectedSalonId && ownProductionConfig?.clientAreaCalcBasis?.custom?.[selectedSalonId]) {
-            effectiveAreaBasis = ownProductionConfig.clientAreaCalcBasis.custom[selectedSalonId]!;
-          } else if (selectedSalonId || customerType === "wholesale") {
-            effectiveAreaBasis =
-              ownProductionConfig?.clientAreaCalcBasis?.salon ||
-              ownProductionConfig?.areaCalculationBasis ||
-              "material_volume";
-          } else if (customerType === "designer") {
-            effectiveAreaBasis =
-              ownProductionConfig?.clientAreaCalcBasis?.designer ||
-              ownProductionConfig?.areaCalculationBasis ||
-              "material_volume";
-          } else if (ownProductionConfig?.clientAreaCalcBasis?.retail) {
-            effectiveAreaBasis = ownProductionConfig.clientAreaCalcBasis.retail;
-          }
+          const effectiveCalcMode = activeSummaryCalcMode;
+          const effectiveAreaBasis: "material_volume" | "finished_parts" = activeSummaryAreaBasis;
 
           const matWorkKey = getMaterialWorkTypeKey(item, sheetConfigs[key]);
           let materialSubText = item.color;
@@ -13076,6 +14186,8 @@ const SummaryView = ({
             qty: qtyText,
             price: price,
             rawPrice: price,
+            basePurchasePrice: basePurchasePrice,
+            materialMarkupPercent,
             priceKey: priceKey,
             total: Math.round(itemCost),
             coef: coef,
@@ -13096,6 +14208,8 @@ const SummaryView = ({
               qty: "1 л.",
               price: price, // No markup
               rawPrice: price,
+              basePurchasePrice: basePurchasePrice,
+              materialMarkupPercent,
               priceKey: priceKey,
               total: Math.round(price), // No markup
               coef: 1, // No markup
@@ -13119,6 +14233,7 @@ const SummaryView = ({
             decor: string;
             qty: number;
             price: number;
+            basePurchasePrice?: number;
             key: string;
             priceKey?: string;
             coef: number;
@@ -13179,26 +14294,95 @@ const SummaryView = ({
             gluedEdgeLength = perimeterSum / 2;
           }
 
-          let edgeLenActual = 0;
-          if (edgeToEdge[ck] || isFacade) {
-            edgeLenActual =
-              cItem.details.reduce(
-                (sum: any, d: any) => sum + (d.width + d.height) * 2,
-                0,
-              ) / 1000;
-          } else if (worktopCuts[ck]) {
-            // Use edges from worktop cut if present
+          const defaultThickness = isFacade ? (edgeThickness[ck] || "1.0") : (edgeThickness[ck] || "0.4");
+          const defaultDecor = edgeDecor[ck] || "Не указан";
+          const itemsInBoardDecor =
+            typeof selectedDecor[ck] === "string"
+              ? selectedDecor[ck].split("|")
+              : [];
+          const boardBrand = itemsInBoardDecor[0] || "";
+          const coef = resolveBrandCoefficient("edge", boardBrand);
+
+          const addEdgeLengthToGroup = (lenMeters: number, pThick: string, pDecor: string) => {
+            if (lenMeters <= 0) return;
+            const groupKey = `${isFacade ? "facade" : "body"}|${pThick}|${pDecor}`;
+            const normThick =
+              pThick === "1" || pThick === "1.0"
+                ? "1.0"
+                : pThick === "2" || pThick === "2.0"
+                  ? "2.0"
+                  : pThick;
+            const dAndTKey = `edgePrice_${pDecor}_${normThick}`;
+
+            if (!edgeGroups[groupKey]) {
+              const catalogEdge = (catalogProducts || []).find(
+                (p: any) =>
+                  p.category === "Кромочные материалы" &&
+                  p.decor === pDecor &&
+                  (p.thickness === normThick || p.thickness === pThick),
+              );
+              let baseEdgePrice =
+                catalogEdge?.price ||
+                edgePrices[dAndTKey] ||
+                edgePrices[`edgePrice_${pDecor}_${pThick}`] ||
+                (pThick === defaultThickness && pDecor === defaultDecor ? edgePrices[ck] : 0) ||
+                0;
+              if (baseEdgePrice === 0 && pDecor !== "Не указан") {
+                const possibleKeys = [
+                  pDecor,
+                  pDecor.replace(/ /g, "|"),
+                  pDecor.toUpperCase(),
+                  pDecor.toLowerCase(),
+                ];
+                for (const pk of possibleKeys) {
+                  if (configToUse.prices?.[pk]) {
+                    baseEdgePrice = configToUse.prices[pk];
+                    break;
+                  }
+                }
+              }
+              const markedEdgePrice =
+                matMarkupMult > 1 && baseEdgePrice > 0
+                  ? Math.round(baseEdgePrice * matMarkupMult)
+                  : baseEdgePrice;
+
+              edgeGroups[groupKey] = {
+                thickness: pThick,
+                decor: pDecor,
+                qty: 0,
+                price: markedEdgePrice,
+                basePurchasePrice: baseEdgePrice,
+                key: ck,
+                priceKey: dAndTKey,
+                coef,
+                totalLength: 0,
+                isFacadeEdge: isFacade,
+              };
+            }
+            edgeGroups[groupKey].totalLength += lenMeters;
+          };
+
+          if (worktopCuts[ck]) {
+            let cutLen = 0;
             const cut = worktopCuts[ck];
             cut.parts.forEach((p: any) => {
-              if (p.edges[0]) edgeLenActual += p.width / 1000;
-              if (p.edges[1]) edgeLenActual += p.height / 1000;
-              if (p.edges[2]) edgeLenActual += p.width / 1000;
-              if (p.edges[3]) edgeLenActual += p.height / 1000;
+              if (p.edges[0]) cutLen += p.width / 1000;
+              if (p.edges[1]) cutLen += p.height / 1000;
+              if (p.edges[2]) cutLen += p.width / 1000;
+              if (p.edges[3]) cutLen += p.height / 1000;
             });
+            addEdgeLengthToGroup(
+              Math.max(0, cutLen - regularEdgeLengthToRemove),
+              defaultThickness,
+              defaultDecor,
+            );
           } else {
-            // Calculate from individual detail edgeSides
-            edgeLenActual =
-              cItem.details.reduce((sum: any, d: any) => {
+            let remainingGlueRemoval = regularEdgeLengthToRemove;
+            cItem.details.forEach((d: any) => {
+              let partLen = 0;
+              if (edgeToEdge[ck] || isFacade) {
+                partLen = ((d.width + d.height) * 2) / 1000;
+              } else {
                 const s = d.edgeSides || {
                   top: false,
                   bottom: false,
@@ -13210,89 +14394,44 @@ const SummaryView = ({
                 if (s.bottom) sideLen += d.width;
                 if (s.left) sideLen += d.height;
                 if (s.right) sideLen += d.height;
-                return sum + sideLen;
-              }, 0) / 1000;
+                partLen = sideLen / 1000;
+              }
+              if (remainingGlueRemoval > 0 && partLen > 0) {
+                const deduct = Math.min(partLen, remainingGlueRemoval);
+                partLen -= deduct;
+                remainingGlueRemoval -= deduct;
+              }
+              const pThick = d.edgeThicknessOverride || defaultThickness;
+              const pDecor = d.edgeDecorOverride || defaultDecor;
+              addEdgeLengthToGroup(partLen, pThick, pDecor);
+            });
           }
 
-          edgeLenActual = Math.max(
-            0,
-            edgeLenActual - regularEdgeLengthToRemove,
-          );
-
-          const thickness = isFacade ? (edgeThickness[ck] || "1.0") : (edgeThickness[ck] || "0.4");
-          const decor = edgeDecor[ck] || "Не указан";
-
-          const itemsInBoardDecor =
-            typeof selectedDecor[ck] === "string"
-              ? selectedDecor[ck].split("|")
-              : [];
-          const boardBrand = itemsInBoardDecor[0] || "";
-          const coef = resolveBrandCoefficient("edge", boardBrand);
-
-          const groupKey = `${isFacade ? "facade" : "body"}|${thickness}|${decor}`;
-
-            const normThick = thickness === "1" || thickness === "1.0" ? "1.0" : thickness === "2" || thickness === "2.0" ? "2.0" : thickness;
-            const dAndTKey = `edgePrice_${decor}_${normThick}`;
-
-            if (!edgeGroups[groupKey]) {
-              // Find base price: prioritize catalog price list item, then edgePrices, then settings prices
-              const catalogEdge = (catalogProducts || []).find(
-                (p: any) =>
-                  p.category === "Кромочные материалы" &&
-                  p.decor === decor &&
-                  (p.thickness === normThick || p.thickness === thickness)
-              );
-              let basePrice = catalogEdge?.price || edgePrices[dAndTKey] || edgePrices[`edgePrice_${decor}_${thickness}`] || edgePrices[ck] || 0;
-              if (basePrice === 0 && decor !== "Не указан") {
-                // Try variations of decor string to find in price list
-                const possibleKeys = [
-                  decor,
-                  decor.replace(/ /g, "|"),
-                  decor.toUpperCase(),
-                  decor.toLowerCase()
-                ];
-                
-                for (const pk of possibleKeys) {
-                  if (configToUse.prices?.[pk]) {
-                    basePrice = configToUse.prices[pk];
-                    break;
-                  }
-                }
-              }
-
-              edgeGroups[groupKey] = {
-                thickness,
-                decor,
+          // Glued edge row
+          if (gluedEdgeLength > 0) {
+            const gluedGroupKey = `glued|${ck}`;
+            const priceKey = `${ck}-glued`;
+            const baseGluedPrice = edgePrices[priceKey] || 0;
+            const markedGluedPrice =
+              matMarkupMult > 1 && baseGluedPrice > 0
+                ? Math.round(baseGluedPrice * matMarkupMult)
+                : baseGluedPrice;
+            if (!edgeGroups[gluedGroupKey]) {
+              edgeGroups[gluedGroupKey] = {
+                thickness: "Склейка (доп.)",
+                decor: defaultDecor,
                 qty: 0,
-                price: basePrice,
+                price: markedGluedPrice,
+                basePurchasePrice: baseGluedPrice,
+                priceKey: priceKey,
                 key: ck,
-                priceKey: dAndTKey,
                 coef,
                 totalLength: 0,
-                isFacadeEdge: isFacade,
               };
             }
-            edgeGroups[groupKey].totalLength += edgeLenActual;
-
-            // Glued edge row
-            if (gluedEdgeLength > 0) {
-              const gluedGroupKey = `glued|${ck}`;
-              const priceKey = `${ck}-glued`;
-              if (!edgeGroups[gluedGroupKey]) {
-                edgeGroups[gluedGroupKey] = {
-                  thickness: "Склейка (доп.)",
-                  decor: decor,
-                  qty: 0,
-                  price: edgePrices[priceKey] || 0,
-                  priceKey: priceKey,
-                  key: ck,
-                  coef,
-                  totalLength: 0,
-                };
-              }
-              edgeGroups[gluedGroupKey].totalLength += gluedEdgeLength;
-            }
-          });
+            edgeGroups[gluedGroupKey].totalLength += gluedEdgeLength;
+          }
+        });
 
           Object.values(edgeGroups).forEach((group) => {
             const edgeLenRounded = Math.ceil(group.totalLength);
@@ -13405,24 +14544,7 @@ const SummaryView = ({
               }
             }
 
-            let effectiveCalcMode = calcMode;
-            const activeClientCalcModes =
-              configToUse?.clientCalcModesEnabled && configToUse?.clientCalcModes
-                ? configToUse.clientCalcModes
-                : ownProductionConfig?.clientCalcModesEnabled && ownProductionConfig?.clientCalcModes
-                  ? ownProductionConfig.clientCalcModes
-                  : null;
-            if (activeClientCalcModes) {
-              if (selectedSalonId && activeClientCalcModes.custom?.[selectedSalonId]) {
-                effectiveCalcMode = activeClientCalcModes.custom[selectedSalonId]!;
-              } else if (selectedSalonId || customerType === "wholesale") {
-                effectiveCalcMode = activeClientCalcModes.salon || calcMode;
-              } else if (customerType === "designer") {
-                effectiveCalcMode = activeClientCalcModes.designer || calcMode;
-              } else {
-                effectiveCalcMode = activeClientCalcModes.retail || calcMode;
-              }
-            }
+            const effectiveCalcMode = activeSummaryCalcMode;
 
             const parentMatItem = results[group.key];
             const matWorkKey = parentMatItem ? getMaterialWorkTypeKey(parentMatItem, sheetConfigs[group.key]) : "";
@@ -13442,10 +14564,19 @@ const SummaryView = ({
                 0;
             }
 
-            const buyLen =
-              multiplicity > 0 && edgeLenRounded > 0
-                ? Math.ceil(edgeLenRounded / multiplicity) * multiplicity
+            const rawReservePct =
+              Number(configToUse?.edgeReservePercent ?? ownProductionConfig?.edgeReservePercent ?? 0) || 0;
+            const edgeLenWithReserve =
+              rawReservePct > 0 && edgeLenRounded > 0
+                ? Math.ceil(Number((edgeLenRounded * (1 + rawReservePct / 100)).toFixed(6)))
                 : edgeLenRounded;
+            const reserveMeters = Math.max(0, edgeLenWithReserve - edgeLenRounded);
+
+            const buyLen =
+              multiplicity > 0 && edgeLenWithReserve > 0
+                ? Math.ceil(edgeLenWithReserve / multiplicity) * multiplicity
+                : edgeLenWithReserve;
+            const multExtraMeters = Math.max(0, buyLen - edgeLenWithReserve);
             const extraMeters = Math.max(0, buyLen - edgeLenRounded);
 
             let eCost = 0;
@@ -13462,11 +14593,18 @@ const SummaryView = ({
             let edgeSubText = group.decor;
             if (extraMeters > 0) {
               displayQty = `${buyLen} м`;
+              const detailParts: string[] = [];
+              if (reserveMeters > 0) {
+                detailParts.push(`+${reserveMeters} м запас ${rawReservePct}%`);
+              }
+              if (multExtraMeters > 0 && multiplicity > 0) {
+                detailParts.push(`+${multExtraMeters} м кратность ${multiplicity} м`);
+              }
               const workInfo =
                 effectiveCalcMode !== "coefficients" && !includeEdgeWork && edgeWorkPrice > 0
                   ? `; работа: ${edgeLenRounded} м × ${edgeWorkPrice} ₽/м`
                   : "";
-              edgeSubText = `${group.decor} (${edgeLenRounded}+${extraMeters} м, кратность покупки ${multiplicity} м${workInfo})`;
+              edgeSubText = `${group.decor} (${edgeLenRounded} м${detailParts.length > 0 ? ", " + detailParts.join(", ") : ""}${workInfo})`;
             } else if (effectiveCalcMode !== "coefficients" && !includeEdgeWork && edgeWorkPrice > 0) {
               edgeSubText = `${group.decor} (работа: ${edgeLenRounded} м × ${edgeWorkPrice} ₽/м)`;
             }
@@ -13488,6 +14626,8 @@ const SummaryView = ({
               qty: displayQty,
               price: displayPrice,
               rawPrice: group.price,
+              basePurchasePrice: group.basePurchasePrice,
+              materialMarkupPercent,
               total: Math.round(eCost),
               isEdge: true,
               isFacadeEdge: group.isFacadeEdge,
@@ -14019,7 +15159,7 @@ const SummaryView = ({
   });
 
   // Add Added Services
-  addedServices.forEach((service) => {
+  addedServices.forEach((service, sIdx) => {
     const isFromProd = service.isProductionService || service.createdByProduction || (!service.createdBySalon && !isProduction);
     const serviceCoeff = resolveBrandCoefficient("services", "");
     const purchasePrice = service.purchasePrice !== undefined ? service.purchasePrice : service.price;
@@ -14060,6 +15200,45 @@ const SummaryView = ({
       coeffKey: serviceScalesWithCoeff ? "services" : null,
       serviceQty: service.quantity || 1,
       serviceBaseUnit: serviceScalesWithCoeff ? serviceBaseUnit : undefined,
+      isAddedService: true,
+      serviceId: service.id,
+      serviceIndex: sIdx,
+    });
+  });
+
+  // Add Custom Order Items (purchase price strictly hidden in main view, visible only inside modal)
+  (customOrderItems || []).forEach((coi) => {
+    const catName =
+      customOrderCategories.find((c) => c.id === coi.categoryId)?.name ||
+      coi.categoryName ||
+      "Заказная позиция";
+    const coeff = resolveCustomCategoryCoeff(coi.categoryId, catName);
+    const saleUnitPrice = Math.round((coi.purchasePrice || 0) * coeff);
+    const qtyNum = Number(coi.quantity) || 1;
+    const lineTotal = Math.round(saleUnitPrice * qtyNum);
+
+    summaryRows.push({
+      type: coi.includeInProduct ? "material" : "product",
+      isCustomOrderItem: true,
+      customOrderItemId: coi.id,
+      customOrderItemRaw: coi,
+      customCategoryId: coi.categoryId,
+      customCategoryName: catName,
+      name: coi.name,
+      sub: [
+        coi.includeInProduct ? `В составе изделия • ${catName}` : catName,
+        coi.note || "",
+      ]
+        .filter(Boolean)
+        .join(" — "),
+      decor: "-",
+      qty: `${qtyNum} ${coi.unit || "шт"}`,
+      price: saleUnitPrice,
+      total: lineTotal,
+      coef: coeff,
+      key: coi.id,
+      id: coi.id,
+      coeffKey: null,
     });
   });
 
@@ -14518,9 +15697,17 @@ const SummaryView = ({
       }
     });
 
+    const isPlinthCheck = lowerItemName.includes("цоколь");
+    const isLegsCheck = lowerItemName.includes("опор") || lowerItemName.includes("ножк");
     return summaryRows.some((row) => {
       const rowName = row.name.toLowerCase();
       const rowSub = (row.sub || "").toLowerCase();
+      if (isPlinthCheck) {
+        return searchTerms.some((term) => rowName.includes(term)) && !/(опор|ножк|подпят)/.test(rowName);
+      }
+      if (isLegsCheck) {
+        return searchTerms.some((term) => rowName.includes(term));
+      }
       // Check both name, description (sub) and also checking against the category of products
       const isProductMatch =
         row.type === "product" &&
@@ -14645,83 +15832,193 @@ const SummaryView = ({
   return (
     <div className="p-6 max-w-6xl mx-auto space-y-8">
       {isProduction && (
-        <div className="bg-white p-4 rounded-2xl border border-gray-200 shadow-sm flex items-center justify-between">
-          <div className="flex items-center gap-3">
-            <Users className="w-5 h-5 text-blue-600" />
-            <span className="font-bold text-gray-700">
-              Тип клиента для расчета:
-            </span>
-          </div>
-          <div className="flex gap-2 p-1 bg-gray-100 rounded-xl">
-            <button
-              onClick={() => setCustomerType("retail")}
-              className={cn(
-                "px-4 py-2 rounded-lg text-sm font-bold transition-all",
-                customerType === "retail"
-                  ? "bg-white text-blue-600 shadow-sm"
-                  : "text-gray-500 hover:text-gray-700",
+        <div className="bg-white p-4 rounded-2xl border border-gray-200 shadow-sm space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-3">
+              <Users className="w-5 h-5 text-blue-600 shrink-0" />
+              <span className="font-bold text-gray-700">
+                Тип клиента для расчета:
+              </span>
+            </div>
+            <div className="flex gap-2 p-1 bg-gray-100 rounded-xl">
+              <button
+                onClick={() => {
+                  setCustomerType("retail");
+                  if (setCalcModeOverride) setCalcModeOverride("");
+                  if (setAreaBasisOverride) setAreaBasisOverride("");
+                }}
+                className={cn(
+                  "px-4 py-2 rounded-lg text-sm font-bold transition-all cursor-pointer",
+                  customerType === "retail"
+                    ? "bg-white text-blue-600 shadow-sm"
+                    : "text-gray-500 hover:text-gray-700",
+                )}
+              >
+                Розница
+              </button>
+              <button
+                onClick={() => {
+                  setCustomerType("wholesale");
+                  if (setCalcModeOverride) setCalcModeOverride("");
+                  if (setAreaBasisOverride) setAreaBasisOverride("");
+                }}
+                className={cn(
+                  "px-4 py-2 rounded-lg text-sm font-bold transition-all cursor-pointer",
+                  customerType === "wholesale"
+                    ? "bg-white text-blue-600 shadow-sm"
+                    : "text-gray-500 hover:text-gray-700",
+                )}
+              >
+                Салон
+              </button>
+              <button
+                onClick={() => {
+                  setCustomerType("designer");
+                  if (setCalcModeOverride) setCalcModeOverride("");
+                  if (setAreaBasisOverride) setAreaBasisOverride("");
+                }}
+                className={cn(
+                  "px-4 py-2 rounded-lg text-sm font-bold transition-all cursor-pointer",
+                  customerType === "designer"
+                    ? "bg-white text-blue-600 shadow-sm"
+                    : "text-gray-500 hover:text-gray-700",
+                )}
+              >
+                Дизайнер
+              </button>
+            </div>
+
+            {isProduction &&
+              (customerType === "wholesale" || customerType === "designer") &&
+              salonsUsingMe.length > 0 &&
+              setSelectedSalonId && (
+                <div className="flex items-center gap-2">
+                  <span className="text-xs font-bold text-gray-400 uppercase tracking-wider whitespace-nowrap">
+                    {customerType === "designer" ? "Дизайнер:" : "Салон:"}
+                  </span>
+                  <select
+                    value={selectedSalonId}
+                    onChange={(e) => {
+                      setSelectedSalonId(e.target.value);
+                      if (setCalcModeOverride) setCalcModeOverride("");
+                      if (setAreaBasisOverride) setAreaBasisOverride("");
+                    }}
+                    className="px-3 py-1.5 bg-white border border-gray-200 rounded-lg text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500 min-w-[180px]"
+                  >
+                    <option value="">
+                      {customerType === "designer" ? "Все дизайнеры (Стандарт)" : "Стандартные (салоны)"}
+                    </option>
+                    {(customerType === "designer"
+                      ? (salonsUsingMe.filter((s) => s.type === "Дизайнер").length > 0
+                          ? salonsUsingMe.filter((s) => s.type === "Дизайнер")
+                          : salonsUsingMe)
+                      : (salonsUsingMe.filter((s) => s.type !== "Дизайнер").length > 0
+                          ? salonsUsingMe.filter((s) => s.type !== "Дизайнер")
+                          : salonsUsingMe)
+                    ).map((partner) => {
+                      const isSpec = ownProductionConfig.specialConditionIds?.includes(partner.id);
+                      return (
+                        <option key={partner.id} value={partner.id}>
+                          {partner.name || "Без названия"}{isSpec ? " ★ (Спец условия)" : ""}
+                        </option>
+                      );
+                    })}
+                  </select>
+                </div>
               )}
-            >
-              Розница
-            </button>
-            <button
-              onClick={() => setCustomerType("wholesale")}
-              className={cn(
-                "px-4 py-2 rounded-lg text-sm font-bold transition-all",
-                customerType === "wholesale"
-                  ? "bg-white text-blue-600 shadow-sm"
-                  : "text-gray-500 hover:text-gray-700",
-              )}
-            >
-              Салон
-            </button>
-            <button
-              onClick={() => setCustomerType("designer")}
-              className={cn(
-                "px-4 py-2 rounded-lg text-sm font-bold transition-all",
-                customerType === "designer"
-                  ? "bg-white text-blue-600 shadow-sm"
-                  : "text-gray-500 hover:text-gray-700",
-              )}
-            >
-              Дизайнер
-            </button>
           </div>
 
-          {isProduction &&
-            (customerType === "wholesale" || customerType === "designer") &&
-            salonsUsingMe.length > 0 &&
-            setSelectedSalonId && (
-              <div className="flex items-center gap-3 ml-6 pl-6 border-l border-gray-200">
-                <span className="text-xs font-bold text-gray-400 uppercase tracking-wider">
-                  {customerType === "designer" ? "Выбрать дизайнера:" : "Выбрать салон:"}
-                </span>
-                <select
-                  value={selectedSalonId}
-                  onChange={(e) => setSelectedSalonId(e.target.value)}
-                  className="px-3 py-1.5 bg-white border border-gray-200 rounded-lg text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500 min-w-[200px]"
+          <div className="pt-3 border-t border-gray-100 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="text-xs font-bold text-gray-500 uppercase tracking-wider">
+                Метод расчёта:
+              </span>
+              <div className="flex gap-1 p-1 bg-gray-100 rounded-xl">
+                {(["coefficients", "area", "sheet"] as const).map((m) => {
+                  const isPriority = defaultSummaryCalcMode === m;
+                  const isSelected = activeSummaryCalcMode === m;
+                  return (
+                    <button
+                      key={m}
+                      type="button"
+                      onClick={() => {
+                        if (setCalcModeOverride) {
+                          setCalcModeOverride(m === defaultSummaryCalcMode ? "" : m);
+                        }
+                      }}
+                      title={
+                        isPriority
+                          ? "Приоритетный метод по умолчанию (установлен в Наценках)"
+                          : "Временно применить этот метод для текущего расчёта"
+                      }
+                      className={cn(
+                        "px-3 py-1.5 rounded-lg text-xs font-bold transition-all flex items-center gap-1 cursor-pointer",
+                        isSelected
+                          ? "bg-white text-blue-600 shadow-sm"
+                          : "text-gray-500 hover:text-gray-700",
+                      )}
+                    >
+                      {isPriority && (
+                        <Star className="w-3 h-3 fill-amber-400 text-amber-500 shrink-0" />
+                      )}
+                      {m === "coefficients"
+                        ? "Коэффициенты"
+                        : m === "area"
+                          ? "За м²"
+                          : "За лист"}
+                    </button>
+                  );
+                })}
+              </div>
+              {calcModeOverride && calcModeOverride !== defaultSummaryCalcMode && setCalcModeOverride && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCalcModeOverride("");
+                    if (setAreaBasisOverride) setAreaBasisOverride("");
+                  }}
+                  className="text-[11px] font-bold text-amber-700 bg-amber-50 hover:bg-amber-100 border border-amber-200 px-2.5 py-1 rounded-lg cursor-pointer transition-colors"
                 >
-                  <option value="">
-                    {customerType === "designer" ? "Все дизайнеры (Стандарт)" : "Стандартные (салоны)"}
-                  </option>
-                  {(customerType === "designer"
-                    ? (salonsUsingMe.filter((s) => s.type === "Дизайнер").length > 0
-                        ? salonsUsingMe.filter((s) => s.type === "Дизайнер")
-                        : salonsUsingMe)
-                    : (salonsUsingMe.filter((s) => s.type !== "Дизайнер").length > 0
-                        ? salonsUsingMe.filter((s) => s.type !== "Дизайнер")
-                        : salonsUsingMe)
-                  ).map((partner) => {
-                    const isSpec = ownProductionConfig.specialConditionIds?.includes(partner.id);
-                    return (
-                      <option key={partner.id} value={partner.id}>
-                        {partner.name || "Без названия"}{isSpec ? " ★ (Спец условия)" : ""}
-                      </option>
-                    );
-                  })}
-                </select>
+                  Вернуть по умолчанию
+                </button>
+              )}
+            </div>
+
+            {activeSummaryCalcMode === "area" && (
+              <div className="flex items-center gap-1.5 bg-blue-50/70 p-1 rounded-lg border border-blue-100">
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAreaBasisOverride &&
+                    setAreaBasisOverride("material_volume")
+                  }
+                  className={cn(
+                    "px-2.5 py-1 rounded text-[11px] font-bold transition-all cursor-pointer",
+                    activeSummaryAreaBasis === "material_volume"
+                      ? "bg-blue-600 text-white shadow-xs"
+                      : "text-blue-700 hover:bg-blue-100/70",
+                  )}
+                >
+                  Объем материала
+                </button>
+                <button
+                  type="button"
+                  onClick={() =>
+                    setAreaBasisOverride &&
+                    setAreaBasisOverride("finished_parts")
+                  }
+                  className={cn(
+                    "px-2.5 py-1 rounded text-[11px] font-bold transition-all cursor-pointer",
+                    activeSummaryAreaBasis === "finished_parts"
+                      ? "bg-blue-600 text-white shadow-xs"
+                      : "text-blue-700 hover:bg-blue-100/70",
+                  )}
+                >
+                  м² готовых деталей
+                </button>
               </div>
             )}
+          </div>
         </div>
       )}
 
@@ -15117,7 +16414,7 @@ const SummaryView = ({
                     <option value="auto">Автоподбор ({activeSegment})</option>
                     {opts.map((opt) => (
                       <option key={opt.id} value={opt.id}>
-                        [{opt.segment || "—"}] {opt.name} ({opt.price} ₽)
+                        [{opt.segment || "—"}] {opt.name} ({Math.round(Number(opt.price || 0)).toLocaleString("ru-RU")} ₽)
                       </option>
                     ))}
                   </select>
@@ -15163,7 +16460,7 @@ const SummaryView = ({
                       </div>
                       {activeProduct && (
                         <div className="text-[10px] text-gray-500 mt-0.5">
-                          Сегмент: <span className="font-bold text-emerald-700">{activeProduct.segment || "—"}</span> | Цена: <span className="font-bold">{activeProduct.price} ₽</span>
+                          Сегмент: <span className="font-bold text-emerald-700">{activeProduct.segment || "—"}</span> | Цена: <span className="font-bold">{Math.round(Number(activeProduct.price || 0)).toLocaleString("ru-RU")} ₽</span>
                         </div>
                       )}
                     </div>
@@ -15216,7 +16513,7 @@ const SummaryView = ({
                         <option value="auto">Автоподбор ({activeSegment})</option>
                         {opts.map((opt) => (
                           <option key={opt.id} value={opt.id}>
-                            [{opt.segment || "—"}] {opt.name} ({opt.price} ₽)
+                            [{opt.segment || "—"}] {opt.name} ({Math.round(Number(opt.price || 0)).toLocaleString("ru-RU")} ₽)
                           </option>
                         ))}
                       </select>
@@ -15836,74 +17133,86 @@ const SummaryView = ({
                     </td>
                     <td className="px-2 sm:px-3 py-2 text-right text-sm font-medium whitespace-nowrap">
                       {row.type === "edge" ? (
-                        <div className="flex items-center justify-end gap-2">
-                          <input
-                            type="text"
-                            inputMode="decimal"
-                            value={
-                              edgePrices[row.priceKey || row.key!] !== undefined
-                                ? edgePrices[row.priceKey || row.key!]
-                                : row.rawPrice || 0
-                            }
-                            onFocus={(e) => e.target.select()}
-                            onChange={(e) => {
-                              const v = e.target.value.replace(",", ".");
-                              if (v === "" || /^\d*\.?\d*$/.test(v)) {
-                                setEdgePrices((prev) => ({
-                                  ...prev,
-                                  [row.priceKey || row.key!]:
-                                    v === "" ? 0 : parseFloat(v),
-                                }));
+                        <div className="flex flex-col items-end gap-1">
+                          <div className="flex items-center justify-end gap-2">
+                            <input
+                              type="text"
+                              inputMode="decimal"
+                              value={
+                                edgePrices[row.priceKey || row.key!] !== undefined
+                                  ? edgePrices[row.priceKey || row.key!]
+                                  : row.rawPrice || 0
                               }
-                            }}
-                            onBlur={async () => {
-                              const targetKey = row.priceKey || row.key!;
-                              const newPrice = edgePrices[targetKey] || row.rawPrice || 0;
-                              if (newPrice > 0) {
-                                const decor = row.decor || "Не указан";
-                                const rawThick = row.thickness || "0.4";
-                                const normThick = rawThick === "1" || rawThick === "1.0" ? "1.0" : rawThick === "2" || rawThick === "2.0" ? "2.0" : rawThick;
-                                const dAndTKey = `edgePrice_${decor}_${normThick}`;
-                                
-                                setEdgePrices((prev) => ({
-                                  ...prev,
-                                  [targetKey]: newPrice,
-                                  [dAndTKey]: newPrice,
-                                  ...(row.key ? { [row.key]: newPrice } : {}),
-                                }));
+                              onFocus={(e) => e.target.select()}
+                              onChange={(e) => {
+                                const v = e.target.value.replace(",", ".");
+                                if (v === "" || /^\d*\.?\d*$/.test(v)) {
+                                  setEdgePrices((prev) => ({
+                                    ...prev,
+                                    [row.priceKey || row.key!]:
+                                      v === "" ? 0 : parseFloat(v),
+                                  }));
+                                }
+                              }}
+                              onBlur={async () => {
+                                const targetKey = row.priceKey || row.key!;
+                                const newPrice = edgePrices[targetKey] || row.rawPrice || 0;
+                                if (newPrice > 0) {
+                                  const decor = row.decor || "Не указан";
+                                  const rawThick = row.thickness || "0.4";
+                                  const normThick = rawThick === "1" || rawThick === "1.0" ? "1.0" : rawThick === "2" || rawThick === "2.0" ? "2.0" : rawThick;
+                                  const dAndTKey = `edgePrice_${decor}_${normThick}`;
+                                  
+                                  setEdgePrices((prev) => ({
+                                    ...prev,
+                                    [targetKey]: newPrice,
+                                    [dAndTKey]: newPrice,
+                                    ...(row.key ? { [row.key]: newPrice } : {}),
+                                  }));
 
-                                const companyId = (auth.currentUser as any)?.companyId || auth.currentUser?.uid;
-                                if (companyId) {
-                                  await setDoc(
-                                    doc(db, "companies", companyId, "settings", "prices"),
-                                    { 
-                                      edgePrices: { 
-                                        ...edgePrices, 
-                                        [targetKey]: newPrice,
-                                        [dAndTKey]: newPrice,
-                                        ...(row.key ? { [row.key]: newPrice } : {}),
-                                      } 
-                                    },
-                                    { merge: true }
-                                  );
+                                  const companyId = (auth.currentUser as any)?.companyId || auth.currentUser?.uid;
+                                  if (companyId) {
+                                    await setDoc(
+                                      doc(db, "companies", companyId, "settings", "prices"),
+                                      { 
+                                        edgePrices: { 
+                                          ...edgePrices, 
+                                          [targetKey]: newPrice,
+                                          [dAndTKey]: newPrice,
+                                          ...(row.key ? { [row.key]: newPrice } : {}),
+                                        } 
+                                      },
+                                      { merge: true }
+                                    );
 
-                                  const boardBrand = sheetConfigs[row.key!]?.name || "Egger";
-                                  if (upsertEdgeToPriceList) {
-                                    await upsertEdgeToPriceList(decor, normThick, newPrice, boardBrand);
+                                    const boardBrand = sheetConfigs[row.key!]?.name || "Egger";
+                                    if (upsertEdgeToPriceList) {
+                                      await upsertEdgeToPriceList(decor, normThick, newPrice, boardBrand);
+                                    }
                                   }
                                 }
-                              }
-                            }}
-                            placeholder="0"
-                            disabled={!canEditCabinet}
-                            className={cn(
-                              "w-20 p-1 border rounded text-right text-sm outline-none text-gray-900",
-                              !canEditCabinet
-                                ? "bg-gray-100 border-gray-200 text-gray-500 cursor-not-allowed"
-                                : "border-gray-200 focus:ring-1 focus:ring-blue-500",
-                            )}
-                          />
-                          <span>₽</span>
+                              }}
+                              placeholder="0"
+                              disabled={!canEditCabinet}
+                              className={cn(
+                                "w-20 p-1 border rounded text-right text-sm outline-none text-gray-900",
+                                !canEditCabinet
+                                  ? "bg-gray-100 border-gray-200 text-gray-500 cursor-not-allowed"
+                                  : "border-gray-200 focus:ring-1 focus:ring-blue-500",
+                              )}
+                            />
+                            <span>₽</span>
+                          </div>
+                          {!isSalonOrDesigner && (row.materialMarkupPercent || 0) > 0 && (row.price || 0) > 0 && (
+                            <span className="text-[10px] text-indigo-600 font-semibold whitespace-nowrap">
+                              с нац. {row.materialMarkupPercent}%: {Math.round(row.price || 0).toLocaleString("ru-RU")} ₽
+                            </span>
+                          )}
+                          {(row.coef || 1) !== 1 && (row.price || 0) > 0 && (
+                            <span className="text-[10px] text-gray-500 font-medium whitespace-nowrap">
+                              ×{String(row.coef).replace(".", ",")}: {Math.round((row.price || 0) * (row.coef || 1)).toLocaleString("ru-RU")} ₽/м
+                            </span>
+                          )}
                         </div>
                       ) : row.type === "material" ? (
                         <div className="flex flex-col items-end gap-1">
@@ -15914,7 +17223,7 @@ const SummaryView = ({
                               value={
                                 prices[row.priceKey!] !== undefined
                                   ? prices[row.priceKey!]
-                                  : row.price || 0
+                                  : (row.basePurchasePrice ?? row.price ?? 0)
                               }
                               onFocus={(e) => e.target.select()}
                               onChange={(e) => {
@@ -15966,6 +17275,11 @@ const SummaryView = ({
                               </div>
                             )}
                           </div>
+                          {!isSalonOrDesigner && (row.materialMarkupPercent || 0) > 0 && (
+                            <span className="text-[10px] text-indigo-600 font-semibold whitespace-nowrap">
+                              с нац. {row.materialMarkupPercent}%: {Math.round(row.price || 0).toLocaleString("ru-RU")} ₽
+                            </span>
+                          )}
                         </div>
                       ) : row.isMergedFacadeSpec ? (
                         <span className="text-[11px] font-bold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-lg border border-indigo-100">
@@ -15998,7 +17312,31 @@ const SummaryView = ({
                         >
                           {row.isStandardEquipment ? (
                             <span className="text-xs text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded font-extrabold uppercase tracking-wide">Входит</span>
-                          ) : `${(row.total ?? 0).toLocaleString()} ₽`}
+                          ) : (
+                            <span className="inline-flex items-center justify-end gap-1.5">
+                              <span>{`${(row.total ?? 0).toLocaleString()} ₽`}</span>
+                              {row.isCustomOrderItem && row.customOrderItemRaw && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditCustomOrderModal(row.customOrderItemRaw)}
+                                    className="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer"
+                                    title="Редактировать заказную позицию (в т.ч. закупочную цену)"
+                                  >
+                                    <Edit2 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteCustomOrderItem(row.customOrderItemId)}
+                                    className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                    title="Удалить заказную позицию"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </span>
+                          )}
                         </span>
                       )}
                     </td>
@@ -16048,7 +17386,9 @@ const SummaryView = ({
                         const p = addedProducts.find(
                           (ap) => ap.id === row.key || ap.name === row.name,
                         );
-                        const cat = p ? p.category || "Прочее" : "Прочее";
+                        const cat = row.isCustomOrderItem
+                          ? (row.customCategoryName || "Заказные позиции")
+                          : (p ? p.category || "Прочее" : "Прочее");
                         if (!acc[cat]) acc[cat] = [];
                         acc[cat].push(row);
                         return acc;
@@ -16228,7 +17568,7 @@ const SummaryView = ({
                           )}
                         </td>
                         <td className="px-2 sm:px-3 py-2 text-right text-sm whitespace-nowrap">
-                          {row.type === "product" ? (
+                          {row.type === "product" && !row.isCustomOrderItem ? (
                             <div className="flex items-center justify-end gap-2">
                               <button
                                 onClick={() =>
@@ -16275,7 +17615,29 @@ const SummaryView = ({
                               )}
                             </div>
                           ) : (
-                            `${(row.total ?? 0).toLocaleString()} ₽`
+                            <span className="inline-flex items-center justify-end gap-1.5">
+                              <span>{`${(row.total ?? 0).toLocaleString()} ₽`}</span>
+                              {row.isCustomOrderItem && row.customOrderItemRaw && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openEditCustomOrderModal(row.customOrderItemRaw)}
+                                    className="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer"
+                                    title="Редактировать заказную позицию (в т.ч. закупочную цену)"
+                                  >
+                                    <Edit2 className="w-3.5 h-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteCustomOrderItem(row.customOrderItemId)}
+                                    className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                    title="Удалить заказную позицию"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                </>
+                              )}
+                            </span>
                           )}
                         </td>
                       </tr>
@@ -16526,17 +17888,29 @@ const SummaryView = ({
                         )}
                       </td>
                       <td className="px-3 sm:px-4 py-2 text-right font-bold text-green-600 whitespace-nowrap">
-                        {Math.round(row.displayTotal ?? row.total) !== Math.round(row.netPaid ?? row.total) ? (
-                          <div className="flex flex-col items-end">
-                            <span className="text-xs line-through text-gray-400 font-normal">{Math.round(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
-                            <span className="text-sm font-extrabold text-indigo-600">{Math.round(row.netPaid ?? row.total).toLocaleString()} ₽</span>
-                            {row.promoApplied && (
-                              <span className="text-[9px] text-white bg-indigo-600 px-1.5 py-0.5 rounded font-black uppercase tracking-wider mt-1">{row.promoApplied}</span>
-                            )}
-                          </div>
-                        ) : (
-                          `${(row.total ?? 0).toLocaleString()} ₽`
-                        )}
+                        <div className="flex items-center justify-end gap-2">
+                          {Math.round(row.displayTotal ?? row.total) !== Math.round(row.netPaid ?? row.total) ? (
+                            <div className="flex flex-col items-end">
+                              <span className="text-xs line-through text-gray-400 font-normal">{Math.round(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
+                              <span className="text-sm font-extrabold text-indigo-600">{Math.round(row.netPaid ?? row.total).toLocaleString()} ₽</span>
+                              {row.promoApplied && (
+                                <span className="text-[9px] text-white bg-indigo-600 px-1.5 py-0.5 rounded font-black uppercase tracking-wider mt-1">{row.promoApplied}</span>
+                              )}
+                            </div>
+                          ) : (
+                            <span>{`${(row.total ?? 0).toLocaleString()} ₽`}</span>
+                          )}
+                          {row.isAddedService && onRemoveService && (
+                            <button
+                              type="button"
+                              onClick={() => onRemoveService(row.serviceId, row.serviceIndex, row.name)}
+                              className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
+                              title="Удалить услугу"
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -16616,6 +17990,42 @@ const SummaryView = ({
             </tr>
           </tfoot>
         </table>
+      </div>
+
+      {/* Заказные позиции (сторонние поставщики) */}
+      <div className="bg-white rounded-2xl border border-indigo-100 shadow-sm p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="space-y-0.5">
+          <div className="flex items-center gap-2 font-bold text-gray-900 text-sm">
+            <Layers className="w-4 h-4 text-indigo-600" />
+            <span>Заказные позиции</span>
+            {customOrderItems.length > 0 && (
+              <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
+                {customOrderItems.length}
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-gray-500">
+            {customOrderCategories.length > 0
+              ? "Добавляйте позиции от сторонних поставщиков (закупочная цена видна только в окне редактирования)."
+              : "Сначала создайте категории заказных позиций в разделе «Настройки» → «Товары»."}
+          </p>
+        </div>
+        {setCustomOrderItems && (
+          <button
+            type="button"
+            disabled={customOrderCategories.length === 0}
+            onClick={openAddCustomOrderModal}
+            className={cn(
+              "inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all shrink-0",
+              customOrderCategories.length > 0
+                ? "bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm cursor-pointer"
+                : "bg-gray-100 text-gray-400 cursor-not-allowed",
+            )}
+          >
+            <Plus className="w-4 h-4" />
+            Добавить заказную позицию
+          </button>
+        )}
       </div>
 
         {finalTotal > 0 && (
@@ -16759,6 +18169,254 @@ const SummaryView = ({
           showAlert={showAlert}
           showConfirm={showConfirm}
         />
+      )}
+
+      {/* Modal: Add / Edit Custom Order Item (purchase price visible ONLY inside this modal) */}
+      {customOrderModalOpen && editingCustomOrderItem && (
+        <div
+          className="fixed inset-0 z-[120] bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => {
+            setCustomOrderModalOpen(false);
+            setEditingCustomOrderItem(null);
+          }}
+        >
+          <div
+            className="bg-white rounded-3xl p-6 max-w-lg w-full shadow-2xl border border-gray-100 space-y-4 max-h-[90vh] overflow-y-auto"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b border-gray-100 pb-3">
+              <h3 className="font-bold text-gray-900 text-base flex items-center gap-2">
+                <Layers className="w-5 h-5 text-indigo-600" />
+                {editingCustomOrderItem.id ? "Редактировать заказную позицию" : "Новая заказная позиция"}
+              </h3>
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomOrderModalOpen(false);
+                  setEditingCustomOrderItem(null);
+                }}
+                className="p-1 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-full cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="space-y-3.5 text-sm">
+              <div>
+                <label className="block text-xs font-bold text-gray-600 mb-1">
+                  Категория *
+                </label>
+                <select
+                  value={editingCustomOrderItem.categoryId}
+                  onChange={(e) =>
+                    setEditingCustomOrderItem((prev) =>
+                      prev ? { ...prev, categoryId: e.target.value } : prev,
+                    )
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-gray-200 bg-white text-gray-900 font-medium outline-none focus:ring-2 focus:ring-indigo-500"
+                >
+                  {customOrderCategories.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}{c.supplierName ? ` (${c.supplierName})` : ""}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-600 mb-1.5">
+                  Размещение в расчёте
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingCustomOrderItem((prev) =>
+                        prev ? { ...prev, includeInProduct: true } : prev,
+                      )
+                    }
+                    className={cn(
+                      "px-3 py-2.5 rounded-xl border text-xs font-bold text-left transition-all cursor-pointer",
+                      editingCustomOrderItem.includeInProduct
+                        ? "bg-indigo-50 border-indigo-500 text-indigo-800"
+                        : "bg-gray-50 border-gray-200 text-gray-600 hover:bg-gray-100",
+                    )}
+                  >
+                    Входит в состав изделия
+                    <span className="block text-[10px] font-normal text-gray-500 mt-0.5">
+                      Перенесётся в блок изделия / материалов
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingCustomOrderItem((prev) =>
+                        prev ? { ...prev, includeInProduct: false } : prev,
+                      )
+                    }
+                    className={cn(
+                      "px-3 py-2.5 rounded-xl border text-xs font-bold text-left transition-all cursor-pointer",
+                      !editingCustomOrderItem.includeInProduct
+                        ? "bg-indigo-50 border-indigo-500 text-indigo-800"
+                        : "bg-gray-50 border-gray-200 text-gray-600 hover:bg-gray-100",
+                    )}
+                  >
+                    Оставить в списке товаров
+                    <span className="block text-[10px] font-normal text-gray-500 mt-0.5">
+                      Отобразится в списке фурнитуры и товаров
+                    </span>
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-bold text-gray-600 mb-1">
+                  Наименование *
+                </label>
+                <input
+                  type="text"
+                  value={editingCustomOrderItem.name}
+                  onChange={(e) =>
+                    setEditingCustomOrderItem((prev) =>
+                      prev ? { ...prev, name: e.target.value } : prev,
+                    )
+                  }
+                  placeholder="Например: Дверь-купе профиль шампань 2400×900"
+                  className="w-full px-3 py-2 rounded-xl border border-gray-200 text-gray-900 outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+
+              <div className="grid grid-cols-3 gap-3">
+                <div className="col-span-1">
+                  <label className="block text-xs font-bold text-gray-600 mb-1">
+                    Закупка (₽)
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={editingCustomOrderItem.purchasePrice}
+                    onChange={(e) =>
+                      setEditingCustomOrderItem((prev) =>
+                        prev
+                          ? { ...prev, purchasePrice: e.target.value.replace(/[^0-9.,]/g, "") }
+                          : prev,
+                      )
+                    }
+                    placeholder="0"
+                    className="w-full px-3 py-2 rounded-xl border border-amber-300 bg-amber-50/40 font-bold text-gray-900 outline-none focus:ring-2 focus:ring-amber-400"
+                  />
+                  <span className="block text-[9px] text-amber-700 mt-0.5 font-medium">
+                    Видна только в этом окне
+                  </span>
+                </div>
+                <div className="col-span-1">
+                  <label className="block text-xs font-bold text-gray-600 mb-1">
+                    Кол-во
+                  </label>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    value={editingCustomOrderItem.quantity}
+                    onChange={(e) =>
+                      setEditingCustomOrderItem((prev) =>
+                        prev
+                          ? { ...prev, quantity: e.target.value.replace(/[^0-9.,]/g, "") }
+                          : prev,
+                      )
+                    }
+                    placeholder="1"
+                    className="w-full px-3 py-2 rounded-xl border border-gray-200 font-bold text-gray-900 outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+                <div className="col-span-1">
+                  <label className="block text-xs font-bold text-gray-600 mb-1">
+                    Ед. изм.
+                  </label>
+                  <select
+                    value={editingCustomOrderItem.unit}
+                    onChange={(e) =>
+                      setEditingCustomOrderItem((prev) =>
+                        prev ? { ...prev, unit: e.target.value } : prev,
+                      )
+                    }
+                    className="w-full px-3 py-2 rounded-xl border border-gray-200 bg-white text-gray-900 outline-none focus:ring-2 focus:ring-indigo-500"
+                  >
+                    <option value="шт">шт</option>
+                    <option value="м²">м²</option>
+                    <option value="м.п.">м.п.</option>
+                    <option value="компл.">компл.</option>
+                    <option value="лист">лист</option>
+                    <option value="кг">кг</option>
+                  </select>
+                </div>
+              </div>
+
+              {(() => {
+                const selCat = customOrderCategories.find((c) => c.id === editingCustomOrderItem.categoryId);
+                const cCoeff = resolveCustomCategoryCoeff(editingCustomOrderItem.categoryId, selCat?.name || "");
+                const pVal = parseFloat(String(editingCustomOrderItem.purchasePrice).replace(",", ".")) || 0;
+                const qVal = parseFloat(String(editingCustomOrderItem.quantity).replace(",", ".")) || 1;
+                const saleUnit = Math.round(pVal * cCoeff);
+                const saleTotal = Math.round(saleUnit * qVal);
+                return (
+                  <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-100 flex items-center justify-between text-xs">
+                    <div>
+                      <div className="text-gray-600">
+                        Коэффициент наценки: <strong className="text-indigo-800">×{cCoeff}</strong>
+                      </div>
+                      <div className="text-[11px] text-gray-500 mt-0.5">
+                        Цена за ед.: <strong>{saleUnit.toLocaleString("ru-RU")} ₽</strong>
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[10px] text-indigo-700 font-bold uppercase">Итого клиенту</div>
+                      <div className="text-lg font-black text-indigo-700">
+                        {saleTotal.toLocaleString("ru-RU")} ₽
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <div>
+                <label className="block text-xs font-bold text-gray-600 mb-1">
+                  Примечание
+                </label>
+                <textarea
+                  rows={2}
+                  value={editingCustomOrderItem.note}
+                  onChange={(e) =>
+                    setEditingCustomOrderItem((prev) =>
+                      prev ? { ...prev, note: e.target.value } : prev,
+                    )
+                  }
+                  placeholder="Комментарий, размеры, особенности..."
+                  className="w-full px-3 py-2 rounded-xl border border-gray-200 text-gray-900 outline-none focus:ring-2 focus:ring-indigo-500 resize-none text-xs"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-3 border-t border-gray-100">
+              <button
+                type="button"
+                onClick={() => {
+                  setCustomOrderModalOpen(false);
+                  setEditingCustomOrderItem(null);
+                }}
+                className="px-4 py-2 rounded-xl border border-gray-200 text-gray-600 hover:bg-gray-50 text-xs font-bold cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                onClick={handleSaveCustomOrderItemModal}
+                className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer shadow-sm"
+              >
+                {editingCustomOrderItem.id ? "Сохранить изменения" : "Добавить в расчёт"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
@@ -18532,6 +20190,9 @@ const SettingsView = ({
       creatorIds: Array.isArray(companyData?.productCatalogConfig?.creatorIds)
         ? companyData.productCatalogConfig.creatorIds
         : [],
+      customOrderCategories: (Array.isArray(companyData?.productCatalogConfig?.customOrderCategories)
+        ? companyData.productCatalogConfig.customOrderCategories
+        : []) as CustomOrderCategory[],
     }),
     [companyData?.productCatalogConfig],
   );
@@ -18540,8 +20201,190 @@ const SettingsView = ({
     updater: (prev: typeof productCatalogConfig) => typeof productCatalogConfig,
   ) => {
     const nextConfig = updater(productCatalogConfig);
-    setCompanyData((prev: any) => ({ ...prev, productCatalogConfig: nextConfig }));
+    setCompanyData((prev: any) => ({ ...(prev || {}), productCatalogConfig: nextConfig }));
     onSaveSettings(true, { productCatalogConfig: nextConfig });
+  };
+
+  const [newCustomOrderCat, setNewCustomOrderCat] = useState<{
+    id?: string;
+    name: string;
+    supplierName: string;
+    coefficient: string;
+    specialSalaryConditions: boolean;
+  }>({
+    name: "",
+    supplierName: "",
+    coefficient: "1.3",
+    specialSalaryConditions: false,
+  });
+  const [specialSalaryNoticeCatName, setSpecialSalaryNoticeCatName] = useState<string | null>(null);
+  const [isCustomOrderSupplierOpen, setIsCustomOrderSupplierOpen] = useState(false);
+  const customOrderSupplierRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const handleOutsideClick = (e: MouseEvent) => {
+      if (
+        customOrderSupplierRef.current &&
+        !customOrderSupplierRef.current.contains(e.target as Node)
+      ) {
+        setIsCustomOrderSupplierOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    return () => document.removeEventListener("mousedown", handleOutsideClick);
+  }, []);
+
+  const handleSaveCustomOrderCategory = async () => {
+    const trimmedName = newCustomOrderCat.name.trim();
+    if (!trimmedName) {
+      if (showAlert) showAlert("Ошибка", "Укажите название категории заказных позиций");
+      return;
+    }
+    const parsedCoeff = parseFloat(String(newCustomOrderCat.coefficient).replace(",", "."));
+    const coeff = !isNaN(parsedCoeff) && parsedCoeff > 0 ? parsedCoeff : 1.3;
+    const trimmedSupplier = newCustomOrderCat.supplierName.trim();
+
+    let resolvedSupplierId = "";
+    if (trimmedSupplier) {
+      const existingSup = (suppliers || []).find(
+        (s) => s.name.trim().toLowerCase() === trimmedSupplier.toLowerCase(),
+      );
+      if (existingSup) {
+        resolvedSupplierId = existingSup.id;
+        if (
+          Array.isArray(existingSup.categories) &&
+          !existingSup.categories.includes(trimmedName) &&
+          companyData?.id
+        ) {
+          try {
+            const updatedSup = {
+              ...existingSup,
+              categories: [...existingSup.categories, trimmedName],
+            };
+            await setDoc(
+              doc(db, "companies", companyData.id, "suppliers", existingSup.id),
+              updatedSup,
+            );
+          } catch (err) {
+            console.warn("Could not update supplier categories:", err);
+          }
+        }
+      } else if (companyData?.id) {
+        const newSup: Supplier = {
+          id: `sup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+          name: trimmedSupplier,
+          categories: [trimmedName],
+        };
+        resolvedSupplierId = newSup.id;
+        try {
+          await setDoc(
+            doc(db, "companies", companyData.id, "suppliers", newSup.id),
+            newSup,
+          );
+          if (setSuppliers) {
+            setSuppliers((prev) =>
+              prev.some((s) => s.id === newSup.id) ? prev : [...prev, newSup],
+            );
+          }
+        } catch (err) {
+          console.error("Error auto-creating supplier:", err);
+        }
+      }
+    }
+
+    const catEntry: CustomOrderCategory = {
+      id: newCustomOrderCat.id || `coc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: trimmedName,
+      supplierId: resolvedSupplierId || undefined,
+      supplierName: trimmedSupplier || undefined,
+      coefficient: coeff,
+      specialSalaryConditions: Boolean(newCustomOrderCat.specialSalaryConditions),
+      createdAt: new Date().toISOString(),
+    };
+
+    const existingCats = productCatalogConfig.customOrderCategories || [];
+    const idx = existingCats.findIndex((c) => c.id === catEntry.id);
+    const nextList =
+      idx >= 0
+        ? existingCats.map((c, i) => (i === idx ? catEntry : c))
+        : [...existingCats, catEntry];
+    const nextCatalogConfig = {
+      ...productCatalogConfig,
+      customOrderCategories: nextList,
+    };
+
+    // Update companyData immediately for UI
+    setCompanyData((prev: any) => ({ ...(prev || {}), productCatalogConfig: nextCatalogConfig }));
+
+    // Seed initial markup coefficient into Retail/Designer/StandardSalon if absent
+    let coeffChanged = false;
+    const nextRetailProducts = { ...(coefficients?.retail?.products || {}) };
+    const nextDesignerProducts = { ...(coefficients?.designer?.products || {}) };
+    if (nextRetailProducts[trimmedName] === undefined) {
+      nextRetailProducts[trimmedName] = coeff;
+      coeffChanged = true;
+    }
+    if (nextDesignerProducts[trimmedName] === undefined) {
+      nextDesignerProducts[trimmedName] = coeff;
+      coeffChanged = true;
+    }
+    const nextCoeffs = coeffChanged
+      ? {
+          ...coefficients,
+          retail: { ...(coefficients?.retail || {}), products: nextRetailProducts },
+          designer: { ...(coefficients?.designer || {}), products: nextDesignerProducts },
+        }
+      : coefficients;
+    if (coeffChanged) {
+      setCoefficients(nextCoeffs);
+    }
+
+    const catKey = `cat_${trimmedName}`;
+    const needStdCoeffUpdate = ownProductionConfig.standardCoefficients?.[catKey] === undefined;
+    const nextOwnConfig = needStdCoeffUpdate
+      ? {
+          ...ownProductionConfig,
+          standardCoefficients: {
+            ...(ownProductionConfig.standardCoefficients || {}),
+            [catKey]: coeff,
+          },
+        }
+      : ownProductionConfig;
+    if (needStdCoeffUpdate) {
+      setOwnProductionConfig(nextOwnConfig);
+    }
+
+    // Perform a single atomic save so concurrent saves cannot overwrite productCatalogConfig
+    await onSaveSettings(true, {
+      productCatalogConfig: nextCatalogConfig,
+      ...(coeffChanged ? { coefficients: nextCoeffs } : {}),
+      ...(needStdCoeffUpdate ? { ownProductionConfig: nextOwnConfig } : {}),
+      ...(coeffChanged || needStdCoeffUpdate ? { explicitCoefficientsSave: true } : {}),
+    });
+
+    if (catEntry.specialSalaryConditions) {
+      setSpecialSalaryNoticeCatName(trimmedName);
+      if (showAlert) {
+        showAlert(
+          "Особые условия ЗП менеджера",
+          `Для категории «${trimmedName}» включены особые условия ЗП. Перейдите в раздел «Зарплата менеджеров» → «Схема премирования», чтобы задать процент или фиксированный бонус.`,
+        );
+      }
+    }
+
+    setNewCustomOrderCat({
+      name: "",
+      supplierName: "",
+      coefficient: "1.3",
+      specialSalaryConditions: false,
+    });
+  };
+
+  const handleDeleteCustomOrderCategory = (catId: string) => {
+    updateProductCatalogConfig((prev) => ({
+      ...prev,
+      customOrderCategories: (prev.customOrderCategories || []).filter((c) => c.id !== catId),
+    }));
   };
 
   const toggleProductPermissionEmployee = (
@@ -18762,7 +20605,12 @@ const SettingsView = ({
     { id: "facadeCustom", label: "Фасад (заказной)" },
     { id: "hardware", label: "Фурнитура" },
     { id: "fasteners", label: "Метизы" },
-    ...productCategories.filter((cat) => cat !== "Метизы" && cat !== "Крепеж").map((cat) => ({ id: `cat_${cat}`, label: cat })),
+    ...Array.from(
+      new Set([
+        ...productCategories.filter((cat) => cat !== "Метизы" && cat !== "Крепеж"),
+        ...(productCatalogConfig.customOrderCategories || []).map((c) => c.name).filter(Boolean),
+      ]),
+    ).map((cat) => ({ id: `cat_${cat}`, label: cat })),
   ];
 
   const getBrandsForCategory = (catId: string) => {
@@ -19572,6 +21420,334 @@ const SettingsView = ({
                 )}
               </div>
             </section>
+
+            {/* 3. Заказные позиции (категории) */}
+            <section className="rounded-2xl border border-gray-200 bg-white overflow-hidden">
+              <div className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-gray-100 bg-gray-50/60">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <Layers className="w-4 h-4 text-indigo-600 shrink-0" />
+                    <h4 className="text-base font-bold text-gray-900">
+                      Заказные позиции (категории)
+                    </h4>
+                  </div>
+                  <p className="text-xs text-gray-500 max-w-2xl leading-relaxed">
+                    Создайте категории для заказных товаров сторонних поставщиков (например, двери-купе, стекло, столешницы из искусственного камня). Они появятся в «Итоговом расчёте» и в таблице «Наценки». Если ввести нового поставщика, он автоматически сохранится в разделе «Поставщики».
+                  </p>
+                </div>
+              </div>
+
+              <div className="p-5 space-y-5">
+                {specialSalaryNoticeCatName && (
+                  <div className="p-4 rounded-xl border border-amber-300 bg-amber-50 flex flex-col sm:flex-row sm:items-center justify-between gap-3 animate-in fade-in">
+                    <div className="flex items-start gap-2.5 text-xs text-amber-900">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <div>
+                        <div className="font-bold">
+                          Настройте заработную плату по особым условиям
+                        </div>
+                        <p className="mt-0.5">
+                          Для категории «<strong>{specialSalaryNoticeCatName}</strong>» включены особые условия ЗП менеджера. Укажите процент или фиксированный бонус в разделе «Зарплата менеджеров» → «Схема премирования».
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSpecialSalaryNoticeCatName(null)}
+                      className="text-amber-700 hover:text-amber-900 text-xs font-bold px-2.5 py-1 rounded-lg hover:bg-amber-100 shrink-0 cursor-pointer"
+                    >
+                      Понятно
+                    </button>
+                  </div>
+                )}
+
+                <div className="p-4 rounded-xl border border-gray-200 bg-gray-50/70 space-y-3">
+                  <div className="text-xs font-bold text-gray-700 uppercase tracking-wider">
+                    {newCustomOrderCat.id ? "Редактирование категории" : "Добавить категорию"}
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                    <div className="md:col-span-4">
+                      <label className="block text-[11px] font-bold text-gray-600 mb-1">
+                        Название категории *
+                      </label>
+                      <input
+                        type="text"
+                        value={newCustomOrderCat.name}
+                        onChange={(e) =>
+                          setNewCustomOrderCat((prev) => ({ ...prev, name: e.target.value }))
+                        }
+                        placeholder="Например: Двери-купе"
+                        className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-sm text-gray-900 outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+                    <div className="md:col-span-4 relative" ref={customOrderSupplierRef}>
+                      <label className="block text-[11px] font-bold text-gray-600 mb-1">
+                        Поставщик (выбор или новый)
+                      </label>
+                      <div className="relative">
+                        <input
+                          type="text"
+                          value={newCustomOrderCat.supplierName}
+                          onFocus={() => setIsCustomOrderSupplierOpen(true)}
+                          onChange={(e) => {
+                            setNewCustomOrderCat((prev) => ({ ...prev, supplierName: e.target.value }));
+                            setIsCustomOrderSupplierOpen(true);
+                          }}
+                          placeholder="Выберите или введите нового..."
+                          className="w-full pl-3 pr-14 py-2 bg-white border border-gray-200 rounded-xl text-sm text-gray-900 outline-none focus:ring-2 focus:ring-blue-500 transition-all"
+                        />
+                        <div className="absolute right-2 top-1/2 -translate-y-1/2 flex items-center gap-0.5">
+                          {newCustomOrderCat.supplierName && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setNewCustomOrderCat((prev) => ({ ...prev, supplierName: "" }));
+                                setIsCustomOrderSupplierOpen(true);
+                              }}
+                              className="p-1 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
+                              title="Очистить"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setIsCustomOrderSupplierOpen((prev) => !prev)}
+                            className="p-1 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded-lg transition-colors cursor-pointer"
+                            title="Список поставщиков"
+                          >
+                            <ChevronDown
+                              className={cn(
+                                "w-4 h-4 transition-transform duration-150",
+                                isCustomOrderSupplierOpen && "rotate-180 text-blue-600",
+                              )}
+                            />
+                          </button>
+                        </div>
+                      </div>
+
+                      {isCustomOrderSupplierOpen && (
+                        <div className="absolute left-0 right-0 top-full mt-1.5 z-40 bg-white border border-gray-200 rounded-2xl shadow-xl overflow-hidden animate-in fade-in slide-in-from-top-1 duration-150">
+                          <div className="max-h-56 overflow-y-auto divide-y divide-gray-100 p-1.5">
+                            {(() => {
+                              const query = newCustomOrderCat.supplierName.trim().toLowerCase();
+                              const filtered = (suppliers || []).filter(
+                                (s) =>
+                                  !query ||
+                                  s.name.toLowerCase().includes(query) ||
+                                  (Array.isArray(s.categories) &&
+                                    s.categories.some((c) => c.toLowerCase().includes(query))),
+                              );
+                              const exactMatch = (suppliers || []).some(
+                                (s) => s.name.trim().toLowerCase() === query,
+                              );
+
+                              return (
+                                <>
+                                  {query && !exactMatch && (
+                                    <button
+                                      type="button"
+                                      onClick={() => setIsCustomOrderSupplierOpen(false)}
+                                      className="w-full px-3 py-2 text-left rounded-xl bg-blue-50/80 hover:bg-blue-100/80 text-blue-700 transition-colors flex items-center justify-between gap-2 cursor-pointer mb-1"
+                                    >
+                                      <span className="text-xs font-bold truncate">
+                                        + Создать поставщика «{newCustomOrderCat.supplierName.trim()}»
+                                      </span>
+                                      <span className="text-[10px] font-bold bg-blue-600 text-white px-2 py-0.5 rounded-md shrink-0">
+                                        Новый
+                                      </span>
+                                    </button>
+                                  )}
+
+                                  {filtered.length === 0 ? (
+                                    <div className="px-3 py-4 text-center text-xs text-gray-400">
+                                      {query
+                                        ? "Совпадений нет — нажмите «+ Добавить», чтобы создать нового поставщика"
+                                        : "Поставщики ещё не добавлены. Введите название нового поставщика."}
+                                    </div>
+                                  ) : (
+                                    filtered.map((s) => {
+                                      const isSelected =
+                                        s.name.trim().toLowerCase() === query;
+                                      return (
+                                        <button
+                                          key={s.id}
+                                          type="button"
+                                          onClick={() => {
+                                            setNewCustomOrderCat((prev) => ({
+                                              ...prev,
+                                              supplierName: s.name,
+                                            }));
+                                            setIsCustomOrderSupplierOpen(false);
+                                          }}
+                                          className={cn(
+                                            "w-full px-3 py-2 text-left rounded-xl transition-colors flex items-center justify-between gap-2 cursor-pointer",
+                                            isSelected
+                                              ? "bg-blue-50 text-blue-800"
+                                              : "hover:bg-gray-50 text-gray-800",
+                                          )}
+                                        >
+                                          <div className="min-w-0">
+                                            <div className="text-xs font-bold truncate">
+                                              {s.name}
+                                            </div>
+                                            {Array.isArray(s.categories) && s.categories.length > 0 && (
+                                              <div className="text-[10px] text-gray-400 truncate mt-0.5">
+                                                {s.categories.slice(0, 3).join(", ")}
+                                                {s.categories.length > 3
+                                                  ? ` +${s.categories.length - 3}`
+                                                  : ""}
+                                              </div>
+                                            )}
+                                          </div>
+                                          {isSelected && (
+                                            <Check className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                                          )}
+                                        </button>
+                                      );
+                                    })
+                                  )}
+                                </>
+                              );
+                            })()}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block text-[11px] font-bold text-gray-600 mb-1">
+                        Коэф. наценки
+                      </label>
+                      <input
+                        type="text"
+                        inputMode="decimal"
+                        value={newCustomOrderCat.coefficient}
+                        onChange={(e) =>
+                          setNewCustomOrderCat((prev) => ({
+                            ...prev,
+                            coefficient: e.target.value.replace(/[^0-9.,]/g, ""),
+                          }))
+                        }
+                        placeholder="1.3"
+                        className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-sm font-bold text-gray-900 text-center outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                    </div>
+                    <div className="md:col-span-2 flex gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleSaveCustomOrderCategory}
+                        className="flex-1 px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        {newCustomOrderCat.id ? "Сохранить" : "+ Добавить"}
+                      </button>
+                      {newCustomOrderCat.id && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setNewCustomOrderCat({
+                              name: "",
+                              supplierName: "",
+                              coefficient: "1.3",
+                              specialSalaryConditions: false,
+                            })
+                          }
+                          className="px-2.5 py-2 bg-white border border-gray-200 text-gray-500 hover:text-gray-700 rounded-xl text-xs font-bold cursor-pointer"
+                          title="Отмена"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <label className="inline-flex items-center gap-2 cursor-pointer pt-1 select-none">
+                    <input
+                      type="checkbox"
+                      checked={newCustomOrderCat.specialSalaryConditions}
+                      onChange={(e) =>
+                        setNewCustomOrderCat((prev) => ({
+                          ...prev,
+                          specialSalaryConditions: e.target.checked,
+                        }))
+                      }
+                      className="w-4 h-4 rounded border-gray-300 text-amber-500 focus:ring-amber-500"
+                    />
+                    <span className="text-xs font-bold text-gray-700">
+                      Особые условия ЗП менеджера (отдельная ставка в схеме премирования)
+                    </span>
+                  </label>
+                </div>
+
+                {(productCatalogConfig.customOrderCategories || []).length === 0 ? (
+                  <div className="py-8 px-4 text-center border border-dashed border-gray-200 rounded-xl text-xs text-gray-500">
+                    Категории заказных позиций пока не добавлены. Создайте первую категорию выше.
+                  </div>
+                ) : (
+                  <div className="overflow-x-auto border border-gray-200 rounded-xl">
+                    <table className="w-full text-xs text-left">
+                      <thead className="bg-gray-50 border-b border-gray-200 text-gray-500 font-bold uppercase tracking-wider text-[10px]">
+                        <tr>
+                          <th className="py-2.5 px-3">Категория</th>
+                          <th className="py-2.5 px-3">Поставщик</th>
+                          <th className="py-2.5 px-3 text-center">Коэффициент</th>
+                          <th className="py-2.5 px-3 text-center">ЗП менеджера</th>
+                          <th className="py-2.5 px-3 text-right">Действия</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-100">
+                        {(productCatalogConfig.customOrderCategories || []).map((cat) => (
+                          <tr key={cat.id} className="hover:bg-gray-50/70">
+                            <td className="py-2.5 px-3 font-bold text-gray-900">
+                              {cat.name}
+                            </td>
+                            <td className="py-2.5 px-3 text-gray-600">
+                              {cat.supplierName || <span className="text-gray-400 italic">Не указан</span>}
+                            </td>
+                            <td className="py-2.5 px-3 text-center font-bold text-blue-700">
+                              ×{cat.coefficient}
+                            </td>
+                            <td className="py-2.5 px-3 text-center">
+                              {cat.specialSalaryConditions ? (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 font-bold text-[10px]">
+                                  Особые условия
+                                </span>
+                              ) : (
+                                <span className="text-gray-400">Обычные</span>
+                              )}
+                            </td>
+                            <td className="py-2.5 px-3 text-right whitespace-nowrap">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setNewCustomOrderCat({
+                                    id: cat.id,
+                                    name: cat.name,
+                                    supplierName: cat.supplierName || "",
+                                    coefficient: String(cat.coefficient),
+                                    specialSalaryConditions: Boolean(cat.specialSalaryConditions),
+                                  })
+                                }
+                                className="p-1.5 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer mr-1"
+                                title="Редактировать"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCustomOrderCategory(cat.id)}
+                                className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
+                                title="Удалить"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </section>
           </div>
         )}
 
@@ -19868,6 +22044,24 @@ const SettingsView = ({
                   <div>
                     <span className="font-bold text-gray-700 text-xs block">Отображать количество ЛДСП, кромки, ХДФ и др. в спецификации заказчика</span>
                     <span className="text-[10px] text-gray-400">Показывает площади м², погонные метры и штуки (иначе — выводятся только названия и декоры)</span>
+                  </div>
+                </label>
+
+                <label className="flex items-center gap-3 p-4 bg-white hover:bg-gray-50 rounded-2xl cursor-pointer transition-all border border-gray-100">
+                  <input
+                    type="checkbox"
+                    checked={specificationConfig?.showHardwarePrices ?? false}
+                    onChange={(e) => {
+                      setSpecificationConfig((prev: any) => ({
+                        ...prev,
+                        showHardwarePrices: e.target.checked,
+                      }));
+                    }}
+                    className="w-5 h-5 rounded text-blue-600 border-gray-305 focus:ring-blue-500"
+                  />
+                  <div>
+                    <span className="font-bold text-gray-700 text-xs block">Отображать цены на фурнитуру в коммерческом предложении</span>
+                    <span className="text-[10px] text-gray-400">Выводит стоимость каждой позиции фурнитуры и комплектующих в КП (иначе — только состав и количество)</span>
                   </div>
                 </label>
               </div>
@@ -20442,6 +22636,76 @@ const SettingsView = ({
                       });
                     };
 
+                    const getClientPriority = (
+                      type: "retail" | "salon" | "designer",
+                    ): "coefficients" | "area" | "sheet" | undefined =>
+                      ownProductionConfig.priorityCalcModes?.[type] ||
+                      ownProductionConfig.clientCalcModes?.[type];
+
+                    const setClientPriority = (
+                      type: "retail" | "salon" | "designer",
+                      mode: "coefficients" | "area" | "sheet",
+                    ) => {
+                      setOwnProductionConfig((prev) => {
+                        const updated = {
+                          ...prev,
+                          clientCalcModesEnabled: true,
+                          clientCalcModes: {
+                            ...(prev.clientCalcModes || {
+                              retail: calcMode,
+                              salon: calcMode,
+                              designer: calcMode,
+                            }),
+                            [type]: mode,
+                          },
+                          priorityCalcModes: {
+                            ...(prev.priorityCalcModes || {}),
+                            [type]: mode,
+                          },
+                        };
+                        onSaveSettings(true, { ownProductionConfig: updated });
+                        return updated;
+                      });
+                    };
+
+                    const getPartnerPriority = (
+                      partnerId: string,
+                    ): "coefficients" | "area" | "sheet" | undefined =>
+                      ownProductionConfig.priorityCalcModes?.custom?.[partnerId] ||
+                      ownProductionConfig.clientCalcModes?.custom?.[partnerId];
+
+                    const setPartnerPriority = (
+                      partnerId: string,
+                      mode: "coefficients" | "area" | "sheet",
+                    ) => {
+                      setOwnProductionConfig((prev) => {
+                        const updated = {
+                          ...prev,
+                          clientCalcModesEnabled: true,
+                          clientCalcModes: {
+                            ...(prev.clientCalcModes || {
+                              retail: calcMode,
+                              salon: calcMode,
+                              designer: calcMode,
+                            }),
+                            custom: {
+                              ...(prev.clientCalcModes?.custom || {}),
+                              [partnerId]: mode,
+                            },
+                          },
+                          priorityCalcModes: {
+                            ...(prev.priorityCalcModes || {}),
+                            custom: {
+                              ...(prev.priorityCalcModes?.custom || {}),
+                              [partnerId]: mode,
+                            },
+                          },
+                        };
+                        onSaveSettings(true, { ownProductionConfig: updated });
+                        return updated;
+                      });
+                    };
+
                     return (
                       <div className="pt-2 border-t border-gray-200 space-y-4">
                         {/* 1. РОЗНИЧНЫЕ КЛИЕНТЫ */}
@@ -20454,25 +22718,37 @@ const SettingsView = ({
                               </span>
                             </div>
                             <div className="flex gap-1 bg-gray-100 p-1 rounded-md">
-                              {(["coefficients", "area", "sheet"] as const).map((m) => (
-                                <button
-                                  key={m}
-                                  type="button"
-                                  onClick={() => updateClientMode("retail", m)}
-                                  className={cn(
-                                    "px-2.5 py-1 text-[11px] font-bold rounded transition-all",
-                                    retailMode === m
-                                      ? "bg-white text-blue-600 shadow-xs"
-                                      : "text-gray-500 hover:text-gray-700",
-                                  )}
-                                >
-                                  {m === "coefficients"
-                                    ? "Коэффициенты"
-                                    : m === "area"
-                                      ? "За м²"
-                                      : "За лист"}
-                                </button>
-                              ))}
+                              {(["coefficients", "area", "sheet"] as const).map((m) => {
+                                const isStar = (getClientPriority("retail") || retailMode) === m;
+                                return (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() => setClientPriority("retail", m)}
+                                    title={isStar ? "Приоритетный метод по умолчанию" : "Сделать приоритетным по умолчанию"}
+                                    className={cn(
+                                      "px-2.5 py-1 text-[11px] font-bold rounded transition-all flex items-center gap-1 cursor-pointer",
+                                      retailMode === m
+                                        ? "bg-white text-blue-600 shadow-xs"
+                                        : "text-gray-500 hover:text-gray-700",
+                                    )}
+                                  >
+                                    <Star
+                                      className={cn(
+                                        "w-3 h-3 shrink-0",
+                                        isStar
+                                          ? "fill-amber-400 text-amber-500"
+                                          : "text-gray-300",
+                                      )}
+                                    />
+                                    {m === "coefficients"
+                                      ? "Коэффициенты"
+                                      : m === "area"
+                                        ? "За м²"
+                                        : "За лист"}
+                                  </button>
+                                );
+                              })}
                             </div>
                           </div>
 
@@ -20526,25 +22802,37 @@ const SettingsView = ({
                               </div>
                             </div>
                             <div className="flex gap-1 bg-gray-100 p-1 rounded-md">
-                              {(["coefficients", "area", "sheet"] as const).map((m) => (
-                                <button
-                                  key={m}
-                                  type="button"
-                                  onClick={() => updateClientMode("salon", m)}
-                                  className={cn(
-                                    "px-2.5 py-1 text-[11px] font-bold rounded transition-all",
-                                    salonMode === m
-                                      ? "bg-white text-blue-600 shadow-xs"
-                                      : "text-gray-500 hover:text-gray-700",
-                                  )}
-                                >
-                                  {m === "coefficients"
-                                    ? "Коэффициенты"
-                                    : m === "area"
-                                      ? "За м²"
-                                      : "За лист"}
-                                </button>
-                              ))}
+                              {(["coefficients", "area", "sheet"] as const).map((m) => {
+                                const isStar = (getClientPriority("salon") || salonMode) === m;
+                                return (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() => setClientPriority("salon", m)}
+                                    title={isStar ? "Приоритетный метод по умолчанию" : "Сделать приоритетным по умолчанию"}
+                                    className={cn(
+                                      "px-2.5 py-1 text-[11px] font-bold rounded transition-all flex items-center gap-1 cursor-pointer",
+                                      salonMode === m
+                                        ? "bg-white text-blue-600 shadow-xs"
+                                        : "text-gray-500 hover:text-gray-700",
+                                    )}
+                                  >
+                                    <Star
+                                      className={cn(
+                                        "w-3 h-3 shrink-0",
+                                        isStar
+                                          ? "fill-amber-400 text-amber-500"
+                                          : "text-gray-300",
+                                      )}
+                                    />
+                                    {m === "coefficients"
+                                      ? "Коэффициенты"
+                                      : m === "area"
+                                        ? "За м²"
+                                        : "За лист"}
+                                  </button>
+                                );
+                              })}
                             </div>
                           </div>
 
@@ -20648,25 +22936,41 @@ const SettingsView = ({
                                         <div className="flex items-center gap-2">
                                           <div className="flex gap-1 bg-white p-1 rounded-md border border-gray-200 shadow-2xs">
                                             {(["coefficients", "area", "sheet"] as const).map(
-                                              (m) => (
-                                                <button
-                                                  key={m}
-                                                  type="button"
-                                                  onClick={() => updateCustomPartnerMode(salon.id, m)}
-                                                  className={cn(
-                                                    "px-2 py-0.5 text-[10px] font-bold rounded transition-all",
-                                                    curSalonMode === m
-                                                      ? "bg-blue-600 text-white shadow-2xs"
-                                                      : "text-gray-500 hover:text-gray-700",
-                                                  )}
-                                                >
-                                                  {m === "coefficients"
-                                                    ? "Коэффициенты"
-                                                    : m === "area"
-                                                      ? "За м²"
-                                                      : "За лист"}
-                                                </button>
-                                              ),
+                                              (m) => {
+                                                const isStar = (getPartnerPriority(salon.id) || curSalonMode) === m;
+                                                return (
+                                                  <button
+                                                    key={m}
+                                                    type="button"
+                                                    onClick={() => setPartnerPriority(salon.id, m)}
+                                                    title={isStar ? "Приоритетный метод по умолчанию для этого салона" : "Установить приоритетным по умолчанию"}
+                                                    className={cn(
+                                                      "px-2 py-0.5 text-[10px] font-bold rounded transition-all flex items-center gap-1 cursor-pointer",
+                                                      curSalonMode === m
+                                                        ? "bg-blue-600 text-white shadow-2xs"
+                                                        : "text-gray-500 hover:text-gray-700",
+                                                    )}
+                                                  >
+                                                    <Star
+                                                      className={cn(
+                                                        "w-3 h-3 shrink-0",
+                                                        isStar
+                                                          ? curSalonMode === m
+                                                            ? "fill-amber-300 text-amber-200"
+                                                            : "fill-amber-400 text-amber-500"
+                                                          : curSalonMode === m
+                                                            ? "text-white/40"
+                                                            : "text-gray-300",
+                                                      )}
+                                                    />
+                                                    {m === "coefficients"
+                                                      ? "Коэффициенты"
+                                                      : m === "area"
+                                                        ? "За м²"
+                                                        : "За лист"}
+                                                  </button>
+                                                );
+                                              },
                                             )}
                                           </div>
                                           <button
@@ -20749,25 +23053,37 @@ const SettingsView = ({
                               </div>
                             </div>
                             <div className="flex gap-1 bg-gray-100 p-1 rounded-md">
-                              {(["coefficients", "area", "sheet"] as const).map((m) => (
-                                <button
-                                  key={m}
-                                  type="button"
-                                  onClick={() => updateClientMode("designer", m)}
-                                  className={cn(
-                                    "px-2.5 py-1 text-[11px] font-bold rounded transition-all",
-                                    designerMode === m
-                                      ? "bg-white text-blue-600 shadow-xs"
-                                      : "text-gray-500 hover:text-gray-700",
-                                  )}
-                                >
-                                  {m === "coefficients"
-                                    ? "Коэффициенты"
-                                    : m === "area"
-                                      ? "За м²"
-                                      : "За лист"}
-                                </button>
-                              ))}
+                              {(["coefficients", "area", "sheet"] as const).map((m) => {
+                                const isStar = (getClientPriority("designer") || designerMode) === m;
+                                return (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() => setClientPriority("designer", m)}
+                                    title={isStar ? "Приоритетный метод по умолчанию" : "Сделать приоритетным по умолчанию"}
+                                    className={cn(
+                                      "px-2.5 py-1 text-[11px] font-bold rounded transition-all flex items-center gap-1 cursor-pointer",
+                                      designerMode === m
+                                        ? "bg-white text-blue-600 shadow-xs"
+                                        : "text-gray-500 hover:text-gray-700",
+                                    )}
+                                  >
+                                    <Star
+                                      className={cn(
+                                        "w-3 h-3 shrink-0",
+                                        isStar
+                                          ? "fill-amber-400 text-amber-500"
+                                          : "text-gray-300",
+                                      )}
+                                    />
+                                    {m === "coefficients"
+                                      ? "Коэффициенты"
+                                      : m === "area"
+                                        ? "За м²"
+                                        : "За лист"}
+                                  </button>
+                                );
+                              })}
                             </div>
                           </div>
 
@@ -20871,25 +23187,41 @@ const SettingsView = ({
                                         <div className="flex items-center gap-2">
                                           <div className="flex gap-1 bg-white p-1 rounded-md border border-gray-200 shadow-2xs">
                                             {(["coefficients", "area", "sheet"] as const).map(
-                                              (m) => (
-                                                <button
-                                                  key={m}
-                                                  type="button"
-                                                  onClick={() => updateCustomPartnerMode(designer.id, m)}
-                                                  className={cn(
-                                                    "px-2 py-0.5 text-[10px] font-bold rounded transition-all",
-                                                    curDesignerMode === m
-                                                      ? "bg-purple-600 text-white shadow-2xs"
-                                                      : "text-gray-500 hover:text-gray-700",
-                                                  )}
-                                                >
-                                                  {m === "coefficients"
-                                                    ? "Коэффициенты"
-                                                    : m === "area"
-                                                      ? "За м²"
-                                                      : "За лист"}
-                                                </button>
-                                              ),
+                                              (m) => {
+                                                const isStar = (getPartnerPriority(designer.id) || curDesignerMode) === m;
+                                                return (
+                                                  <button
+                                                    key={m}
+                                                    type="button"
+                                                    onClick={() => setPartnerPriority(designer.id, m)}
+                                                    title={isStar ? "Приоритетный метод по умолчанию для этого дизайнера" : "Установить приоритетным по умолчанию"}
+                                                    className={cn(
+                                                      "px-2 py-0.5 text-[10px] font-bold rounded transition-all flex items-center gap-1 cursor-pointer",
+                                                      curDesignerMode === m
+                                                        ? "bg-purple-600 text-white shadow-2xs"
+                                                        : "text-gray-500 hover:text-gray-700",
+                                                    )}
+                                                  >
+                                                    <Star
+                                                      className={cn(
+                                                        "w-3 h-3 shrink-0",
+                                                        isStar
+                                                          ? curDesignerMode === m
+                                                            ? "fill-amber-300 text-amber-200"
+                                                            : "fill-amber-400 text-amber-500"
+                                                          : curDesignerMode === m
+                                                            ? "text-white/40"
+                                                            : "text-gray-300",
+                                                      )}
+                                                    />
+                                                    {m === "coefficients"
+                                                      ? "Коэффициенты"
+                                                      : m === "area"
+                                                        ? "За м²"
+                                                        : "За лист"}
+                                                  </button>
+                                                );
+                                              },
                                             )}
                                           </div>
                                           <button
@@ -22265,42 +24597,335 @@ const SettingsView = ({
 
             {isProduction && (
               <section>
-                <div className="flex items-center justify-between mb-4">
+                <div className="flex items-center justify-between mb-2">
                   <h3 className="text-sm font-bold text-gray-400 uppercase tracking-wider">
                     Подключенные клиенты
                   </h3>
                 </div>
-                <p className="text-xs text-gray-500 mb-6">
-                  Список салонов и дизайнеров, работающих с вами. Включите «Спец
-                  условия», чтобы задать индивидуальные коэффициенты.
+                <p className="text-xs text-gray-500 mb-5">
+                  Список салонов и дизайнеров, работающих с вами. Здесь можно сразу задать метод расчёта по умолчанию (★) для каждой подключенной компании и при необходимости включить «Спец условия» для индивидуальных коэффициентов.
                 </p>
 
+                {/* Базовые приоритетные методы по типам клиентов */}
+                <div className="mb-5 p-4 bg-white rounded-2xl border border-gray-200 space-y-3">
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <div className="flex items-center gap-2">
+                      <Star className="w-4 h-4 fill-amber-400 text-amber-500 shrink-0" />
+                      <span className="text-xs font-bold text-gray-800">
+                        Базовый метод расчёта по умолчанию для типов клиентов
+                      </span>
+                    </div>
+                    <span className="text-[10px] text-gray-500">
+                      Применяется, если у конкретной компании не задан свой метод
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    {(
+                      [
+                        { key: "retail" as const, label: "Розница", Icon: Users, color: "text-blue-600" },
+                        { key: "salon" as const, label: "Салоны (стандарт)", Icon: Building2, color: "text-indigo-600" },
+                        { key: "designer" as const, label: "Дизайнеры", Icon: Palette, color: "text-purple-600" },
+                      ]
+                    ).map(({ key, label, Icon, color }) => {
+                      const activeMode =
+                        ownProductionConfig.priorityCalcModes?.[key] ||
+                        (ownProductionConfig.clientCalcModesEnabled
+                          ? ownProductionConfig.clientCalcModes?.[key]
+                          : undefined) ||
+                        calcMode;
+                      const setBasePriority = (m: "coefficients" | "area" | "sheet") => {
+                        setOwnProductionConfig((prev) => {
+                          const updated = {
+                            ...prev,
+                            clientCalcModesEnabled: true,
+                            clientCalcModes: {
+                              ...(prev.clientCalcModes || {
+                                retail: calcMode,
+                                salon: calcMode,
+                                designer: calcMode,
+                              }),
+                              [key]: m,
+                            },
+                            priorityCalcModes: {
+                              ...(prev.priorityCalcModes || {}),
+                              [key]: m,
+                            },
+                          };
+                          onSaveSettings(true, { ownProductionConfig: updated });
+                          return updated;
+                        });
+                      };
+                      return (
+                        <div
+                          key={key}
+                          className="p-2.5 bg-gray-50 rounded-xl border border-gray-200/80 space-y-2"
+                        >
+                          <div className="flex items-center gap-1.5">
+                            <Icon className={cn("w-3.5 h-3.5 shrink-0", color)} />
+                            <span className="text-[11px] font-bold text-gray-800">{label}</span>
+                          </div>
+                          <div className="flex gap-1 bg-white p-0.5 rounded-lg border border-gray-200">
+                            {(["coefficients", "area", "sheet"] as const).map((m) => {
+                              const isStar = activeMode === m;
+                              return (
+                                <button
+                                  key={m}
+                                  type="button"
+                                  onClick={() => setBasePriority(m)}
+                                  className={cn(
+                                    "flex-1 px-1.5 py-1 text-[10px] font-bold rounded-md transition-all flex items-center justify-center gap-1 cursor-pointer",
+                                    isStar
+                                      ? "bg-blue-600 text-white shadow-2xs"
+                                      : "text-gray-500 hover:text-gray-800 hover:bg-gray-50",
+                                  )}
+                                  title={isStar ? "Приоритетный метод по умолчанию" : "Сделать методом по умолчанию"}
+                                >
+                                  <Star
+                                    className={cn(
+                                      "w-3 h-3 shrink-0",
+                                      isStar ? "fill-amber-300 text-amber-200" : "text-gray-300",
+                                    )}
+                                  />
+                                  <span className="truncate">
+                                    {m === "coefficients" ? "Коэфф." : m === "area" ? "За м²" : "За лист"}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
                 {salonsUsingMe.length > 0 ? (
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
                     {salonsUsingMe.map((salon) => {
                       const isSpecial =
                         ownProductionConfig.specialConditionIds?.includes(
                           salon.id,
                         );
+                      const isDesigner = salon.type === "Дизайнер";
+                      const inheritedMode: "coefficients" | "area" | "sheet" = isDesigner
+                        ? (ownProductionConfig.priorityCalcModes?.designer ||
+                            (ownProductionConfig.clientCalcModesEnabled
+                              ? ownProductionConfig.clientCalcModes?.designer
+                              : undefined) ||
+                            calcMode)
+                        : (ownProductionConfig.priorityCalcModes?.salon ||
+                            (ownProductionConfig.clientCalcModesEnabled
+                              ? ownProductionConfig.clientCalcModes?.salon
+                              : undefined) ||
+                            calcMode);
+                      const customSalonMode =
+                        ownProductionConfig.priorityCalcModes?.custom?.[salon.id] ||
+                        ownProductionConfig.clientCalcModes?.custom?.[salon.id];
+                      const effectiveSalonMode = customSalonMode || inheritedMode;
+                      const inheritedBasis: "material_volume" | "finished_parts" = isDesigner
+                        ? (ownProductionConfig.clientAreaCalcBasis?.designer ||
+                            ownProductionConfig.areaCalculationBasis ||
+                            "material_volume")
+                        : (ownProductionConfig.clientAreaCalcBasis?.salon ||
+                            ownProductionConfig.areaCalculationBasis ||
+                            "material_volume");
+                      const effectiveSalonBasis =
+                        ownProductionConfig.clientAreaCalcBasis?.custom?.[salon.id] ||
+                        inheritedBasis;
+
+                      const setCompanyDefaultMethod = (m: "coefficients" | "area" | "sheet") => {
+                        setOwnProductionConfig((prev) => {
+                          const updated = {
+                            ...prev,
+                            clientCalcModesEnabled: true,
+                            clientCalcModes: {
+                              ...(prev.clientCalcModes || {
+                                retail: calcMode,
+                                salon: calcMode,
+                                designer: calcMode,
+                              }),
+                              custom: {
+                                ...(prev.clientCalcModes?.custom || {}),
+                                [salon.id]: m,
+                              },
+                            },
+                            priorityCalcModes: {
+                              ...(prev.priorityCalcModes || {}),
+                              custom: {
+                                ...(prev.priorityCalcModes?.custom || {}),
+                                [salon.id]: m,
+                              },
+                            },
+                          };
+                          onSaveSettings(true, { ownProductionConfig: updated });
+                          return updated;
+                        });
+                      };
+
+                      const resetCompanyDefaultMethod = () => {
+                        setOwnProductionConfig((prev) => {
+                          const nextClientCustom = { ...(prev.clientCalcModes?.custom || {}) };
+                          delete nextClientCustom[salon.id];
+                          const nextPrioCustom = { ...(prev.priorityCalcModes?.custom || {}) };
+                          delete nextPrioCustom[salon.id];
+                          const nextBasisCustom = { ...(prev.clientAreaCalcBasis?.custom || {}) };
+                          delete nextBasisCustom[salon.id];
+                          const updated = {
+                            ...prev,
+                            clientCalcModes: prev.clientCalcModes
+                              ? { ...prev.clientCalcModes, custom: nextClientCustom }
+                              : undefined,
+                            priorityCalcModes: prev.priorityCalcModes
+                              ? { ...prev.priorityCalcModes, custom: nextPrioCustom }
+                              : undefined,
+                            clientAreaCalcBasis: prev.clientAreaCalcBasis
+                              ? { ...prev.clientAreaCalcBasis, custom: nextBasisCustom }
+                              : undefined,
+                          };
+                          onSaveSettings(true, { ownProductionConfig: updated });
+                          return updated;
+                        });
+                      };
+
+                      const setCompanyAreaBasis = (basis: "material_volume" | "finished_parts") => {
+                        setOwnProductionConfig((prev) => {
+                          const updated = {
+                            ...prev,
+                            clientAreaCalcBasis: {
+                              ...(prev.clientAreaCalcBasis || {}),
+                              custom: {
+                                ...(prev.clientAreaCalcBasis?.custom || {}),
+                                [salon.id]: basis,
+                              },
+                            },
+                          };
+                          onSaveSettings(true, { ownProductionConfig: updated });
+                          return updated;
+                        });
+                      };
+
                       return (
                         <div
                           key={salon.id}
-                          className="p-4 bg-gray-50 rounded-2xl border border-gray-100 flex flex-col justify-between gap-4"
+                          className="p-4 bg-gray-50 rounded-2xl border border-gray-200/80 flex flex-col justify-between gap-3.5"
                         >
-                          <div className="flex items-center justify-between">
-                            <div>
-                              <div className="font-bold text-gray-800">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-bold text-gray-800 truncate">
                                 {salon.name}
                               </div>
                               <div className="text-[10px] text-gray-400 uppercase font-medium">
                                 {salon.city} | {salon.type}
                               </div>
                             </div>
+                            {customSalonMode && (
+                              <span className="shrink-0 text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800">
+                                Индивидуальный
+                              </span>
+                            )}
                           </div>
+
+                          {/* Метод расчёта по умолчанию для компании */}
+                          <div className="p-2.5 bg-white rounded-xl border border-gray-200 space-y-2">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-[10px] font-bold text-gray-500 uppercase tracking-wider">
+                                Метод расчёта по умолчанию
+                              </span>
+                              {customSalonMode ? (
+                                <button
+                                  type="button"
+                                  onClick={resetCompanyDefaultMethod}
+                                  className="text-[10px] font-bold text-gray-400 hover:text-blue-600 transition-colors cursor-pointer"
+                                  title="Сбросить на базовый метод для этого типа клиентов"
+                                >
+                                  По базовому
+                                </button>
+                              ) : (
+                                <span className="text-[10px] text-gray-400">
+                                  Базовый ({isDesigner ? "Дизайнеры" : "Салоны"})
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex gap-1 bg-gray-100 p-1 rounded-lg">
+                              {(["coefficients", "area", "sheet"] as const).map((m) => {
+                                const isStar = effectiveSalonMode === m;
+                                return (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() => setCompanyDefaultMethod(m)}
+                                    title={
+                                      isStar
+                                        ? "Приоритетный метод по умолчанию для этой компании"
+                                        : "Установить приоритетным методом по умолчанию"
+                                    }
+                                    className={cn(
+                                      "flex-1 px-2 py-1 text-[11px] font-bold rounded-md transition-all flex items-center justify-center gap-1 cursor-pointer",
+                                      isStar
+                                        ? "bg-white text-blue-600 shadow-xs"
+                                        : "text-gray-500 hover:text-gray-800",
+                                    )}
+                                  >
+                                    <Star
+                                      className={cn(
+                                        "w-3 h-3 shrink-0",
+                                        isStar
+                                          ? "fill-amber-400 text-amber-500"
+                                          : "text-gray-300",
+                                      )}
+                                    />
+                                    <span className="truncate">
+                                      {m === "coefficients"
+                                        ? "Коэффициенты"
+                                        : m === "area"
+                                          ? "За м²"
+                                          : "За лист"}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+
+                            {effectiveSalonMode === "area" && (
+                              <div className="pt-1.5 border-t border-gray-100 flex flex-col gap-1.5">
+                                <span className="text-[10px] text-gray-500 font-medium">
+                                  Параметр расчёта за м²:
+                                </span>
+                                <div className="flex gap-1 bg-blue-50/70 p-0.5 rounded-lg border border-blue-100">
+                                  <button
+                                    type="button"
+                                    onClick={() => setCompanyAreaBasis("material_volume")}
+                                    className={cn(
+                                      "flex-1 px-2 py-1 text-[10px] font-bold rounded-md transition-all cursor-pointer",
+                                      effectiveSalonBasis === "material_volume"
+                                        ? "bg-blue-600 text-white shadow-2xs"
+                                        : "text-gray-600 hover:text-gray-900",
+                                    )}
+                                  >
+                                    Объем материала
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setCompanyAreaBasis("finished_parts")}
+                                    className={cn(
+                                      "flex-1 px-2 py-1 text-[10px] font-bold rounded-md transition-all cursor-pointer",
+                                      effectiveSalonBasis === "finished_parts"
+                                        ? "bg-blue-600 text-white shadow-2xs"
+                                        : "text-gray-600 hover:text-gray-900",
+                                    )}
+                                  >
+                                    м² готовых деталей
+                                  </button>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+
                           <button
                             onClick={() => toggleSpecialCondition(salon.id)}
                             className={cn(
-                              "w-full py-2 px-4 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2",
+                              "w-full py-2 px-4 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer",
                               isSpecial
                                 ? "bg-blue-600 text-white shadow-md shadow-blue-100"
                                 : "bg-white text-gray-600 border border-gray-200 hover:border-blue-300 hover:text-blue-600",
@@ -22358,6 +24983,8 @@ const SettingsView = ({
 
             {/* Material work costs section for Area calculation mode */}
             {isProduction && (calcMode === "area" ||
+              Object.values(ownProductionConfig.priorityCalcModes || {}).includes("area") ||
+              Object.values(ownProductionConfig.priorityCalcModes?.custom || {}).includes("area") ||
               (ownProductionConfig.clientCalcModesEnabled &&
                 (Object.values(ownProductionConfig.clientCalcModes || {}).includes("area") ||
                  Object.values(ownProductionConfig.clientCalcModes?.custom || {}).includes("area")))) && (
@@ -22373,6 +25000,8 @@ const SettingsView = ({
 
             {/* Material work costs section for Sheet calculation mode */}
             {isProduction && (calcMode === "sheet" ||
+              Object.values(ownProductionConfig.priorityCalcModes || {}).includes("sheet") ||
+              Object.values(ownProductionConfig.priorityCalcModes?.custom || {}).includes("sheet") ||
               (ownProductionConfig.clientCalcModesEnabled &&
                 (Object.values(ownProductionConfig.clientCalcModes || {}).includes("sheet") ||
                  Object.values(ownProductionConfig.clientCalcModes?.custom || {}).includes("sheet")))) && (
@@ -22384,6 +25013,41 @@ const SettingsView = ({
                 onSaveSettings={onSaveSettings}
                 showAlert={showAlert}
               />
+            )}
+
+            {isProduction && (
+              <section className="p-6 bg-indigo-50/60 border border-indigo-100 rounded-3xl space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                  <div className="space-y-1 max-w-2xl">
+                    <h3 className="text-sm font-black text-indigo-950 uppercase tracking-wider">
+                      Торговая наценка на материалы (%)
+                    </h3>
+                    <p className="text-xs text-indigo-900/70">
+                      Добавляется к цене всех плитных материалов, кромки и фасадов (не влияет на товары каталога).
+                      Например, при 15% лист за 1 000 ₽ считается как 1 150 ₽. В аналитике производства расходом
+                      остаётся закупочная цена, а для салона/дизайнера — цена с наценкой.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <input
+                      type="number"
+                      min={0}
+                      max={500}
+                      step={0.5}
+                      value={ownProductionConfig?.materialMarkupPercent ?? 0}
+                      onChange={(e) => {
+                        const val = Math.max(0, parseFloat(e.target.value) || 0);
+                        setOwnProductionConfig((prev: any) => ({
+                          ...prev,
+                          materialMarkupPercent: val,
+                        }));
+                      }}
+                      className="w-24 px-3 py-2 bg-white border border-indigo-200 rounded-xl text-right font-black text-indigo-950 text-sm outline-none focus:ring-2 focus:ring-indigo-400"
+                    />
+                    <span className="text-sm font-black text-indigo-900">%</span>
+                  </div>
+                </div>
+              </section>
             )}
 
             <section>
@@ -27413,10 +30077,23 @@ const ProductsView = ({
     // Unique list of lower-case aliases
     const searchTerms = Array.from(new Set(aliases));
 
+    const isPlinthCheck = lowerItemName.includes("цоколь");
+    const isLegsCheck = lowerItemName.includes("опор") || lowerItemName.includes("ножк");
     return addedProducts.some((p) => {
       const prodName = (p.name || "").toLowerCase();
       const prodCat = (p.category || "").toLowerCase();
       const prodDesc = (p.description || "").toLowerCase();
+
+      if (isPlinthCheck) {
+        // Avoid falsely matching legs placed in the generic category "Крепежные элементы и цоколь"
+        return (
+          searchTerms.some((term) => prodName.includes(term) || prodDesc.includes(term)) &&
+          !/(опор|ножк|подпят)/.test(prodName)
+        );
+      }
+      if (isLegsCheck) {
+        return searchTerms.some((term) => prodName.includes(term) || prodDesc.includes(term));
+      }
 
       const nameOrDescMatch = searchTerms.some(
         (term) => prodName.includes(term) || prodDesc.includes(term),
@@ -38433,6 +41110,8 @@ export default function App() {
   >(() => initialAuth.role as any);
   const [userData, setUserData] = useState<any>(() => initialAuth.user);
   const [companyData, setCompanyData] = useState<any>(() => initialAuth.comp);
+  const companyDataRef = useRef<any>(companyData);
+  companyDataRef.current = companyData;
   const [isLoading, setIsLoading] = useState<boolean>(false);
 
   const [isModularProgram, setIsModularProgram] = useState<boolean>(false);
@@ -40185,6 +42864,10 @@ export default function App() {
                 return item;
               });
               setProjects((prevProjs) => {
+                // Guard against transient empty server responses wiping loaded projects
+                if (mappedServerProjs.length === 0 && (prevProjs || []).length > 0) {
+                  return prevProjs;
+                }
                 const nowTs = Date.now();
                 const prevById = new Map<string, any>();
                 (prevProjs || []).forEach((p: any) => {
@@ -41201,6 +43884,9 @@ export default function App() {
   }, [companyData?.id, userData?.uid, userData?.displayName, userData?.email]);
 
   const [results, setResults] = useState<any>(null);
+  const [detailedCuttingGroups, setDetailedCuttingGroups] = useState<DetailedCuttingMaterialGroup[]>([]);
+  const [detailedCuttingParts, setDetailedCuttingParts] = useState<DetailedCuttingPartRow[]>([]);
+  const [isDetailedCuttingOpen, setIsDetailedCuttingOpen] = useState<boolean>(false);
 
   useEffect(() => {
     const rawType = companyData?.type || companyData?.companyType;
@@ -41587,6 +44273,137 @@ export default function App() {
     setManualFittings({});
     setCustomFittingQuantities({});
     setRemovedFittings({});
+    setDetailedCuttingGroups([]);
+    setDetailedCuttingParts([]);
+    setIsDetailedCuttingOpen(false);
+  };
+
+  const handleApplyDetailedCutting = (
+    nextGroups: DetailedCuttingMaterialGroup[],
+    nextParts: DetailedCuttingPartRow[],
+  ) => {
+    const grouped: Record<string, any> = {};
+    const initialSheetConfigs: Record<string, SheetConfig> = {};
+    const initialSelectedDecor: Record<string, string> = {};
+    const initialEdgeThickness: Record<string, string> = {};
+    const initialEdgeDecor: Record<string, string> = {};
+    const initialRotations: Record<string, boolean> = {};
+    const initialExpanded = new Set<string>();
+
+    const groupMap = new Map(nextGroups.map((g) => [g.id, g]));
+    let totalCount = 0;
+
+    nextParts.forEach((p) => {
+      const g = groupMap.get(p.materialId);
+      if (!g) return;
+      const length = Math.max(0, Number(p.length) || 0);
+      const width = Math.max(0, Number(p.width) || 0);
+      const qty = Math.max(1, Math.round(Number(p.qty) || 1));
+      if (length <= 0 || width <= 0) return;
+
+      const rawType = g.type === "ДВП" ? "ХДФ" : g.type;
+      const isThin = rawType === "ХДФ";
+      const decor = g.decor || "Без декора";
+      const brand = g.brand || "Стандарт";
+      const thickness = Number(g.thickness) || (isThin ? 3 : 16);
+      const fullDecorName = brand && !brand.toLowerCase().includes("стандарт") ? `${brand} ${decor}`.trim() : decor;
+      const key = `${rawType}|${fullDecorName}|${thickness}`;
+
+      if (!grouped[key]) {
+        grouped[key] = {
+          type: rawType,
+          name: isThin ? "ДВП/ХДФ" : rawType === "Фасад" ? "Фасады" : rawType,
+          color: decor,
+          thickness,
+          area: 0,
+          edgeLength: 0,
+          details: [],
+        };
+        initialSheetConfigs[key] = {
+          width: g.sheetWidth || 2800,
+          height: g.sheetHeight || 2070,
+          name: brand,
+        };
+        initialSelectedDecor[key] = fullDecorName;
+        if (!isThin) {
+          initialEdgeThickness[key] = g.edgeThickness || (rawType === "Фасад" ? "1.0" : "0.4");
+          initialEdgeDecor[key] = g.edgeDecor || decor;
+        }
+        initialRotations[key] = Boolean(g.allowRotation || isThin);
+        initialExpanded.add(key);
+      }
+
+      const singleArea = (length * width) / 1000000;
+      const edgeTop = !isThin && Boolean(p.edgeTop);
+      const edgeBottom = !isThin && Boolean(p.edgeBottom);
+      const edgeLeft = !isThin && Boolean(p.edgeLeft);
+      const edgeRight = !isThin && Boolean(p.edgeRight);
+      const singleEdgeLength =
+        ((edgeTop ? width : 0) +
+          (edgeBottom ? width : 0) +
+          (edgeLeft ? length : 0) +
+          (edgeRight ? length : 0)) /
+        1000;
+
+      grouped[key].area += singleArea * qty;
+      grouped[key].edgeLength += singleEdgeLength * qty;
+      totalCount += qty;
+
+      for (let q = 0; q < qty; q++) {
+        grouped[key].details.push({
+          id: `det-manual-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+          type: rawType,
+          name: p.name || "Деталь",
+          height: length,
+          width,
+          thickness,
+          qty: 1,
+          color: decor,
+          area: singleArea,
+          edgeLength: singleEdgeLength,
+          edgeSides: {
+            top: edgeTop,
+            bottom: edgeBottom,
+            left: edgeLeft,
+            right: edgeRight,
+          },
+          canRotate: Boolean(p.canRotate || isThin),
+          ...(p.edgeThicknessOverride ? { edgeThicknessOverride: p.edgeThicknessOverride } : {}),
+        });
+      }
+    });
+
+    if (Object.keys(grouped).length === 0) {
+      showAlert("Пустой расчёт", "Добавьте хотя бы одну деталь с корректной длиной и шириной.");
+      return;
+    }
+
+    setDetailedCuttingGroups(nextGroups);
+    setDetailedCuttingParts(nextParts);
+    setSheetConfigs((prev) => ({ ...prev, ...initialSheetConfigs }));
+    setSelectedDecor((prev) => ({ ...prev, ...initialSelectedDecor }));
+    setEdgeThickness((prev) => ({ ...prev, ...initialEdgeThickness }));
+    setEdgeDecor((prev) => ({ ...prev, ...initialEdgeDecor }));
+    setRotations((prev) => ({ ...prev, ...initialRotations }));
+    setExpandedResults((prev) => new Set([...prev, ...initialExpanded]));
+    setResults(grouped);
+
+    const targetProjectId = currentProjectId || Date.now().toString();
+    const targetProjectName =
+      currentProjectName && currentProjectName !== "Новый проект"
+        ? currentProjectName
+        : `Подетальный расчёт (${new Date().toLocaleDateString("ru-RU")})`;
+    setCurrentProjectId(targetProjectId);
+    setCurrentProjectName(targetProjectName);
+
+    saveProject(targetProjectName, true, {
+      projectId: targetProjectId,
+      results: grouped,
+      currentProjectTotal: 0,
+      currentSummaryRows: [],
+    });
+
+    showAlert("Раскрой сформирован", `Рассчитано деталей: ${totalCount} шт. Карты раскроя и смета обновлены.`);
   };
 
   const toggleRotated = (key: string) => {
@@ -42051,6 +44868,9 @@ export default function App() {
     updateKitchenItemQty(kitchenId, itemType, itemIdx, 0);
   };
   const [addedServices, setAddedServices] = useState<any[]>([]);
+  const [customOrderItems, setCustomOrderItems] = useState<CustomOrderItem[]>([]);
+  const [summaryCalcModeOverride, setSummaryCalcModeOverride] = useState<"" | "sheet" | "area" | "coefficients">("");
+  const [summaryAreaBasisOverride, setSummaryAreaBasisOverride] = useState<"" | "material_volume" | "finished_parts">("");
   const [assemblyPercentage, setAssemblyPercentage] = useState(12);
   const [assemblyPercentages, setAssemblyPercentages] = useState<Record<string, number>>({});
   const [minAssemblyPrice, setMinAssemblyPrice] = useState<number>(0);
@@ -44885,6 +47705,11 @@ export default function App() {
     kerf?: number;
     currentSummaryRows?: any[];
     constructorScene?: any;
+    customOrderItems?: any[];
+    summaryCalcModeOverride?: string;
+    summaryAreaBasisOverride?: string;
+    detailedCuttingGroups?: any[];
+    detailedCuttingParts?: any[];
   }) => {
     try {
       return JSON.stringify({
@@ -44927,6 +47752,11 @@ export default function App() {
         kerf: p.kerf ?? 4,
         currentSummaryRows: p.currentSummaryRows || [],
         constructorScene: p.constructorScene || null,
+        customOrderItems: p.customOrderItems || [],
+        summaryCalcModeOverride: p.summaryCalcModeOverride || "",
+        summaryAreaBasisOverride: p.summaryAreaBasisOverride || "",
+        detailedCuttingGroups: p.detailedCuttingGroups || [],
+        detailedCuttingParts: p.detailedCuttingParts || [],
       });
     } catch (_) {
       return String(Date.now());
@@ -45019,13 +47849,20 @@ export default function App() {
       ]);
 
       const resolvedConstructorScene = activeConstructorScene || existingProject?.constructorScene || existingProject?.data?.constructorScene || null;
+      const explicitlyUnlinked =
+        existingProject &&
+        existingProject.bitrix24DealId === null &&
+        existingProject.b24DealId === null &&
+        !b24Context?.dealId;
       const resolvedB24DealIdStr = (() => {
+        if (explicitlyUnlinked) return null;
         const dId = b24Context?.dealId || existingProject?.bitrix24DealId || existingProject?.b24DealId || existingProject?.dealId || existingProject?.data?.bitrix24DealId || existingProject?.data?.b24DealId;
         if (dId) return String(dId);
         const m = String(projectId || "").match(/b24_deal_(\d+)/);
         return m ? m[1] : undefined;
       })();
       const resolvedB24DealIdNum = (() => {
+        if (explicitlyUnlinked) return null;
         const dId = b24Context?.dealId || existingProject?.b24DealId || existingProject?.bitrix24DealId || existingProject?.dealId || existingProject?.data?.b24DealId || existingProject?.data?.bitrix24DealId;
         if (dId) return Number(dId) || dId;
         const m = String(projectId || "").match(/b24_deal_(\d+)/);
@@ -45040,6 +47877,11 @@ export default function App() {
         "readyDate",
         "sketches",
         "setId",
+        "variantGroupId",
+        "originalProjectId",
+        "dealId",
+        "isVariant",
+        "parentProjectId",
         "isFormalized",
         "isContractSigned",
         "isPartnerOrder",
@@ -45124,6 +47966,9 @@ export default function App() {
           spareSheets,
           addedProducts: activeProducts,
           addedServices: activeServices,
+          customOrderItems,
+          summaryCalcModeOverride,
+          summaryAreaBasisOverride,
           unmatchedBazisItems: activeUnmatchedBazis,
           bazisFasteners: activeBazisFasteners,
           detailedFastenersMode: activeDetailedFastenersMode,
@@ -45139,6 +47984,8 @@ export default function App() {
           coefficients: JSON.parse(JSON.stringify(coefficients)),
           resolvedCoefficients: JSON.parse(JSON.stringify(currentCoefficients)),
           constructorScene: resolvedConstructorScene,
+          detailedCuttingGroups,
+          detailedCuttingParts,
         },
       };
 
@@ -45186,6 +48033,11 @@ export default function App() {
         kerf,
         currentSummaryRows: activeSummaryRows,
         constructorScene: resolvedConstructorScene,
+        customOrderItems,
+        summaryCalcModeOverride,
+        summaryAreaBasisOverride,
+        detailedCuttingGroups,
+        detailedCuttingParts,
       });
 
       activeSavingProjectIdsRef.current.add(projectId);
@@ -45251,6 +48103,144 @@ export default function App() {
         OperationType.WRITE,
         `companies/${companyData?.id}/projects`,
       );
+    }
+  };
+
+  const handleProjectDealUpdated = (projectId: string, newDealId: string | null) => {
+    const dealStr = newDealId ? String(newDealId) : null;
+    const dealNum = newDealId ? (Number(newDealId) || newDealId) : null;
+    setProjects((prev) =>
+      prev.map((p) => {
+        if (p.id !== projectId) return p;
+        return {
+          ...p,
+          bitrix24DealId: dealStr,
+          b24DealId: dealNum,
+          dealId: dealStr,
+          data: p.data
+            ? {
+                ...p.data,
+                bitrix24DealId: dealStr,
+                b24DealId: dealNum,
+              }
+            : p.data,
+        };
+      }),
+    );
+    recentProjectSaveAtRef.current[projectId] = Date.now();
+  };
+
+  const handleDuplicateProject = async (
+    sourceProject: any,
+    opts?: { openAfter?: boolean },
+  ) => {
+    if (!sourceProject) return;
+    try {
+      const cloned = JSON.parse(JSON.stringify(sourceProject));
+      const dealIdRaw =
+        cloned.bitrix24DealId ||
+        cloned.b24DealId ||
+        cloned.dealId ||
+        cloned.data?.bitrix24DealId ||
+        cloned.data?.b24DealId ||
+        b24Context?.dealId ||
+        null;
+      const dealIdStr = dealIdRaw ? String(dealIdRaw) : null;
+      const dealIdNum = dealIdRaw ? (Number(dealIdRaw) || dealIdRaw) : null;
+      const nowIso = new Date().toISOString();
+      const newId = dealIdStr
+        ? `b24_deal_${dealIdStr}_${Date.now()}`
+        : `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const sharedGroupId = dealIdStr
+        ? undefined
+        : sourceProject.variantGroupId ||
+          sourceProject.data?.variantGroupId ||
+          `vg_${sourceProject.id}`;
+
+      cloned.id = newId;
+      cloned.name = `${sourceProject.name || "Проект"} (копия)`;
+      cloned.status = "draft";
+      cloned.isFormalized = false;
+      cloned.isContractSigned = false;
+      cloned.isVariant = true;
+      cloned.originalProjectId = sourceProject.id;
+      cloned.createdAt = nowIso;
+      cloned.updatedAt = nowIso;
+      delete cloned.contractNumber;
+      delete cloned.setId;
+      delete cloned.transferStatus;
+      delete cloned.transferredAt;
+      delete cloned.acceptedAt;
+      delete cloned.isDeleted;
+      delete cloned.deletedAt;
+      delete cloned.deletedBy;
+      if (dealIdStr) {
+        cloned.bitrix24DealId = dealIdStr;
+        cloned.b24DealId = dealIdNum;
+      }
+      if (sharedGroupId) {
+        cloned.variantGroupId = sharedGroupId;
+      }
+      if (cloned.data && typeof cloned.data === "object") {
+        if (dealIdStr) {
+          cloned.data.bitrix24DealId = dealIdStr;
+          cloned.data.b24DealId = dealIdNum;
+        }
+        if (sharedGroupId) {
+          cloned.data.variantGroupId = sharedGroupId;
+        }
+      }
+
+      // Ensure source project carries the shared variantGroupId so both stay grouped in ProjectsView
+      const updatedSource =
+        sharedGroupId && !sourceProject.variantGroupId
+          ? {
+              ...sourceProject,
+              variantGroupId: sharedGroupId,
+              data: sourceProject.data
+                ? { ...sourceProject.data, variantGroupId: sharedGroupId }
+                : sourceProject.data,
+            }
+          : null;
+
+      setProjects((prev) => {
+        const next = prev.map((p) =>
+          updatedSource && p.id === sourceProject.id ? updatedSource : p,
+        );
+        return [cloned, ...next];
+      });
+      recentProjectSaveAtRef.current[newId] = Date.now();
+
+      if (companyData?.id) {
+        activeSavingProjectIdsRef.current.add(newId);
+        try {
+          if (updatedSource) {
+            await setDoc(
+              doc(db, "companies", companyData.id, "projects", sourceProject.id),
+              { variantGroupId: sharedGroupId },
+              { merge: true },
+            );
+            recentProjectSaveAtRef.current[sourceProject.id] = Date.now();
+          }
+          await setDoc(
+            doc(db, "companies", companyData.id, "projects", newId),
+            cloned,
+            { merge: false },
+          );
+          recentProjectSaveAtRef.current[newId] = Date.now();
+        } finally {
+          activeSavingProjectIdsRef.current.delete(newId);
+        }
+      }
+
+      if (opts?.openAfter !== false) {
+        loadProject(cloned);
+        setActiveTab("calculator");
+      }
+      showAlert("Копия создана", `Создан вариант «${cloned.name}» на основании «${sourceProject.name || "Проект"}»`);
+    } catch (error) {
+      console.error("Ошибка создания копии проекта:", error);
+      showAlert("Ошибка", "Не удалось создать копию проекта.");
     }
   };
 
@@ -45352,6 +48342,11 @@ export default function App() {
       kerf,
       currentSummaryRows,
       constructorScene: currentConstructorScene,
+      customOrderItems,
+      summaryCalcModeOverride,
+      summaryAreaBasisOverride,
+      detailedCuttingGroups,
+      detailedCuttingParts,
     });
     isDirtyRef.current = currentStateHash !== lastSavedHash;
 
@@ -45364,7 +48359,9 @@ export default function App() {
       (Array.isArray(addedProducts) && addedProducts.length > 0) ||
       (Array.isArray(addedServices) && addedServices.length > 0) ||
       (Array.isArray(unmatchedBazisItems) && unmatchedBazisItems.length > 0) ||
-      (Array.isArray(bazisFasteners) && bazisFasteners.length > 0);
+      (Array.isArray(bazisFasteners) && bazisFasteners.length > 0) ||
+      (Array.isArray(customOrderItems) && customOrderItems.length > 0) ||
+      (Array.isArray(detailedCuttingParts) && detailedCuttingParts.length > 0);
     const has3DScene = Boolean(currentConstructorScene);
     if (!lastSavedHash && stableTotal === 0 && !hasCalcResults && !hasProductsOrServices && !has3DScene) {
       return;
@@ -45418,6 +48415,11 @@ export default function App() {
     kerf,
     currentSummaryRows,
     currentConstructorScene,
+    customOrderItems,
+    summaryCalcModeOverride,
+    summaryAreaBasisOverride,
+    detailedCuttingGroups,
+    detailedCuttingParts,
     currentProjectId,
     currentProjectName,
     lastSavedHash,
@@ -45785,6 +48787,9 @@ export default function App() {
     setSpareSheets(nextSpareSheets);
     setAddedProducts(nextAddedProducts);
     setAddedServices(nextAddedServices);
+    setCustomOrderItems(Array.isArray(d.customOrderItems) ? d.customOrderItems : []);
+    setSummaryCalcModeOverride(d.summaryCalcModeOverride || "");
+    setSummaryAreaBasisOverride(d.summaryAreaBasisOverride || "");
     setUnmatchedBazisItems(nextUnmatched);
     setBazisFasteners(nextFasteners);
     setDetailedFastenersMode(nextDetailedFasteners);
@@ -45846,6 +48851,12 @@ export default function App() {
     const sceneFromProj = project.constructorScene || d?.constructorScene || null;
     setCurrentConstructorScene(sceneFromProj);
 
+    const nextDetailedGroups = Array.isArray(d.detailedCuttingGroups) ? d.detailedCuttingGroups : [];
+    const nextDetailedParts = Array.isArray(d.detailedCuttingParts) ? d.detailedCuttingParts : [];
+    setDetailedCuttingGroups(nextDetailedGroups);
+    setDetailedCuttingParts(nextDetailedParts);
+    setIsDetailedCuttingOpen(nextDetailedGroups.length > 0);
+
     const loadedHash = buildProjectStateHash({
       total: project.totalPrice || 0,
       results: loadedResults,
@@ -45886,6 +48897,11 @@ export default function App() {
       kerf: nextKerf,
       currentSummaryRows: nextSummaryRows,
       constructorScene: sceneFromProj,
+      customOrderItems: Array.isArray(d.customOrderItems) ? d.customOrderItems : [],
+      summaryCalcModeOverride: d.summaryCalcModeOverride || "",
+      summaryAreaBasisOverride: d.summaryAreaBasisOverride || "",
+      detailedCuttingGroups: nextDetailedGroups,
+      detailedCuttingParts: nextDetailedParts,
     });
     setLastSavedHash(loadedHash);
     isDirtyRef.current = false;
@@ -46601,22 +49617,23 @@ export default function App() {
         overrides?.explicitCoefficientsSave
       );
 
+      const latestCompany = companyDataRef.current || companyData;
       const nextConstructor3dSettings =
         overrides?.constructor3dSettings !== undefined
           ? overrides.constructor3dSettings
-          : companyData?.constructor3dSettings ?? null;
+          : latestCompany?.constructor3dSettings ?? null;
       const nextLandingPage =
         overrides?.landingPage !== undefined
           ? overrides.landingPage
-          : companyData?.landingPage ?? null;
+          : latestCompany?.landingPage ?? null;
       const nextReadyMadeConfig =
         overrides?.readyMadeConfig !== undefined
           ? overrides.readyMadeConfig
-          : companyData?.readyMadeConfig ?? null;
+          : latestCompany?.readyMadeConfig ?? null;
       const nextProductCatalogConfig =
         overrides?.productCatalogConfig !== undefined
           ? overrides.productCatalogConfig
-          : companyData?.productCatalogConfig ?? null;
+          : latestCompany?.productCatalogConfig ?? null;
 
       const generalPayload: Record<string, any> = {
         calcMode,
@@ -46740,6 +49757,10 @@ export default function App() {
       ];
 
       await Promise.all(savePromises);
+      await safeSetLocalStorage(
+        `meb_cache:/api/db/doc/companies/${companyData.id}/settings/general`,
+        JSON.stringify(generalPayload),
+      ).catch(() => {});
       if (shouldExplicitlySaveCoefficients) {
         coefficientsDirtyRef.current = false;
       }
@@ -46757,10 +49778,10 @@ export default function App() {
         bitrix24: currentBitrix24,
         erpConfig: currentErpConfig,
         erpSettings: currentErpConfig,
-        landingPage: nextLandingPage,
-        readyMadeConfig: nextReadyMadeConfig,
-        productCatalogConfig: nextProductCatalogConfig,
-        constructor3dSettings: nextConstructor3dSettings,
+        landingPage: overrides?.landingPage !== undefined ? nextLandingPage : (prev?.landingPage ?? nextLandingPage),
+        readyMadeConfig: overrides?.readyMadeConfig !== undefined ? nextReadyMadeConfig : (prev?.readyMadeConfig ?? nextReadyMadeConfig),
+        productCatalogConfig: overrides?.productCatalogConfig !== undefined ? nextProductCatalogConfig : (prev?.productCatalogConfig ?? nextProductCatalogConfig),
+        constructor3dSettings: overrides?.constructor3dSettings !== undefined ? nextConstructor3dSettings : (prev?.constructor3dSettings ?? nextConstructor3dSettings),
         mapLink: mapLink ?? prev?.mapLink ?? "",
         deliveryTariffs: deliveryTariffs || prev?.deliveryTariffs,
         assemblyPercentage: assemblyPercentage !== undefined ? assemblyPercentage : prev?.assemblyPercentage,
@@ -46868,12 +49889,12 @@ export default function App() {
         d.id === detailId
           ? {
               ...d,
-              // We swap dimensions to manually flip the part orientation
+              // Swap dimensions to manually flip the part orientation and lock against auto-flip
               width: d.height,
               height: d.width,
-              canRotate: !d.canRotate,
-              manuallyRotated: !d.manuallyRotated,
-              // We also swap edge sides to match the rotation
+              canRotate: false,
+              manuallyRotated: true,
+              // Swap edge sides to match the rotation
               edgeSides: d.edgeSides
                 ? {
                     top: d.edgeSides.left,
@@ -46888,6 +49909,143 @@ export default function App() {
       return {
         ...prev,
         [key]: { ...item, details: newDetails },
+      };
+    });
+  };
+
+  const updateDetailEdgeOverride = (
+    key: string,
+    detailId: string,
+    patch: {
+      edgeThicknessOverride?: string;
+      edgeDecorOverride?: string;
+      edgeSides?: { top: boolean; bottom: boolean; left: boolean; right: boolean };
+    },
+  ) => {
+    setResults((prev) => {
+      if (!prev || !prev[key]) return prev;
+      const item = prev[key];
+      const newDetails = item.details.map((d: Detail) => {
+        if (d.id !== detailId) return d;
+        const next: Detail = { ...d };
+        if ("edgeThicknessOverride" in patch) {
+          if (patch.edgeThicknessOverride) {
+            next.edgeThicknessOverride = patch.edgeThicknessOverride;
+          } else {
+            delete next.edgeThicknessOverride;
+          }
+        }
+        if ("edgeDecorOverride" in patch) {
+          if (patch.edgeDecorOverride) {
+            next.edgeDecorOverride = patch.edgeDecorOverride;
+          } else {
+            delete next.edgeDecorOverride;
+          }
+        }
+        if (patch.edgeSides) {
+          next.edgeSides = { ...patch.edgeSides };
+          let edgeMm = 0;
+          if (next.edgeSides.top) edgeMm += next.width;
+          if (next.edgeSides.bottom) edgeMm += next.width;
+          if (next.edgeSides.left) edgeMm += next.height;
+          if (next.edgeSides.right) edgeMm += next.height;
+          next.edgeLength = edgeMm / 1000;
+        }
+        return next;
+      });
+      return {
+        ...prev,
+        [key]: { ...item, details: newDetails },
+      };
+    });
+  };
+
+  const toggleMaterialAsFacade = (key: string) => {
+    setResults((prev) => {
+      if (!prev || !prev[key]) return prev;
+      const item = prev[key];
+      if (item.type === "Фасад" && (item as any).originalType) {
+        const { originalType, ...rest } = item as any;
+        return {
+          ...prev,
+          [key]: { ...rest, type: originalType },
+        };
+      }
+      return {
+        ...prev,
+        [key]: {
+          ...item,
+          originalType: item.type,
+          type: "Фасад",
+        },
+      };
+    });
+    setFacadeType((prev) => ({
+      ...prev,
+      [key]: prev[key] || "sheet",
+    }));
+  };
+
+  const updateMaterialThickness = (key: string, newThickness: number) => {
+    if (!Number.isFinite(newThickness) || newThickness <= 0) return;
+    setResults((prev) => {
+      if (!prev || !prev[key]) return prev;
+      const item = prev[key];
+      const updatedDetails = Array.isArray(item.details)
+        ? item.details.map((d: Detail) => ({ ...d, thickness: newThickness }))
+        : item.details;
+      return {
+        ...prev,
+        [key]: {
+          ...item,
+          thickness: newThickness,
+          details: updatedDetails,
+        },
+      };
+    });
+  };
+
+  const updateDetailDimensions = (
+    key: string,
+    updates: Array<{ detailId: string; width: number; height: number }>,
+  ) => {
+    if (!updates || updates.length === 0) return;
+    const map = new Map(updates.map((u) => [u.detailId, u]));
+    setResults((prev) => {
+      if (!prev || !prev[key]) return prev;
+      const item = prev[key];
+      const updatedDetails = (item.details || []).map((d: Detail) => {
+        const patch = map.get(d.id);
+        if (!patch) return d;
+        const w = Math.max(1, Math.round(patch.width));
+        const h = Math.max(1, Math.round(patch.height));
+        const sides = d.edgeSides || { top: false, bottom: false, left: false, right: false };
+        let edgeMm = 0;
+        if (sides.top) edgeMm += w;
+        if (sides.bottom) edgeMm += w;
+        if (sides.left) edgeMm += h;
+        if (sides.right) edgeMm += h;
+        return {
+          ...d,
+          width: w,
+          height: h,
+          origWidth: w,
+          origHeight: h,
+          oversized: false,
+          area: (w * h) / 1000000,
+          edgeLength: edgeMm / 1000,
+        };
+      });
+      const totalArea = updatedDetails.reduce((s: number, d: Detail) => s + (d.area || 0), 0);
+      const totalEdge = updatedDetails.reduce((s: number, d: Detail) => s + (d.edgeLength || 0), 0);
+      return {
+        ...prev,
+        [key]: {
+          ...item,
+          details: updatedDetails,
+          area: totalArea,
+          edgeLength: totalEdge,
+        },
       };
     });
   };
@@ -47150,20 +50308,24 @@ export default function App() {
   };
 
   const totalCostForService = useMemo(() => {
-    if (!results) return 0;
-
-    // Helper to get config
+    // Helper to get config (do NOT early-return when results is null — modular kitchens rely on addedProducts)
     const configToUse =
       productionFormat === "contract" && productionSettings?.production
         ? productionSettings.production
         : ownProductionConfig;
+    const matMarkupPct = Number(
+      (productionFormat === "contract" && productionSettings?.production?.materialMarkupPercent !== undefined
+        ? productionSettings.production.materialMarkupPercent
+        : ownProductionConfig?.materialMarkupPercent) || 0,
+    );
+    const matMarkupMult = 1 + Math.max(0, matMarkupPct) / 100;
 
     let total = 0;
     let productsOnlyTotal = 0;
     let totalLdspSheets = 0;
 
     // Boards calculation
-    Object.entries(results).forEach(([key, item]: any) => {
+    Object.entries(results || {}).forEach(([key, item]: any) => {
       // Skip if it's merged INTO another material (SummaryView consistency)
       if (mergedMaterials[key]) return;
 
@@ -47178,10 +50340,14 @@ export default function App() {
           configToUse.prices?.[basePriceKey] === 0
         : true;
       const priceKey = isManualMaterial ? `manual_${key}` : basePriceKey;
-      let price = prices[priceKey] || 0;
+      let basePriceRaw = prices[priceKey] || 0;
       if (!isManualMaterial && typeof decor === "string") {
-        price = resolveMaterialPrice(decor, item.thickness, prices);
+        basePriceRaw = resolveMaterialPrice(decor, item.thickness, prices);
       }
+      const price =
+        matMarkupMult > 1 && basePriceRaw > 0
+          ? Math.round(basePriceRaw * matMarkupMult)
+          : basePriceRaw;
 
       const isSheetFacade =
         item.type === "Фасад" && (facadeType[key] || "sheet") === "sheet";
@@ -47251,12 +50417,16 @@ export default function App() {
         }
 
         const userCustomPrice = prices[priceKey];
-        const finalRawPrice =
+        const rawBaseFacade =
           userCustomPrice !== undefined && userCustomPrice > 0
             ? userCustomPrice
             : basePrice > 0
             ? basePrice
-            : price || 0;
+            : basePriceRaw || 0;
+        const finalRawPrice =
+          matMarkupMult > 1 && rawBaseFacade > 0
+            ? Math.round(rawBaseFacade * matMarkupMult)
+            : rawBaseFacade;
 
         // APPLY MIN VOLUME CHECK
         const actualArea = item.area;
@@ -47357,53 +50527,96 @@ export default function App() {
     // Edges calculation (Grouped to match SummaryView)
     const edgeGroupsForTotal: Record<string, any> = {};
 
-    Object.keys(results).forEach((ck) => {
+    Object.keys(results || {}).forEach((ck) => {
       const cItem = results[ck];
       if (!cItem || !cItem.details) return;
 
       const itemsInBoardDecor = typeof selectedDecor[ck] === "string" ? selectedDecor[ck].split("|") : [];
       const boardBrand = itemsInBoardDecor[0] || "";
-
       const isFacade = cItem.type === "Фасад";
-      let eLen = 0;
-      if (edgeToEdge[ck] || isFacade) {
-        eLen = cItem.details.reduce((sum: any, d: any) => sum + (d.width+d.height)*2, 0) / 1000;
-      } else if (worktopCuts[ck]) {
+      const defaultThick = isFacade ? (edgeThickness[ck] || "1.0") : (edgeThickness[ck] || "0.4");
+      const defaultDec = edgeDecor[ck] || "Не указан";
+
+      const pushEdgeLen = (len: number, thick: string, dec: string) => {
+        if (len <= 0) return;
+        const gK = `${isFacade ? "facade" : "body"}|${thick}|${dec}`;
+        if (!edgeGroupsForTotal[gK]) {
+          let eP =
+            thick === defaultThick && dec === defaultDec ? edgePrices[ck] || 0 : 0;
+          if (eP === 0) {
+            const normT =
+              thick === "1" || thick === "1.0"
+                ? "1.0"
+                : thick === "2" || thick === "2.0"
+                  ? "2.0"
+                  : thick;
+            eP = edgePrices[`edgePrice_${dec}_${normT}`] || edgePrices[`edgePrice_${dec}_${thick}`] || 0;
+          }
+          if (eP === 0 && dec !== "Не указан") {
+            const variations = [dec, dec.replace(/ /g, "|"), dec.toUpperCase(), dec.toLowerCase()];
+            for (const v of variations) {
+              if (configToUse.prices?.[v]) {
+                eP = configToUse.prices[v];
+                break;
+              }
+            }
+          }
+          const markedEP =
+            matMarkupMult > 1 && eP > 0 ? Math.round(eP * matMarkupMult) : eP;
+          edgeGroupsForTotal[gK] = {
+            len: 0,
+            price: markedEP,
+            coef: resolveBrandCoefficient("edge", boardBrand),
+            brand: boardBrand,
+            thick,
+          };
+        }
+        edgeGroupsForTotal[gK].len += len;
+      };
+
+      if (worktopCuts[ck]) {
+        let cutLen = 0;
         const cut = worktopCuts[ck];
         cut.parts.forEach((p: any) => {
-          if (p.edges[0]) eLen += p.width/1000; if (p.edges[1]) eLen += p.height/1000; if (p.edges[2]) eLen += p.width/1000; if (p.edges[3]) eLen += p.height/1000;
+          if (p.edges[0]) cutLen += p.width / 1000;
+          if (p.edges[1]) cutLen += p.height / 1000;
+          if (p.edges[2]) cutLen += p.width / 1000;
+          if (p.edges[3]) cutLen += p.height / 1000;
         });
+        pushEdgeLen(cutLen, defaultThick, defaultDec);
       } else {
-        eLen = cItem.details.reduce((sum: any, d: any) => {
-          const s = d.edgeSides || { top: false, bottom: false, left: false, right: false };
-          let sl = 0; if (s.top) sl += d.width; if (s.bottom) sl += d.width; if (s.left) sl += d.height; if (s.right) sl += d.height;
-          return sum + sl;
-        }, 0) / 1000;
+        cItem.details.forEach((d: any) => {
+          let partLen = 0;
+          if (edgeToEdge[ck] || isFacade) {
+            partLen = ((d.width + d.height) * 2) / 1000;
+          } else {
+            const s = d.edgeSides || { top: false, bottom: false, left: false, right: false };
+            let sl = 0;
+            if (s.top) sl += d.width;
+            if (s.bottom) sl += d.width;
+            if (s.left) sl += d.height;
+            if (s.right) sl += d.height;
+            partLen = sl / 1000;
+          }
+          pushEdgeLen(
+            partLen,
+            d.edgeThicknessOverride || defaultThick,
+            d.edgeDecorOverride || defaultDec,
+          );
+        });
       }
-      
-      const thick = isFacade ? (edgeThickness[ck] || "1.0") : (edgeThickness[ck] || "0.4");
-      const dec = edgeDecor[ck] || "Не указан";
-      const gK = `${isFacade ? "facade" : "body"}|${thick}|${dec}`;
-      
-      if (!edgeGroupsForTotal[gK]) {
-        let eP = edgePrices[ck] || 0;
-        if (eP === 0) {
-          const dAndTKey = `edgePrice_${dec}_${thick}`;
-          eP = edgePrices[dAndTKey] || 0;
-        }
-        if (eP === 0 && dec !== "Не указан") {
-          const variations = [dec, dec.replace(/ /g, "|"), dec.toUpperCase(), dec.toLowerCase()];
-          for (const v of variations) { if (configToUse.prices?.[v]) { eP = configToUse.prices[v]; break; } }
-        }
-        edgeGroupsForTotal[gK] = { len: 0, price: eP, coef: resolveBrandCoefficient("edge", boardBrand), brand: boardBrand, thick };
-      }
-      edgeGroupsForTotal[gK].len += eLen;
     });
 
     Object.entries(edgeGroupsForTotal).forEach(([_, g]) => {
       const thick = g.thick;
       const multiplicity = configToUse.edgeMultiplicity?.[`${g.brand}:${thick}`] || 0;
-      const sQty = multiplicity > 0 ? Math.ceil(g.len / multiplicity) * multiplicity : Math.ceil(g.len);
+      const rawReservePct = Number(configToUse.edgeReservePercent ?? ownProductionConfig?.edgeReservePercent ?? 0) || 0;
+      const baseEdgeLen = Math.ceil(g.len);
+      const lenWithReserve =
+        rawReservePct > 0 && baseEdgeLen > 0
+          ? Math.ceil(Number((baseEdgeLen * (1 + rawReservePct / 100)).toFixed(6)))
+          : baseEdgeLen;
+      const sQty = multiplicity > 0 && lenWithReserve > 0 ? Math.ceil(lenWithReserve / multiplicity) * multiplicity : lenWithReserve;
       const edgeCost = Math.round(sQty * g.price * g.coef);
       total += edgeCost;
       productsOnlyTotal += edgeCost;
@@ -49488,6 +52701,7 @@ export default function App() {
                 loadProject(proj);
                 setActiveTab("calculator");
               }}
+              onDuplicateProject={(proj) => handleDuplicateProject(proj, { openAfter: true })}
               onNewVariant={() => {
                 handleNewProject();
                 const newVariantName = `${currentProjectName || "Вариант"} (${projects.filter(p => p.id?.startsWith(`b24_deal_${b24Context.dealId}`)).length + 1})`;
@@ -49600,6 +52814,10 @@ export default function App() {
               rotations={rotations}
               toggleRotation={toggleRotation}
               toggleDetailRotation={toggleDetailRotation}
+              updateDetailEdgeOverride={updateDetailEdgeOverride}
+              toggleMaterialAsFacade={toggleMaterialAsFacade}
+              updateMaterialThickness={updateMaterialThickness}
+              updateDetailDimensions={updateDetailDimensions}
               textureAlignments={textureAlignments}
               toggleTextureAlignment={toggleTextureAlignment}
               edgeThickness={edgeThickness}
@@ -49651,6 +52869,33 @@ export default function App() {
               isModularProgram={isModularProgram}
               setActiveTab={setActiveTab}
               b24Context={b24Context}
+              companyId={companyData?.id || ""}
+              companyName={companyData?.name || companyData?.companyInfo?.name || ""}
+              notificationEmail={
+                companyData?.landingPage?.notificationEmail ||
+                companyData?.landingPage?.email ||
+                companyData?.companyInfo?.email ||
+                ""
+              }
+              onSaveNotificationEmail={async (email) => {
+                const nextLanding = {
+                  ...(companyData?.landingPage || {}),
+                  notificationEmail: email,
+                };
+                setCompanyData((prev: any) => ({
+                  ...(prev || {}),
+                  landingPage: nextLanding,
+                }));
+                await saveGeneralSettings(true, { landingPage: nextLanding });
+              }}
+              catalogMaterials={catalogMaterials}
+              detailedCuttingGroups={detailedCuttingGroups}
+              setDetailedCuttingGroups={setDetailedCuttingGroups}
+              detailedCuttingParts={detailedCuttingParts}
+              setDetailedCuttingParts={setDetailedCuttingParts}
+              isDetailedCuttingOpen={isDetailedCuttingOpen}
+              setIsDetailedCuttingOpen={setIsDetailedCuttingOpen}
+              onApplyDetailedCutting={handleApplyDetailedCutting}
             />
           )}
 
@@ -49714,6 +52959,17 @@ export default function App() {
           <div className={cn(activeTab === "summary" || activeTab === "checkout_current" ? "block" : "hidden")}>
             <SummaryView
               productCategories={productCategories}
+              calcModeOverride={summaryCalcModeOverride}
+              setCalcModeOverride={setSummaryCalcModeOverride}
+              areaBasisOverride={summaryAreaBasisOverride}
+              setAreaBasisOverride={setSummaryAreaBasisOverride}
+              customOrderCategories={
+                Array.isArray(companyData?.productCatalogConfig?.customOrderCategories)
+                  ? companyData.productCatalogConfig.customOrderCategories
+                  : []
+              }
+              customOrderItems={customOrderItems}
+              setCustomOrderItems={setCustomOrderItems}
               manufacturerCoefficients={manufacturerCoefficients}
               unmatchedBazisItems={unmatchedBazisItems}
               bazisFasteners={bazisFasteners}
@@ -49816,6 +53072,19 @@ export default function App() {
               hardwareKitPrice={currentHardwareKitPrice}
               addedProducts={addedProducts}
               addedServices={addedServices}
+              onRemoveService={(serviceId, serviceIndex, serviceName) => {
+                setAddedServices((prev) =>
+                  prev.filter((s: any, idx: number) => {
+                    if (serviceId !== undefined && serviceId !== null && s.id !== undefined) {
+                      return s.id !== serviceId;
+                    }
+                    if (serviceIndex !== undefined) {
+                      return idx !== serviceIndex;
+                    }
+                    return s.name !== serviceName;
+                  }),
+                );
+              }}
               serviceData={serviceData}
               assemblyPercentage={assemblyPercentage}
               assemblyPercentages={assemblyPercentages}
@@ -50006,6 +53275,8 @@ export default function App() {
                   setResults(null);
                 }
               }}
+              onDuplicateProject={(project) => handleDuplicateProject(project, { openAfter: true })}
+              onProjectDealUpdated={handleProjectDealUpdated}
               onOpenSpecification={(project) => {
                 if (project.status === 'sent' || project.status === 'transferred') {
                   setSelectedProjectForSpec(project);
@@ -50319,6 +53590,11 @@ export default function App() {
               companyName={companyData?.name || "Мебельная компания"}
               currentUser={userData}
               companyEmployees={companyEmployees}
+              customOrderCategories={
+                Array.isArray(companyData?.productCatalogConfig?.customOrderCategories)
+                  ? companyData.productCatalogConfig.customOrderCategories
+                  : []
+              }
             />
           ) : activeTab === "settings" && (userRole === "admin" || b24Context?.isBitrix24) ? (
             <SettingsView
@@ -50552,6 +53828,10 @@ export default function App() {
             setData={printProposalData.data}
             specificationConfig={specificationConfig}
             catalogProducts={catalogProducts}
+            companyId={companyData?.id}
+            userId={userData?.uid}
+            showAlert={showAlert}
+            onProjectDealUpdated={handleProjectDealUpdated}
             onClose={() => {
               setPrintProposalData(null);
               if (b24Context?.isBitrix24) {

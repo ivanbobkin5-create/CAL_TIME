@@ -13,6 +13,7 @@ import { localStore, mergeStageScanningProgress, SyncOutboxEvent, SyncPackagePay
 import { LDSP_DATABASE } from "./src/constants";
 import { DEFAULT_SYSTEM_BRANDS } from "./src/constants/systemBrands";
 import { GoogleGenAI, Type } from "@google/genai";
+import * as XLSX from "xlsx";
 
 const dbUrl = process.env.DATABASE_URL || "";
 let adjustedDbUrl: string | undefined = undefined;
@@ -980,6 +981,399 @@ function transliterate(str: string): string {
     }
   });
 
+  // Public Detailed Cutting Widget Config
+  app.get("/api/widget/detailed-cutting/:companyId/config", async (req, res) => {
+    try {
+      const { companyId } = req.params;
+      const loadDoc = async (docPath: string) => {
+        let docData: any = localStore.getDoc(docPath);
+        if (!docData) {
+          try {
+            const dbDoc = await dbQueryWithRetry(() =>
+              prisma.dbDocument.findUnique({ where: { path: docPath } })
+            );
+            if (dbDoc?.data) docData = JSON.parse(dbDoc.data);
+          } catch {}
+        }
+        return docData;
+      };
+
+      const compData = await loadDoc(`companies/${companyId}`);
+      const generalDoc = await loadDoc(`companies/${companyId}/settings/general`);
+      const prodDoc = await loadDoc(`companies/${companyId}/settings/production`);
+
+      const catalogMaterials =
+        generalDoc?.catalogMaterials && typeof generalDoc.catalogMaterials === "object"
+          ? generalDoc.catalogMaterials
+          : LDSP_DATABASE;
+
+      const ldspBrands = Array.isArray(prodDoc?.ldspBrands)
+        ? prodDoc.ldspBrands
+        : DEFAULT_SYSTEM_BRANDS.map((b) => ({
+            id: b.id,
+            brand: b.brand,
+            format: b.format,
+            type: b.type,
+          }));
+
+      const cuttingType =
+        generalDoc?.defaultCuttingType === "nesting" || compData?.defaultCuttingType === "nesting"
+          ? "nesting"
+          : "saw";
+      const trimming = Number(generalDoc?.trimming ?? compData?.trimming ?? 10) || 10;
+      const kerf =
+        cuttingType === "nesting"
+          ? Number(generalDoc?.cutterDiameter ?? compData?.cutterDiameter ?? 8) || 8
+          : Number(generalDoc?.sawKerf ?? compData?.sawKerf ?? 4) || 4;
+
+      res.json({
+        enabled: true,
+        companyName:
+          compData?.companyInfo?.name ||
+          compData?.name ||
+          compData?.companyName ||
+          "Мебельное производство",
+        catalogMaterials,
+        ldspBrands,
+        cuttingType,
+        trimming,
+        kerf,
+      });
+    } catch (e) {
+      res.status(500).json({ error: String(e) });
+    }
+  });
+
+  // Public Detailed Cutting Widget Submission (saves project + sends Excel template by email)
+  app.post("/api/widget/detailed-cutting/:companyId/submit", async (req, res) => {
+    try {
+      const { companyId } = req.params;
+      const {
+        clientName,
+        clientPhone,
+        clientEmail,
+        clientComment,
+        groups,
+        parts,
+        trimming = 10,
+        kerf = 4,
+        cuttingType = "saw",
+      } = req.body || {};
+
+      if (!clientName || !clientPhone) {
+        return res.status(400).json({ error: "Укажите ваше имя и телефон" });
+      }
+      if (!Array.isArray(groups) || !Array.isArray(parts) || parts.length === 0) {
+        return res.status(400).json({ error: "Добавьте хотя бы одну деталь" });
+      }
+
+      const escapeHtml = (unsafe: any) =>
+        String(unsafe ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;")
+          .replace(/'/g, "&#039;");
+
+      const projId = "projdet_" + Date.now().toString();
+      const projectPath = `companies/${companyId}/projects/${projId}`;
+
+      // Build standard calculator results + Excel rows simultaneously
+      const groupMap = new Map<string, any>(groups.map((g: any) => [String(g.id), g]));
+      const resultsObj: Record<string, any> = {};
+      const selectedDecorObj: Record<string, string> = {};
+      const sheetConfigsObj: Record<string, { width: number; height: number; name?: string }> = {};
+      const edgeThicknessObj: Record<string, string> = {};
+      const edgeDecorObj: Record<string, string> = {};
+      const rotationsObj: Record<string, boolean> = {};
+
+      const excelRows: any[][] = [
+        [
+          "Материал",
+          "Декор",
+          "Толщина (мм)",
+          "Наименование детали",
+          "Длина (мм)",
+          "Ширина (мм)",
+          "Количество (шт)",
+          "Кромка Верх (мм)",
+          "Кромка Низ (мм)",
+          "Кромка Лево (мм)",
+          "Кромка Право (мм)",
+          "Вращать (Да/Нет)",
+        ],
+      ];
+
+      let totalPartsQty = 0;
+      let totalAreaM2 = 0;
+      let totalEdgeM = 0;
+
+      parts.forEach((p: any) => {
+        const g = groupMap.get(String(p.materialId));
+        if (!g) return;
+        const length = Math.max(1, Number(p.length) || 0);
+        const width = Math.max(1, Number(p.width) || 0);
+        const qty = Math.max(1, Math.round(Number(p.qty) || 1));
+        if (length <= 0 || width <= 0) return;
+
+        const matType = String(g.type || "ЛДСП");
+        const isThin = matType === "ХДФ" || matType === "ДВП";
+        const brand = String(g.brand || "Стандарт");
+        const decor = String(g.decor || "Без декора");
+        const thickness = Number(g.thickness) || (isThin ? 3 : 16);
+        const sheetW = Number(g.sheetWidth) || 2800;
+        const sheetH = Number(g.sheetHeight) || 2070;
+        const defaultEdgeThick = isThin ? "" : String(g.edgeThickness || "0.4");
+        const effectiveEdgeThick = isThin ? "" : String(p.edgeThicknessOverride || defaultEdgeThick || "0.4");
+
+        const matLabel =
+          brand && !matType.toLowerCase().includes(brand.toLowerCase())
+            ? `${matType} ${brand}`
+            : matType;
+
+        excelRows.push([
+          matLabel,
+          decor,
+          thickness,
+          String(p.name || "Деталь"),
+          length,
+          width,
+          qty,
+          !isThin && p.edgeTop ? effectiveEdgeThick : "",
+          !isThin && p.edgeBottom ? effectiveEdgeThick : "",
+          !isThin && p.edgeLeft ? effectiveEdgeThick : "",
+          !isThin && p.edgeRight ? effectiveEdgeThick : "",
+          p.canRotate ? "Да" : "Нет",
+        ]);
+
+        const resKey = `${matType === "ДВП" ? "ХДФ" : matType}|${brand} ${decor}|${thickness}`;
+        if (!resultsObj[resKey]) {
+          resultsObj[resKey] = {
+            type: matType === "ДВП" ? "ХДФ" : matType,
+            name: matType === "ХДФ" || matType === "ДВП" ? "ДВП/ХДФ" : matType === "Фасад" ? "Фасады" : matType,
+            color: decor,
+            thickness,
+            area: 0,
+            edgeLength: 0,
+            details: [],
+          };
+          selectedDecorObj[resKey] = `${brand} ${decor}`.trim();
+          sheetConfigsObj[resKey] = { width: sheetW, height: sheetH, name: brand };
+          if (!isThin) {
+            edgeThicknessObj[resKey] = defaultEdgeThick || "0.4";
+            edgeDecorObj[resKey] = decor;
+          }
+          rotationsObj[resKey] = Boolean(g.allowRotation || isThin);
+        }
+
+        const singleArea = (length * width) / 1000000;
+        const edgeTop = !isThin && Boolean(p.edgeTop);
+        const edgeBottom = !isThin && Boolean(p.edgeBottom);
+        const edgeLeft = !isThin && Boolean(p.edgeLeft);
+        const edgeRight = !isThin && Boolean(p.edgeRight);
+        const singleEdge =
+          ((edgeTop ? width : 0) +
+            (edgeBottom ? width : 0) +
+            (edgeLeft ? length : 0) +
+            (edgeRight ? length : 0)) /
+          1000;
+
+        resultsObj[resKey].area += singleArea * qty;
+        resultsObj[resKey].edgeLength += singleEdge * qty;
+        totalPartsQty += qty;
+        totalAreaM2 += singleArea * qty;
+        totalEdgeM += singleEdge * qty;
+
+        for (let q = 0; q < qty; q++) {
+          resultsObj[resKey].details.push({
+            id: `det_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+            type: matType === "ДВП" ? "ХДФ" : matType,
+            name: String(p.name || "Деталь"),
+            height: length,
+            width,
+            thickness,
+            qty: 1,
+            color: decor,
+            area: singleArea,
+            edgeLength: singleEdge,
+            edgeSides: {
+              top: edgeTop,
+              bottom: edgeBottom,
+              left: edgeLeft,
+              right: edgeRight,
+            },
+            canRotate: Boolean(p.canRotate || isThin),
+            ...(p.edgeThicknessOverride ? { edgeThicknessOverride: String(p.edgeThicknessOverride) } : {}),
+          });
+        }
+      });
+
+      const wb = XLSX.utils.book_new();
+      const ws = XLSX.utils.aoa_to_sheet(excelRows);
+      ws["!cols"] = [
+        { wch: 20 }, { wch: 28 }, { wch: 13 }, { wch: 28 },
+        { wch: 12 }, { wch: 13 }, { wch: 16 },
+        { wch: 17 }, { wch: 17 }, { wch: 17 }, { wch: 17 }, { wch: 16 },
+      ];
+      XLSX.utils.book_append_sheet(wb, ws, "Детали");
+
+      const wsMeta = XLSX.utils.aoa_to_sheet([
+        ["Заявка из виджета подетального расчёта"],
+        ["Клиент", String(clientName)],
+        ["Телефон", String(clientPhone)],
+        ["Email", String(clientEmail || "")],
+        ["Комментарий", String(clientComment || "")],
+        ["Дата", new Date().toLocaleString("ru-RU")],
+      ]);
+      XLSX.utils.book_append_sheet(wb, wsMeta, "Клиент");
+
+      const xlsxBuffer = XLSX.write(wb, { type: "buffer", bookType: "xlsx" }) as Buffer;
+      const safeFileDate = new Date().toISOString().slice(0, 10);
+      const attachmentFilename = `заказ_раскрой_${safeFileDate}.xlsx`;
+
+      const projectDoc = {
+        id: projId,
+        name: `📐 Распил с сайта: ${clientName}`,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        createdBy: "widget_detailed_cutting",
+        createdByName: `Клиент с сайта: ${clientName}`,
+        status: "draft",
+        source: "Виджет подетального расчёта",
+        clientInfo: {
+          name: String(clientName),
+          phone: String(clientPhone),
+          email: String(clientEmail || ""),
+          comment: String(clientComment || ""),
+        },
+        data: {
+          projectName: `Распил с сайта (${clientName})`,
+          clientName: String(clientName),
+          clientPhone: String(clientPhone),
+          clientEmail: String(clientEmail || ""),
+          comment: String(clientComment || ""),
+          results: resultsObj,
+          selectedDecor: selectedDecorObj,
+          sheetConfigs: sheetConfigsObj,
+          edgeThickness: edgeThicknessObj,
+          edgeDecor: edgeDecorObj,
+          rotations: rotationsObj,
+          trimming: Number(trimming) || 10,
+          kerf: Number(kerf) || 4,
+          cuttingType: cuttingType === "nesting" ? "nesting" : "saw",
+          detailedCuttingGroups: groups,
+          detailedCuttingParts: parts,
+          addedProducts: [],
+          addedServices: [],
+        },
+      };
+
+      localStore.setDoc(projectPath, `companies/${companyId}/projects`, projId, projectDoc, false);
+      try {
+        await dbQueryWithRetry(() =>
+          prisma.dbDocument.upsert({
+            where: { path: projectPath },
+            update: { data: JSON.stringify(projectDoc), updatedAt: new Date() },
+            create: {
+              path: projectPath,
+              collection: `companies/${companyId}/projects`,
+              docId: projId,
+              data: JSON.stringify(projectDoc),
+            },
+          })
+        );
+      } catch {}
+
+      // Resolve notification email and send message with XLSX attached
+      let emailSent = false;
+      try {
+        let compData: any = localStore.getDoc(`companies/${companyId}`);
+        if (!compData) {
+          const cDoc = await dbQueryWithRetry(() =>
+            prisma.dbDocument.findUnique({ where: { path: `companies/${companyId}` } })
+          );
+          if (cDoc?.data) compData = JSON.parse(cDoc.data);
+        }
+        let genData: any = localStore.getDoc(`companies/${companyId}/settings/general`);
+        if (!genData) {
+          const gDoc = await dbQueryWithRetry(() =>
+            prisma.dbDocument.findUnique({ where: { path: `companies/${companyId}/settings/general` } })
+          );
+          if (gDoc?.data) genData = JSON.parse(gDoc.data);
+        }
+
+        const notificationEmail = String(
+          genData?.landingPage?.notificationEmail ||
+            compData?.landingPage?.notificationEmail ||
+            genData?.landingPage?.email ||
+            compData?.landingPage?.email ||
+            genData?.companyInfo?.email ||
+            compData?.companyInfo?.email ||
+            compData?.email ||
+            compData?.adminEmail ||
+            ""
+        ).trim();
+
+        if (notificationEmail) {
+          const compName = compData?.companyInfo?.name || compData?.name || "Мебельная компания";
+          const matRowsHtml = groups
+            .map((g: any) => {
+              const gParts = parts.filter((p: any) => String(p.materialId) === String(g.id));
+              const qSum = gParts.reduce((a: number, p: any) => a + (Number(p.qty) || 1), 0);
+              return `<tr>
+                <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;"><b>${escapeHtml(g.type)} ${escapeHtml(g.thickness)} мм</b> — ${escapeHtml(g.brand)} ${escapeHtml(g.decor)}</td>
+                <td style="padding:8px 10px;border-bottom:1px solid #e2e8f0;text-align:center;">${qSum} шт.</td>
+              </tr>`;
+            })
+            .join("");
+
+          const htmlBody = `
+            <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;max-width:620px;margin:0 auto;padding:24px;border:1px solid #e2e8f0;border-radius:16px;background:#ffffff;color:#1a202c;">
+              <h2 style="margin:0 0 6px 0;color:#059669;font-size:20px;">📐 Новая заявка: Подетальный расчёт</h2>
+              <p style="margin:0 0 18px 0;color:#64748b;font-size:13px;">Компания: <b>${escapeHtml(compName)}</b></p>
+              <div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:12px;padding:14px;margin-bottom:18px;font-size:13px;">
+                <div><b>Клиент:</b> ${escapeHtml(clientName)}</div>
+                <div style="margin-top:4px;"><b>Телефон:</b> ${escapeHtml(clientPhone)}</div>
+                ${clientEmail ? `<div style="margin-top:4px;"><b>Email:</b> ${escapeHtml(clientEmail)}</div>` : ""}
+                ${clientComment ? `<div style="margin-top:4px;"><b>Комментарий:</b> ${escapeHtml(clientComment)}</div>` : ""}
+              </div>
+              <table style="width:100%;border-collapse:collapse;font-size:13px;margin-bottom:16px;">
+                <thead>
+                  <tr style="background:#f1f5f9;">
+                    <th style="padding:8px 10px;text-align:left;border-bottom:2px solid #cbd5e1;">Материал</th>
+                    <th style="padding:8px 10px;text-align:center;border-bottom:2px solid #cbd5e1;">Деталей</th>
+                  </tr>
+                </thead>
+                <tbody>${matRowsHtml}</tbody>
+              </table>
+              <div style="font-size:13px;color:#334155;margin-bottom:14px;">
+                <b>Итого:</b> ${totalPartsQty} дет., площадь ${totalAreaM2.toFixed(2)} м², кромка ${totalEdgeM.toFixed(1)} м.п.
+              </div>
+              <div style="font-size:12px;color:#64748b;border-top:1px solid #e2e8f0;padding-top:12px;">
+                К письму прикреплён файл <b>${escapeHtml(attachmentFilename)}</b> — его можно загрузить прямо в раздел «Подетальный расчёт» в калькуляторе, или открыть проект в разделе «Проекты».
+              </div>
+            </div>
+          `.replace(/\n/g, " ");
+
+          const mailRes = await sendEmail(
+            notificationEmail,
+            `📐 Заявка на распил с сайта от ${String(clientName)}`,
+            htmlBody,
+            [{ filename: attachmentFilename, content: xlsxBuffer }]
+          );
+          emailSent = Boolean(mailRes && (mailRes === true || (mailRes as any).success));
+        }
+      } catch (mailErr) {
+        console.error("Failed to send detailed cutting widget email:", mailErr);
+      }
+
+      res.json({ success: true, projectId: projId, emailSent });
+    } catch (e) {
+      console.error("Error submitting detailed cutting widget:", e);
+      res.status(500).json({ error: "Ошибка сохранения заказа" });
+    }
+  });
+
   app.post("/api/public/company/:companyId/order", async (req, res) => {
     try {
       const { companyId } = req.params;
@@ -1594,13 +1988,21 @@ function transliterate(str: string): string {
   });
 
   // Helpers
-  const sendEmail = async (email: string, subject: string, message: string) => {
+  const sendEmail = async (
+    email: string,
+    subject: string,
+    message: string,
+    attachments?: Array<{ filename: string; content: Buffer; contentType?: string }>,
+  ) => {
     // Check if SMTP is configured
     if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
       console.log("--- [SMTP NOT CONFIGURED] Fallback to console log ---");
       console.log(`To: ${email}`);
       console.log(`Subject: ${subject}`);
       console.log(`Body: ${message}`);
+      if (attachments?.length) {
+        console.log(`Attachments: ${attachments.map((a) => `${a.filename} (${a.content.length} bytes)`).join(", ")}`);
+      }
       return true;
     }
 
@@ -1653,6 +2055,7 @@ function transliterate(str: string): string {
         subject: subject,
         text: message,
         html: message.replace(/\n/g, '<br>'),
+        ...(attachments && attachments.length > 0 ? { attachments } : {}),
       });
 
       console.log(`--- [EMAIL SUCCESS] MessageId: ${info.messageId} ---`);
@@ -16608,18 +17011,23 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
   console.log(`--- [STARTUP] Dist Path: ${distPath} ---`);
 
   if (isDev) {
-    const { createServer: createViteServer } = await import("vite");
-    const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
-      appType: "spa",
-    });
-
-    // Pre-warm main entry modules so /src/App.tsx is already transformed in memory
-    setImmediate(() => {
-      vite.transformRequest('/src/main.tsx').catch(() => {});
-      vite.transformRequest('/src/RootApp.tsx').catch(() => {});
-      vite.transformRequest('/src/App.tsx').catch(() => {});
-    });
+    let viteInstance: any = null;
+    let viteInitError: any = null;
+    const viteReadyPromise = (async () => {
+      try {
+        const { createServer: createViteServer } = await import("vite");
+        const vite = await createViteServer({
+          server: { middlewareMode: true, hmr: false, ws: false },
+          appType: "spa",
+        });
+        viteInstance = vite;
+        return vite;
+      } catch (err) {
+        viteInitError = err;
+        console.error("--- [STARTUP] Vite dev server initialization failed:", err);
+        throw err;
+      }
+    })();
 
     // Normalize ?t=... retry query strings on /src/ modules and prevent 504 Outdated Optimize Dep on /node_modules/.vite/deps/
     let cachedViteBrowserHash = "";
@@ -16650,7 +17058,15 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
       next();
     });
 
-    app.use(vite.middlewares);
+    app.use(async (req, res, next) => {
+      if (req.path.startsWith('/api/')) return next();
+      try {
+        const vite = viteInstance || await viteReadyPromise;
+        return vite.middlewares(req, res, next);
+      } catch (err) {
+        return next(err);
+      }
+    });
 
     app.all('*', async (req, res, next) => {
       // API 404s
@@ -16662,7 +17078,12 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
         return serveBitrixIndex(req, res);
       }
 
+      let vite: any = viteInstance;
       try {
+        if (!vite) {
+          if (viteInitError) throw viteInitError;
+          vite = await viteReadyPromise;
+        }
         const rootIndex = path.join(process.cwd(), 'index.html');
         let template = fs.readFileSync(rootIndex, 'utf-8');
         template = await vite.transformIndexHtml(req.originalUrl, template);

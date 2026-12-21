@@ -27,6 +27,7 @@ import {
   Check,
   AlertTriangle,
   MessageSquare,
+  Copy,
 } from "lucide-react";
 import { B2BOrderChatModal } from "../Bitrix24/B2BOrderChatModal";
 // TimeWeb DB Setup
@@ -176,6 +177,7 @@ interface Project {
   id: string;
   name: string;
   createdAt: string;
+  updatedAt?: string;
   createdBy: string;
   createdByName: string;
   data: any;
@@ -213,6 +215,8 @@ export const ProjectsView = ({
   isProjectsLoading = false,
   isSetsLoading = false,
   onDeleteProject,
+  onDuplicateProject,
+  onProjectDealUpdated,
   currentCoefficients,
   currentUser,
   onCheckoutProjects,
@@ -235,6 +239,8 @@ export const ProjectsView = ({
   isProjectsLoading?: boolean;
   isSetsLoading?: boolean;
   onDeleteProject?: (projectId: string) => void;
+  onDuplicateProject?: (project: Project) => void;
+  onProjectDealUpdated?: (projectId: string, newDealId: string | null) => void;
   currentCoefficients?: any;
   currentUser?: any;
   onCheckoutProjects?: (projects: Project[]) => void;
@@ -242,8 +248,8 @@ export const ProjectsView = ({
   console.log("DEBUG: companyData in ProjectsView:", companyData);
   const companySettings = companyData;
   const [searchQuery, setSearchQuery] = useState("");
-  const [loading, setLoading] = useState(() => projects.length === 0 && isProjectsLoading);
-  const [loadingSets, setLoadingSets] = useState(() => sets.length === 0 && isSetsLoading);
+  const [loading, setLoading] = useState(() => projects.length === 0 && (isProjectsLoading || Boolean(companyId)));
+  const [loadingSets, setLoadingSets] = useState(() => sets.length === 0 && (isSetsLoading || Boolean(companyId)));
 
   // Removed old useEffect for companySettings fetch
 
@@ -280,9 +286,41 @@ export const ProjectsView = ({
   const [newSetNameInput, setNewSetNameInput] = useState("");
   const [isSavingRename, setIsSavingRename] = useState(false);
   const [selectedSetForDealAnalysis, setSelectedSetForDealAnalysis] = useState<any | null>(null);
+  const [duplicateVariantPickerModal, setDuplicateVariantPickerModal] = useState<{
+    variants: Project[];
+    groupTitle: string;
+  } | null>(null);
 
-  const [localProjects, setLocalProjects] = useState<Project[]>(projects);
-  const [localSets, setLocalSets] = useState<any[]>(sets);
+  const [localProjects, setLocalProjects] = useState<Project[]>(() => {
+    if (Array.isArray(projects) && projects.length > 0) return projects;
+    if (companyId) {
+      try {
+        const cached = localStorage.getItem(`meb_cache:/api/db/col/companies/${companyId}/projects`);
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            return parsed.map((d: any) => ({ id: d.id, ...(d.data || d) }));
+          }
+        }
+      } catch (_) {}
+    }
+    return projects;
+  });
+  const [localSets, setLocalSets] = useState<any[]>(() => {
+    if (Array.isArray(sets) && sets.length > 0) return sets;
+    if (companyId) {
+      try {
+        const cached = localStorage.getItem(`meb_cache:/api/db/col/companies/${companyId}/sets`);
+        if (cached) {
+          const parsed = JSON.parse(cached);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            return parsed.map((d: any) => ({ id: d.id, ...(d.data || d) }));
+          }
+        }
+      } catch (_) {}
+    }
+    return sets;
+  });
 
   useEffect(() => {
     setLocalProjects((prev) => {
@@ -297,6 +335,9 @@ export const ProjectsView = ({
       }
       return Array.from(byId.values());
     });
+    if (Array.isArray(projects) && projects.length > 0) {
+      setLoading(false);
+    }
   }, [projects]);
 
   useEffect(() => {
@@ -312,11 +353,16 @@ export const ProjectsView = ({
       }
       return Array.from(byId.values());
     });
+    if (Array.isArray(sets) && sets.length > 0) {
+      setLoadingSets(false);
+    }
   }, [sets]);
 
   useEffect(() => {
     if (!companyId) return;
     let isMounted = true;
+    let retryTimer: ReturnType<typeof setTimeout> | null = null;
+    let emptyAttempts = 0;
 
     const normalizeProjectDoc = (d: any): Project => {
       const base = { id: d.id, ...(d.data || d) };
@@ -339,6 +385,28 @@ export const ProjectsView = ({
       ...(d.data || d),
     });
 
+    // Immediately hydrate from cache if local state is empty (prevents flashing "Проектов нет")
+    try {
+      const cachedP = localStorage.getItem(`meb_cache:/api/db/col/companies/${companyId}/projects`);
+      if (cachedP) {
+        const parsedP = JSON.parse(cachedP);
+        if (Array.isArray(parsedP) && parsedP.length > 0) {
+          const normCachedP = parsedP.map(normalizeProjectDoc);
+          setLocalProjects((prev) => (prev.length === 0 ? normCachedP : prev));
+          setLoading(false);
+        }
+      }
+      const cachedS = localStorage.getItem(`meb_cache:/api/db/col/companies/${companyId}/sets`);
+      if (cachedS) {
+        const parsedS = JSON.parse(cachedS);
+        if (Array.isArray(parsedS) && parsedS.length > 0) {
+          const normCachedS = parsedS.map(normalizeSetDoc);
+          setLocalSets((prev) => (prev.length === 0 ? normCachedS : prev));
+          setLoadingSets(false);
+        }
+      }
+    } catch (_) {}
+
     let lastProjSig: string | null = null;
     let lastSetsSig: string | null = null;
     let isFetching = false;
@@ -348,6 +416,7 @@ export const ProjectsView = ({
     const syncProjectsAndSetsFromServer = async () => {
       if (!isMounted || isFetching || document.hidden) return;
       isFetching = true;
+      let shouldQuickRetry = false;
       try {
         const [projRes, setsRes] = await Promise.all([
           fetch(`/api/db/col/${projPrefix}`, { cache: "no-store" }).catch(() => null),
@@ -359,27 +428,42 @@ export const ProjectsView = ({
         if (projRes && projRes.ok) {
           const projText = await projRes.text().catch(() => "");
           const projSig = quickPayloadSig(projText);
-          if (projText && projSig !== lastProjSig && isMounted) {
+          if (projText && isMounted) {
             const rawProjs = JSON.parse(projText);
             if (Array.isArray(rawProjs)) {
-              lastProjSig = projSig;
-              const normalizedProjs = rawProjs.map(normalizeProjectDoc);
-              setLocalProjects((prev) => {
-                const byId = new Map<string, Project>();
-                for (const p of prev) {
-                  if (p?.id) byId.set(String(p.id), p);
+              if (rawProjs.length > 0) {
+                lastProjSig = projSig;
+                emptyAttempts = 0;
+                const normalizedProjs = rawProjs.map(normalizeProjectDoc);
+                setLocalProjects((prev) => {
+                  const byId = new Map<string, Project>();
+                  for (const p of prev) {
+                    if (p?.id) byId.set(String(p.id), p);
+                  }
+                  for (const p of normalizedProjs) {
+                    if (p?.id) byId.set(String(p.id), { ...(byId.get(String(p.id)) || {}), ...p });
+                  }
+                  return Array.from(byId.values());
+                });
+                setLoading(false);
+                try {
+                  localStorage.setItem(`meb_cache:/api/db/col/${projPrefix}`, JSON.stringify(rawProjs));
+                } catch (_) {}
+              } else {
+                // Guard against transient empty server response
+                emptyAttempts += 1;
+                if (emptyAttempts < 3) {
+                  shouldQuickRetry = true;
+                } else {
+                  setLoading(false);
                 }
-                for (const p of normalizedProjs) {
-                  if (p?.id) byId.set(String(p.id), { ...(byId.get(String(p.id)) || {}), ...p });
-                }
-                return Array.from(byId.values());
-              });
-              setLoading(false);
-              try {
-                localStorage.setItem(`meb_cache:/api/db/col/${projPrefix}`, JSON.stringify(rawProjs));
-              } catch (_) {}
+              }
             }
           }
+        } else {
+          shouldQuickRetry = true;
+          if (!projRes) emptyAttempts += 1;
+          if (emptyAttempts >= 3) setLoading(false);
         }
 
         if (setsRes && setsRes.ok) {
@@ -388,27 +472,39 @@ export const ProjectsView = ({
           if (setsText && setsSig !== lastSetsSig && isMounted) {
             const rawSets = JSON.parse(setsText);
             if (Array.isArray(rawSets)) {
-              lastSetsSig = setsSig;
-              const normalizedSets = rawSets.map(normalizeSetDoc);
-              setLocalSets((prev) => {
-                const byId = new Map<string, any>();
-                for (const s of prev) {
-                  if (s?.id) byId.set(String(s.id), s);
-                }
-                for (const s of normalizedSets) {
-                  if (s?.id) byId.set(String(s.id), { ...(byId.get(String(s.id)) || {}), ...s });
-                }
-                return Array.from(byId.values());
-              });
+              if (rawSets.length > 0) {
+                lastSetsSig = setsSig;
+                const normalizedSets = rawSets.map(normalizeSetDoc);
+                setLocalSets((prev) => {
+                  const byId = new Map<string, any>();
+                  for (const s of prev) {
+                    if (s?.id) byId.set(String(s.id), s);
+                  }
+                  for (const s of normalizedSets) {
+                    if (s?.id) byId.set(String(s.id), { ...(byId.get(String(s.id)) || {}), ...s });
+                  }
+                  return Array.from(byId.values());
+                });
+                try {
+                  localStorage.setItem(`meb_cache:/api/db/col/${setsPrefix}`, JSON.stringify(rawSets));
+                } catch (_) {}
+              }
               setLoadingSets(false);
-              try {
-                localStorage.setItem(`meb_cache:/api/db/col/${setsPrefix}`, JSON.stringify(rawSets));
-              } catch (_) {}
             }
           }
+        } else if (emptyAttempts >= 3) {
+          setLoadingSets(false);
         }
-      } catch (_) {} finally {
+      } catch (_) {
+        shouldQuickRetry = true;
+      } finally {
         isFetching = false;
+        if (isMounted && shouldQuickRetry && emptyAttempts < 4) {
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = setTimeout(() => {
+            syncProjectsAndSetsFromServer();
+          }, 2000 * Math.max(1, emptyAttempts));
+        }
       }
     };
 
@@ -433,6 +529,7 @@ export const ProjectsView = ({
 
     return () => {
       isMounted = false;
+      if (retryTimer) clearTimeout(retryTimer);
       clearInterval(intervalId);
       window.removeEventListener("focus", handleFocusOrSync);
       window.removeEventListener("meb_sync_completed", handleSyncEvent);
@@ -2802,6 +2899,25 @@ export const ProjectsView = ({
                             <button onClick={(e) => { e.stopPropagation(); onLoadProject(project); setOpenMenuId(null); }} className="w-full text-left px-4 py-2 bg-blue-50 text-blue-600 text-xs font-bold flex items-center gap-2">
                               <ArrowRight className="w-4 h-4" /> Открыть
                             </button>
+                            {onDuplicateProject && (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenMenuId(null);
+                                  if (hasMultipleVariants) {
+                                    setDuplicateVariantPickerModal({
+                                      variants,
+                                      groupTitle: project.name || "Проект",
+                                    });
+                                  } else {
+                                    onDuplicateProject(project);
+                                  }
+                                }}
+                                className="w-full text-left px-4 py-2 hover:bg-teal-50 text-xs font-bold text-teal-700 flex items-center gap-2"
+                              >
+                                <Copy className="w-4 h-4" /> Создать на основании
+                              </button>
+                            )}
                             {(userRole === "manager" || userRole === "admin") && (
                               <button onClick={(e) => { onOpenSpecification(project); setOpenMenuId(null); }} className="w-full text-left px-4 py-2 hover:bg-gray-50 text-xs font-medium text-blue-600 flex items-center gap-2">
                                 <ClipboardList className="w-4 h-4" /> {project.status === "sent" || project.status === "transferred" || project.status === "formalized" ? "Спецификация" : "Оформить"}
@@ -3045,6 +3161,95 @@ export const ProjectsView = ({
         )}
       </div>
 
+      {/* Modal: Pick Variant for "Создать на основании" */}
+      {duplicateVariantPickerModal && onDuplicateProject && (
+        <div
+          className="fixed inset-0 z-[1000] flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm animate-in fade-in duration-200"
+          onClick={() => setDuplicateVariantPickerModal(null)}
+        >
+          <div
+            className="bg-white rounded-3xl p-6 max-w-lg w-full shadow-2xl border border-gray-100 flex flex-col max-h-[85vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between mb-3 pb-3 border-b border-gray-100">
+              <h3 className="font-bold text-gray-900 text-lg flex items-center gap-2">
+                <Copy className="w-5 h-5 text-teal-600" />
+                Создать на основании
+              </h3>
+              <button
+                type="button"
+                onClick={() => setDuplicateVariantPickerModal(null)}
+                className="p-1 hover:bg-gray-100 rounded-full text-gray-400 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <p className="text-xs text-gray-500 mb-4">
+              У проекта <strong className="text-gray-900">{duplicateVariantPickerModal.groupTitle}</strong> несколько вариантов расчёта. Выберите, на основании какого варианта создать копию:
+            </p>
+            <div className="overflow-y-auto space-y-2 pr-1 flex-1">
+              {duplicateVariantPickerModal.variants.map((variant, idx) => {
+                const vPrice = computeProjectPrice(variant);
+                const statusLabel =
+                  variant.status === "sent" || variant.status === "formalized"
+                    ? "Оформлен"
+                    : variant.status === "transferred" || variant.status === "production_transferred"
+                      ? "В работе"
+                      : "Черновик";
+                const updatedDate = variant.updatedAt || variant.createdAt;
+                return (
+                  <button
+                    key={variant.id}
+                    type="button"
+                    onClick={() => {
+                      setDuplicateVariantPickerModal(null);
+                      onDuplicateProject(variant);
+                    }}
+                    className="w-full text-left flex items-center justify-between gap-3 p-3.5 bg-gray-50 hover:bg-teal-50 rounded-2xl border border-gray-200 hover:border-teal-300 transition-all cursor-pointer group"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="text-[10px] font-black text-gray-400 uppercase">
+                          Вариант {idx + 1}
+                        </span>
+                        <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-white border border-gray-200 text-gray-600">
+                          {statusLabel}
+                        </span>
+                      </div>
+                      <div className="font-bold text-sm text-gray-900 truncate mt-0.5 group-hover:text-teal-800">
+                        {variant.name || "Без названия"}
+                      </div>
+                      {updatedDate && (
+                        <div className="text-[11px] text-gray-400 mt-0.5">
+                          {new Date(updatedDate).toLocaleDateString("ru-RU")}
+                        </div>
+                      )}
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="font-black text-sm text-gray-900 whitespace-nowrap">
+                        {vPrice.toLocaleString("ru-RU")} ₽
+                      </div>
+                      <div className="text-[11px] font-bold text-teal-600 mt-0.5">
+                        Выбрать →
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="pt-4 mt-3 border-t border-gray-100 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setDuplicateVariantPickerModal(null)}
+                className="px-4 py-2 text-xs font-bold text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-xl transition-colors cursor-pointer"
+              >
+                Отмена
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Modal: Add Standalone Project to Set */}
       {addProjectToSetModal && (() => {
         const activeSet = localSets.find(s => s.id === addProjectToSetModal.id) || addProjectToSetModal;
@@ -3134,6 +3339,7 @@ export const ProjectsView = ({
                   : p
               )
             );
+            onProjectDealUpdated?.(projId, newDealId || null);
           }}
         />
       )}

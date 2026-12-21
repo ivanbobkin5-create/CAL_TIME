@@ -241,6 +241,8 @@ export const ProjectAnalyticsModal = ({
 
       const qty = parseFloat(row.qty) || 1;
       const retailTotal = row.netPaid !== undefined ? row.netPaid : row.total;
+      // For salon/designer: rawPrice already includes the production's material trade markup as the sold material price.
+      // Never expose basePurchasePrice or production's material markup to salons.
       let baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
       let appliedMCoeff = 1;
 
@@ -373,7 +375,14 @@ export const ProjectAnalyticsModal = ({
           (row.type === "product" && !rawProd) ||
           (row.type === "service" && (row.isFromProduction || row.isProductionService || row.createdByProduction));
 
-        let baseUnitCost = row.rawPrice || (coef ? (totalRev / qty) / coef : (totalRev / qty)) || 0;
+        const isSalonOrDesignerRole = companyType === "Салон" || companyType === "Дизайнер";
+        const isMaterialRow = row.type === "material" || row.type === "edge" || row.isCustomFacade;
+        // For production: expense is the manager-entered/saved base sheet cost (basePurchasePrice).
+        // For salon/designer: expense is the price WITH material trade markup (rawPrice) as sold to them, with no mention of production's margin.
+        let baseUnitCost =
+          (!isSalonOrDesignerRole && isMaterialRow && row.basePurchasePrice !== undefined && row.basePurchasePrice > 0)
+            ? row.basePurchasePrice
+            : (row.rawPrice || (coef ? (totalRev / qty) / coef : (totalRev / qty)) || 0);
         let appliedMCoeff = 1;
 
         if (row.isStandardEquipment) {
@@ -384,14 +393,12 @@ export const ProjectAnalyticsModal = ({
           if (row.rawProduct?.purchasePrice !== undefined) {
             baseUnitCost = row.rawProduct.purchasePrice;
             appliedMCoeff = mCoeff;
-          } else {
+          } else if (isSalonOrDesignerRole) {
             const rowCoefVal = parseFloat(row.coef) || coef || 1.0;
             const hasCoeffAlready = row.rawPrice && rowCoefVal && Math.abs((totalRev / (row.rawPrice * qty)) - rowCoefVal) < 0.1;
-            if (hasCoeffAlready) {
-              appliedMCoeff = mCoeff;
-            } else {
-              appliedMCoeff = 1;
-            }
+            appliedMCoeff = hasCoeffAlready ? mCoeff : 1;
+          } else {
+            appliedMCoeff = 1;
           }
         }
 

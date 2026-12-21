@@ -2,6 +2,90 @@ import React, { useRef, useState, useMemo, useEffect } from "react";
 import { Phone, User, MessageSquare, Send, CheckCircle2, Image as ImageIcon, Briefcase, FileText, Printer, Download, Paperclip, Loader2 } from "lucide-react";
 import { attachDocumentPdfToBitrix24Deal, isBitrix24ModeActive, resizeBitrix24WindowToContent } from "../../services/bitrix24";
 import { buildProjectsSummary } from "../../lib/projectSummary";
+import { Bitrix24Modal } from "./Bitrix24Modal";
+
+const sanitizeCssColorForCanvas = (value: string, fallback = "rgb(17, 24, 39)"): string => {
+  if (!value || !/(oklch|oklab|lab\(|lch\(|color-mix\(|color\()/i.test(value)) return value;
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = 1;
+    canvas.height = 1;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return fallback;
+    ctx.fillStyle = value;
+    const resolved = ctx.fillStyle;
+    if (resolved && !/(oklch|oklab|lab\(|lch\(|color-mix\(|color\()/i.test(resolved)) {
+      return resolved;
+    }
+  } catch (_) {}
+  return fallback;
+};
+
+const sanitizeClonedDocumentForHtml2Canvas = (clonedDoc: Document) => {
+  // Replace oklch/oklab/color-mix in inline style tags so html2canvas stylesheet parser never throws
+  try {
+    const styleEls = clonedDoc.querySelectorAll("style");
+    styleEls.forEach((styleEl) => {
+      const css = styleEl.textContent || "";
+      if (/(oklch|oklab|color-mix|lch\(|lab\()/i.test(css)) {
+        // Strip @media print hides and neutralize unsupported color functions inside rules
+        const sanitized = css.replace(/(oklch|oklab|lch|lab)\([^)]*\)/gi, (match) =>
+          sanitizeCssColorForCanvas(match, "#312e81")
+        ).replace(/color-mix\([^)]*\([^)]*\)[^)]*\)|color-mix\([^)]*\)/gi, "#eef2ff");
+        styleEl.textContent = sanitized;
+      }
+    });
+  } catch (_) {}
+
+  try {
+    const win = clonedDoc.defaultView;
+    if (!win) return;
+    const root = clonedDoc.getElementById("kp-capture-root") || clonedDoc.body;
+    const allEls = [root, ...Array.from(root.querySelectorAll("*"))];
+    allEls.forEach((node) => {
+      const el = node as HTMLElement;
+      if (!el?.style) return;
+      const cs = win.getComputedStyle(el);
+      const colorProps: Array<[string, string]> = [
+        ["color", "#1f2937"],
+        ["backgroundColor", "transparent"],
+        ["borderTopColor", "#e5e7eb"],
+        ["borderRightColor", "#e5e7eb"],
+        ["borderBottomColor", "#e5e7eb"],
+        ["borderLeftColor", "#e5e7eb"],
+        ["outlineColor", "transparent"],
+      ];
+      for (const [prop, fallback] of colorProps) {
+        const val = (cs as any)[prop];
+        if (typeof val === "string" && /(oklch|oklab|lab\(|lch\(|color-mix\(|color\()/i.test(val)) {
+          (el.style as any)[prop] = sanitizeCssColorForCanvas(val, fallback);
+        }
+      }
+      if (cs.backgroundImage && /(oklch|oklab|lab\(|lch\(|color-mix\()/i.test(cs.backgroundImage)) {
+        el.style.backgroundImage = "none";
+        if (!el.style.backgroundColor || el.style.backgroundColor === "transparent") {
+          el.style.backgroundColor = "#eef2ff";
+        }
+      }
+      if (cs.boxShadow && /(oklch|oklab|lab\(|lch\(|color-mix\()/i.test(cs.boxShadow)) {
+        el.style.boxShadow = "none";
+      }
+    });
+
+    // Guarantee white text on deep indigo summary card inside PDF capture
+    const summaryEl = clonedDoc.getElementById("kp-total-summary") as HTMLElement | null;
+    if (summaryEl) {
+      summaryEl.style.backgroundColor = "#312e81";
+      summaryEl.style.color = "#ffffff";
+      summaryEl.querySelectorAll("*").forEach((child) => {
+        const ch = child as HTMLElement;
+        if (ch.style) {
+          ch.style.color = ch.dataset.muted === "true" ? "#e0e7ff" : "#ffffff";
+        }
+      });
+    }
+  } catch (_) {}
+};
 
 export const CommercialProposalPrintView = ({
   projects,
@@ -9,6 +93,10 @@ export const CommercialProposalPrintView = ({
   specificationConfig,
   employees: initialEmployees = [],
   catalogProducts = [],
+  companyId,
+  userId,
+  showAlert,
+  onProjectDealUpdated,
   onClose,
 }: {
   projects: any[];
@@ -16,6 +104,10 @@ export const CommercialProposalPrintView = ({
   specificationConfig?: any;
   employees?: any[];
   catalogProducts?: any[];
+  companyId?: string;
+  userId?: string;
+  showAlert?: (title: string, message: string) => void;
+  onProjectDealUpdated?: (projectId: string, newDealId: string | null) => void;
   onClose: () => void;
 }) => {
   const summary = useMemo(() => {
@@ -55,31 +147,123 @@ export const CommercialProposalPrintView = ({
   const [showItemPrices, setShowItemPrices] = useState(true);
   const [showDetailedMaterials, setShowDetailedMaterials] = useState(true);
   const [showDetailedHardware, setShowDetailedHardware] = useState(true);
+  const [showHardwarePrices, setShowHardwarePrices] = useState<boolean>(
+    () => specificationConfig?.showHardwarePrices === true
+  );
   const [showSketches, setShowSketches] = useState(true);
   const [showManagerCard, setShowManagerCard] = useState(true);
   const [showCustomIntro, setShowCustomIntro] = useState(true);
   const [showAlternatives, setShowAlternatives] = useState(true);
   const [isGeneratingPdf, setIsGeneratingPdf] = useState(false);
   const [pdfStatus, setPdfStatus] = useState("");
+  const [pdfError, setPdfError] = useState<string | null>(null);
+  const [linkedDealIdOverride, setLinkedDealIdOverride] = useState<string | null>(null);
+  const [showLinkDealModal, setShowLinkDealModal] = useState(false);
+  const [pendingAttachAfterLink, setPendingAttachAfterLink] = useState(false);
+
+  useEffect(() => {
+    setShowHardwarePrices(specificationConfig?.showHardwarePrices === true);
+  }, [specificationConfig?.showHardwarePrices]);
+
+  const pdfFileNameBase = useMemo(() => {
+    const names = (projects || [])
+      .map((p: any) => String(p?.name || "").trim())
+      .filter(Boolean);
+    const rawTitle = names.length > 0 ? names.join(" + ") : (setData?.name || "Коммерческое предложение");
+    return rawTitle.replace(/[\\/:*?"<>|]+/g, "_").replace(/\s+/g, " ").trim().slice(0, 120) || "КП_Проект";
+  }, [projects, setData]);
+
+  const resolvedDealId = useMemo(() => {
+    if (linkedDealIdOverride) return linkedDealIdOverride;
+    const mainProj = projects?.[0];
+    const idStr = String(
+      mainProj?.bitrix24DealId ||
+      mainProj?.b24DealId ||
+      mainProj?.dealId ||
+      mainProj?.data?.bitrix24DealId ||
+      mainProj?.data?.b24DealId ||
+      mainProj?.data?.dealId ||
+      specificationConfig?.dealId ||
+      ""
+    ).trim();
+    if (idStr) return idStr;
+    const m = String(mainProj?.id || "").match(/b24_deal_(\d+)/);
+    return m ? m[1] : "";
+  }, [linkedDealIdOverride, projects, specificationConfig]);
+
+  const buildPdfOptions = () => ({
+    margin: 10,
+    filename: `${pdfFileNameBase}.pdf`,
+    image: { type: "jpeg" as const, quality: 0.96 },
+    html2canvas: {
+      scale: 2,
+      useCORS: true,
+      allowTaint: false,
+      logging: false,
+      backgroundColor: "#ffffff",
+      onclone: (clonedDoc: Document) => sanitizeClonedDocumentForHtml2Canvas(clonedDoc),
+    },
+    jsPDF: { unit: "mm", format: "a4", orientation: "portrait" as const },
+  });
 
   const handleDownloadPdfFile = async () => {
     if (!contentRef.current) return;
     setIsGeneratingPdf(true);
+    setPdfError(null);
     setPdfStatus("Формирование PDF...");
     try {
-      const html2pdf = (await import("html2pdf.js")).default;
-      const opt = {
-        margin: 10,
-        filename: `КП_Проект_${proposalNumber}.pdf`,
-        image: { type: "jpeg" as const, quality: 0.98 },
-        html2canvas: { scale: 2, useCORS: true, logging: false },
-        jsPDF: { unit: "mm", format: "a4", orientation: "portrait" as const }
-      };
-      await html2pdf().set(opt).from(contentRef.current).save();
+      const html2pdfMod: any = await import("html2pdf.js");
+      const html2pdf = html2pdfMod?.default || html2pdfMod;
+      if (typeof html2pdf !== "function") {
+        throw new Error("Библиотека PDF не инициализировалась");
+      }
+      await html2pdf().set(buildPdfOptions()).from(contentRef.current).save();
       setPdfStatus("Файл скачан!");
     } catch (err: any) {
       console.error("PDF download error:", err);
-      setPdfStatus("Ошибка скачивания PDF");
+      setPdfStatus("");
+      setPdfError("Не удалось сформировать PDF автоматически. Нажмите «Печать через браузер» и выберите «Сохранить как PDF» — имя файла подставится автоматически.");
+    } finally {
+      setIsGeneratingPdf(false);
+      setTimeout(() => setPdfStatus(""), 3000);
+    }
+  };
+
+  const attachPdfWithDealId = async (dealIdToUse: string) => {
+    if (!contentRef.current) return;
+    const mainProj = projects?.[0];
+    setIsGeneratingPdf(true);
+    setPdfError(null);
+    setPdfStatus("Создание PDF файла...");
+
+    try {
+      const html2pdfMod: any = await import("html2pdf.js");
+      const html2pdf = html2pdfMod?.default || html2pdfMod;
+      if (typeof html2pdf !== "function") {
+        throw new Error("Библиотека PDF не инициализировалась");
+      }
+      const pdfBase64 = await html2pdf().set(buildPdfOptions()).from(contentRef.current).outputPdf("datauristring");
+
+      setPdfStatus("Отправка в Таймлайн Битрикс24...");
+      const res = await attachDocumentPdfToBitrix24Deal({
+        companyId: companyId || mainProj?.companyId || specificationConfig?.companyId,
+        dealId: dealIdToUse,
+        docName: pdfFileNameBase,
+        pdfBase64,
+        commentText: `📄 [b]Коммерческое предложение «${pdfFileNameBase}»[/b] успешно сформировано и прикреплено к сделке!\nИтоговая сумма: ${(totalSum || 0).toLocaleString()} ₽`
+      });
+
+      if (res.success) {
+        if (showAlert) {
+          showAlert("Успех", "Документ КП в формате PDF прикреплен в Таймлайн сделки Битрикс24!");
+        }
+        setPdfStatus("Прикреплено к сделке!");
+      } else {
+        setPdfError(res.message || "Не удалось прикрепить КП к сделке.");
+      }
+    } catch (err: any) {
+      console.error("Error attaching PDF to B24:", err);
+      setPdfError("Ошибка генерации или отправки PDF файла в Битрикс24.");
     } finally {
       setIsGeneratingPdf(false);
       setTimeout(() => setPdfStatus(""), 3000);
@@ -88,51 +272,12 @@ export const CommercialProposalPrintView = ({
 
   const handleAttachPdfToBitrix24 = async () => {
     if (!contentRef.current) return;
-    const mainProj = projects?.[0];
-    const dealId = mainProj?.data?.b24DealId || mainProj?.b24DealId || specificationConfig?.dealId;
-
-    if (!dealId) {
-      alert("Сделка Битрикс24 не определена. Откройте КП из сделки Битрикс24 или укажите ID сделки в заказе.");
+    if (!resolvedDealId) {
+      setPendingAttachAfterLink(true);
+      setShowLinkDealModal(true);
       return;
     }
-
-    setIsGeneratingPdf(true);
-    setPdfStatus("Создание PDF файла...");
-
-    try {
-      const html2pdf = (await import("html2pdf.js")).default;
-      const opt = {
-        margin: 10,
-        filename: `КП_Проект_${proposalNumber}.pdf`,
-        image: { type: "jpeg" as const, quality: 0.98 },
-        html2canvas: { scale: 2, useCORS: true, logging: false },
-        jsPDF: { unit: "mm", format: "a4", orientation: "portrait" as const }
-      };
-
-      const pdfBase64 = await html2pdf().set(opt).from(contentRef.current).outputPdf("datauristring");
-
-      setPdfStatus("Отправка в Таймлайн Битрикс24...");
-      const res = await attachDocumentPdfToBitrix24Deal({
-        companyId: mainProj?.companyId || specificationConfig?.companyId,
-        dealId,
-        docName: `Коммерческое_Предложение_${proposalNumber}`,
-        pdfBase64,
-        commentText: `📄 [b]Коммерческое предложение (${proposalNumber})[/b] успешно сформировано и прикреплено к сделке!\nИтоговая сумма: ${(totalSum || 0).toLocaleString()} ₽`
-      });
-
-      if (res.success) {
-        alert("✅ Документ КП в формате PDF прикреплен в Таймлайн сделки Битрикс24!");
-        setPdfStatus("Прикреплено к сделке!");
-      } else {
-        alert(`⚠️ ${res.message}`);
-      }
-    } catch (err: any) {
-      console.error("Error attaching PDF to B24:", err);
-      alert("Ошибка генерации или отправки PDF файла в Битрикс24");
-    } finally {
-      setIsGeneratingPdf(false);
-      setTimeout(() => setPdfStatus(""), 3000);
-    }
+    await attachPdfWithDealId(resolvedDealId);
   };
 
   // Config variables
@@ -389,7 +534,15 @@ export const CommercialProposalPrintView = ({
   }, [setData]);
 
   const handlePrint = () => {
+    const prevTitle = document.title;
+    document.title = pdfFileNameBase;
+    const restoreTitle = () => {
+      document.title = prevTitle;
+      window.removeEventListener("afterprint", restoreTitle);
+    };
+    window.addEventListener("afterprint", restoreTitle);
     window.print();
+    setTimeout(restoreTitle, 3000);
   };
 
   const cleanDecorValue = (val: any) => {
@@ -582,6 +735,21 @@ export const CommercialProposalPrintView = ({
             color-adjust: exact !important;
           }
 
+          /* Force crisp white text on the deep indigo summary card in Print / PDF */
+          #kp-total-summary {
+            background: #312e81 !important;
+            background-color: #312e81 !important;
+            color: #ffffff !important;
+            -webkit-print-color-adjust: exact !important;
+            print-color-adjust: exact !important;
+          }
+          #kp-total-summary * {
+            color: #ffffff !important;
+          }
+          #kp-total-summary [data-muted="true"] {
+            color: #e0e7ff !important;
+          }
+
           /* BREAK PAGES GRACEFULLY WITHOUT CUTTING CHARACTERS OR BADGES MIDDLE-ROW */
           .break-inside-avoid {
             break-inside: avoid !important;
@@ -668,6 +836,18 @@ export const CommercialProposalPrintView = ({
               <span className="text-xs font-bold text-gray-700">Фурнитура</span>
             </label>
 
+            {showDetailedHardware && (
+              <label className="flex items-center gap-3 py-2 px-3 bg-indigo-50/60 hover:bg-indigo-50 rounded-xl cursor-pointer transition-all ml-3 border border-indigo-100/70">
+                <input
+                  type="checkbox"
+                  checked={showHardwarePrices}
+                  onChange={(e) => setShowHardwarePrices(e.target.checked)}
+                  className="w-4 h-4 rounded text-indigo-600 border-gray-300 focus:ring-indigo-500"
+                />
+                <span className="text-xs font-bold text-indigo-800">Цены на фурнитуру</span>
+              </label>
+            )}
+
             <label className="flex items-center gap-3 py-2 px-3 bg-gray-50 hover:bg-gray-100 rounded-xl cursor-pointer transition-all">
               <input
                 type="checkbox"
@@ -689,9 +869,16 @@ export const CommercialProposalPrintView = ({
             </label>
           </div>
 
+          {pdfError && (
+            <div className="mb-3 p-3 bg-rose-50 border border-rose-200 rounded-2xl text-[11px] text-rose-800 font-medium leading-snug">
+              {pdfError}
+            </div>
+          )}
+
           <div className="space-y-2.5">
             {/* Download PDF file button */}
             <button
+              type="button"
               onClick={handleDownloadPdfFile}
               disabled={isGeneratingPdf}
               className="w-full flex items-center justify-center gap-2 py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-extrabold rounded-2xl transition-all shadow-md active:scale-[0.98] text-xs cursor-pointer disabled:opacity-50"
@@ -702,6 +889,7 @@ export const CommercialProposalPrintView = ({
 
             {/* Attach PDF directly to Bitrix24 Deal Timeline */}
             <button
+              type="button"
               onClick={handleAttachPdfToBitrix24}
               disabled={isGeneratingPdf}
               className="w-full flex items-center justify-center gap-2 py-3 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold rounded-2xl transition-all shadow-md active:scale-[0.98] text-xs cursor-pointer disabled:opacity-50"
@@ -712,6 +900,7 @@ export const CommercialProposalPrintView = ({
 
             {/* Native browser print option */}
             <button
+              type="button"
               onClick={handlePrint}
               className="w-full flex items-center justify-center gap-2 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded-xl transition-all text-xs cursor-pointer active:scale-[0.98]"
             >
@@ -720,6 +909,7 @@ export const CommercialProposalPrintView = ({
             </button>
 
             <button
+              type="button"
               onClick={onClose}
               className="w-full py-2.5 bg-gray-50 hover:bg-gray-100 text-gray-500 font-bold rounded-xl transition-all text-xs cursor-pointer active:scale-[0.98]"
             >
@@ -736,7 +926,7 @@ export const CommercialProposalPrintView = ({
         <div id="kp-printable-area" className="flex-1 bg-white rounded-3xl p-8 sm:p-12 shadow-2xl border border-gray-100 h-fit max-w-[210mm] overflow-x-auto min-h-[297mm] animate-in fade-in zoom-in-95 duration-300 print:shadow-none print:border-none print:p-0">
           
           {/* THE CAPTURE TARGET */}
-          <div ref={contentRef} className="text-gray-800 text-xs leading-relaxed max-w-[190mm]_mx-auto bg-white" style={{ fontFamily: '"Inter", sans-serif' }}>
+          <div id="kp-capture-root" ref={contentRef} className="text-gray-800 text-xs leading-relaxed max-w-[190mm] mx-auto bg-white" style={{ fontFamily: '"Inter", sans-serif' }}>
             
             {/* 1. HEADER HERO BANNER (Title left, Company logo right) */}
             <div className="flex items-center justify-between border-b pb-6 border-gray-100 gap-6">
@@ -1004,16 +1194,23 @@ export const CommercialProposalPrintView = ({
                                     )}
                                   </div>
                                 </div>
-                                {qtyDisplay && (
-                                  <span className="text-[10.5px] font-medium text-slate-600 whitespace-nowrap tabular-nums shrink-0">
-                                    {qtyDisplay}
-                                  </span>
-                                )}
-                              </div>
-                            );
-                          })}
+                                  <div className="flex items-baseline gap-3 shrink-0">
+                                    {qtyDisplay && (
+                                      <span className="text-[10.5px] font-medium text-slate-600 whitespace-nowrap tabular-nums">
+                                        {qtyDisplay}
+                                      </span>
+                                    )}
+                                    {showHardwarePrices && (Number(h.total || h.price || 0) > 0) && (
+                                      <span className="text-[10.5px] font-bold text-slate-900 whitespace-nowrap tabular-nums">
+                                        {Math.round(Number(h.total || (Number(h.price || 0) * (parseFloat(rawQty) || 1)))).toLocaleString("ru-RU")} ₽
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
-                      </div>
                     )}
                   </div>
                 );
@@ -1088,28 +1285,32 @@ export const CommercialProposalPrintView = ({
             )}
 
             {/* 5. TOTAL EXECUTIVES SUMMARY */}
-            <div className="mt-8 bg-indigo-900 text-white rounded-3xl p-6 shadow-md flex justify-between items-center flex-wrap gap-4 break-inside-avoid">
+            <div
+              id="kp-total-summary"
+              className="mt-8 rounded-3xl p-6 shadow-md flex justify-between items-center flex-wrap gap-4 break-inside-avoid"
+              style={{ backgroundColor: "#312e81", color: "#ffffff" }}
+            >
               <div className="space-y-1.5 text-left">
-                <span className="text-indigo-200 font-extrabold tracking-widest uppercase text-[10px]">
+                <span data-muted="true" className="font-extrabold tracking-widest uppercase text-[10px]" style={{ color: "#e0e7ff" }}>
                   Общие итоги предложения
                 </span>
-                <p className="text-xl font-extrabold font-sans">
+                <p className="text-xl font-extrabold font-sans" style={{ color: "#ffffff" }}>
                   Итоговая стоимость проекта:
                 </p>
-                <div className="text-[10px] text-indigo-200 flex flex-wrap gap-x-3 gap-y-1 font-medium pb-1.5">
-                  <span>Материалы: {config.includes.materials ? "Включены" : "Отдельно"}</span>
-                  <span>Фурнитура: {config.includes.hardware ? "Включены" : "Отдельно"}</span>
-                  <span>Услуги: {config.includes.services ? "Включены" : "Отдельно"}</span>
-                  <span>Сборка: {config.includes.assembly ? "Включена" : "Отдельно"}</span>
-                  <span>Доставка: {config.includes.delivery ? "Включена" : "Отдельно"}</span>
+                <div data-muted="true" className="text-[10px] flex flex-wrap gap-x-3 gap-y-1 font-medium pb-1.5" style={{ color: "#e0e7ff" }}>
+                  <span data-muted="true">Материалы: {config.includes.materials ? "Включены" : "Отдельно"}</span>
+                  <span data-muted="true">Фурнитура: {config.includes.hardware ? "Включены" : "Отдельно"}</span>
+                  <span data-muted="true">Услуги: {config.includes.services ? "Включены" : "Отдельно"}</span>
+                  <span data-muted="true">Сборка: {config.includes.assembly ? "Включена" : "Отдельно"}</span>
+                  <span data-muted="true">Доставка: {config.includes.delivery ? "Включена" : "Отдельно"}</span>
                 </div>
               </div>
 
               <div className="text-right">
-                <span className="text-2xl font-black text-white tracking-tight">
+                <span className="text-2xl font-black tracking-tight" style={{ color: "#ffffff" }}>
                   {(totalSum || 0).toLocaleString()} ₽
                 </span>
-                <p className="text-[10px] text-indigo-200">Действительно в течение 14 дней</p>
+                <p data-muted="true" className="text-[10px]" style={{ color: "#e0e7ff" }}>Действительно в течение 14 дней</p>
               </div>
             </div>
 
@@ -1166,6 +1367,32 @@ export const CommercialProposalPrintView = ({
         </div>
 
       </div>
+
+      {showLinkDealModal && projects?.[0] && (
+        <Bitrix24Modal
+          project={projects[0]}
+          companyId={companyId || projects[0]?.companyId || specificationConfig?.companyId || ""}
+          userId={userId}
+          onClose={() => {
+            setShowLinkDealModal(false);
+            setPendingAttachAfterLink(false);
+          }}
+          showAlert={(title, msg) => {
+            if (showAlert) showAlert(title, msg);
+          }}
+          onDealUpdated={(projId, newDealId) => {
+            setLinkedDealIdOverride(newDealId || null);
+            onProjectDealUpdated?.(projId, newDealId || null);
+            if (newDealId && pendingAttachAfterLink) {
+              setShowLinkDealModal(false);
+              setPendingAttachAfterLink(false);
+              setTimeout(() => {
+                attachPdfWithDealId(newDealId);
+              }, 150);
+            }
+          }}
+        />
+      )}
 
     </div>
   );

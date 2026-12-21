@@ -82,13 +82,21 @@ interface ManagerSalariesViewProps {
   companyName?: string;
   currentUser: any; // User object from App.tsx
   companyEmployees: any[]; // Employees from company
+  customOrderCategories?: Array<{
+    id: string;
+    name: string;
+    supplierName?: string;
+    coefficient?: number;
+    specialSalaryConditions?: boolean;
+  }>;
 }
 
 export const ManagerSalariesView: React.FC<ManagerSalariesViewProps> = ({
   companyId,
   companyName = 'Мебельная компания',
   currentUser,
-  companyEmployees = []
+  companyEmployees = [],
+  customOrderCategories = []
 }) => {
   const [periodMode, setPeriodMode] = useState<'month' | '3months' | 'year' | 'custom'>('month');
   const [selectedMonth, setSelectedMonth] = useState<string>(
@@ -1775,6 +1783,85 @@ export const ManagerSalariesView: React.FC<ManagerSalariesViewProps> = ({
                 </div>
               )}
             </div>
+
+            {/* Special salary conditions for custom order categories */}
+            {customOrderCategories.filter((c) => c.specialSalaryConditions).length > 0 && (
+              <div className="p-4 bg-amber-50/70 rounded-2xl border border-amber-200 space-y-3">
+                <div>
+                  <div className="font-bold text-amber-950 text-xs flex items-center gap-1.5">
+                    <Sparkles className="w-4 h-4 text-amber-600" />
+                    Особые условия ЗП по заказным категориям
+                  </div>
+                  <div className="text-[11px] text-amber-800/80 mt-0.5">
+                    Категории отмечены галочкой «Особые условия ЗП менеджера» в разделе «Настройки» → «Товары». Задайте для каждой процент (%) или фиксированную выплату (₽).
+                  </div>
+                </div>
+                <div className="space-y-2.5">
+                  {customOrderCategories
+                    .filter((c) => c.specialSalaryConditions)
+                    .map((cat) => {
+                      const existingRule = editingPolicy.customCategoryRules?.[cat.id] || {
+                        categoryId: cat.id,
+                        categoryName: cat.name,
+                        mode: 'percent' as const,
+                        value: 0,
+                      };
+                      const updateRule = (patch: Partial<{ mode: 'percent' | 'fixed'; value: number }>) => {
+                        setEditingPolicy({
+                          ...editingPolicy,
+                          customCategoryRules: {
+                            ...(editingPolicy.customCategoryRules || {}),
+                            [cat.id]: {
+                              ...existingRule,
+                              categoryId: cat.id,
+                              categoryName: cat.name,
+                              ...patch,
+                            },
+                          },
+                        });
+                      };
+                      return (
+                        <div
+                          key={cat.id}
+                          className="bg-white rounded-xl border border-amber-200/80 p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-bold text-slate-900 text-xs truncate">
+                              {cat.name}
+                            </div>
+                            {cat.supplierName && (
+                              <div className="text-[10px] text-slate-500">
+                                Поставщик: {cat.supplierName}
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <select
+                              value={existingRule.mode}
+                              onChange={(e) => updateRule({ mode: e.target.value as 'percent' | 'fixed' })}
+                              className="px-2.5 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-xs font-bold text-slate-800 outline-none focus:ring-2 focus:ring-amber-400"
+                            >
+                              <option value="percent">Процент (%)</option>
+                              <option value="fixed">Фиксированно (₽)</option>
+                            </select>
+                            <input
+                              type="number"
+                              step={existingRule.mode === 'percent' ? '0.1' : '100'}
+                              min="0"
+                              value={existingRule.value}
+                              onChange={(e) => updateRule({ value: parseFloat(e.target.value) || 0 })}
+                              className="w-24 px-2.5 py-1.5 rounded-lg bg-white border border-amber-200 text-xs font-bold text-slate-900 text-right outline-none focus:ring-2 focus:ring-amber-400"
+                            />
+                            <span className="text-xs font-bold text-amber-800 w-4">
+                              {existingRule.mode === 'percent' ? '%' : '₽'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
 
             {/* Conversion Threshold & Extra Bonus */}
             <div className="p-4 bg-emerald-50/50 rounded-2xl border border-emerald-100 space-y-3">
