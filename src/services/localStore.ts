@@ -278,12 +278,38 @@ class LocalStore {
                     typeof (seedDoc as any).data === "string"
                       ? JSON.parse((seedDoc as any).data)
                       : { ...((seedDoc as any).data || {}) };
-                  // NEVER resurrect or overwrite markup coefficients from permanentSeed.json
+                  // NEVER resurrect or overwrite markup coefficients or user-configured settings from permanentSeed.json
                   if (seedObj && typeof seedObj === "object") {
-                    delete seedObj.coefficients;
-                    delete seedObj.standardCoefficients;
-                    delete seedObj.salonCoefficients;
-                    delete seedObj.brandCoefficients;
+                    const protectedKeys = [
+                      "coefficients",
+                      "standardCoefficients",
+                      "salonCoefficients",
+                      "brandCoefficients",
+                      "cutterDiameter",
+                      "sawKerf",
+                      "trimming",
+                      "defaultCuttingType",
+                      "specificationConfig",
+                      "extraAssemblyServices",
+                      "turnkeyAssemblyEnabled",
+                      "minAssemblyPrice",
+                      "assemblyPercentage",
+                      "assemblyPercentages",
+                      "assemblyIncludes",
+                      "deliveryTariffs",
+                      "hardwareKitPrice",
+                      "mapLink",
+                      "catalogServices",
+                      "catalogMaterials",
+                      "customEdgeMapping",
+                      "landingPage",
+                      "readyMadeConfig",
+                      "productCatalogConfig",
+                      "constructor3dSettings",
+                    ];
+                    for (const pk of protectedKeys) {
+                      delete seedObj[pk];
+                    }
                   }
                   const exObj =
                     typeof existing.data === "string"
@@ -361,10 +387,17 @@ class LocalStore {
     needsSync: boolean = true
   ): LocalDoc {
     const now = new Date().toISOString();
+    const existing = this.data.documents[docPath];
+    if (existing && !merge && typeof data === "string" && existing.data === data) {
+      if (existing.isSeedFallback && !needsSync) {
+        existing.isSeedFallback = false;
+      }
+      return existing;
+    }
+
     let dataStr =
       typeof data === "string" ? data : JSON.stringify(stripInternalMetaFlags(data));
 
-    const existing = this.data.documents[docPath];
     if (existing && merge) {
       try {
         const prevObj =
@@ -385,6 +418,9 @@ class LocalStore {
     }
 
     if (existing && existing.data === dataStr) {
+      if (existing.isSeedFallback && !needsSync) {
+        existing.isSeedFallback = false;
+      }
       return existing;
     }
 

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import {
+  AlertTriangle,
   CheckCircle2,
   Download,
   FileSpreadsheet,
@@ -24,7 +25,8 @@ export const PublicDetailedCuttingWidget: React.FC<PublicDetailedCuttingWidgetPr
   companyId,
 }) => {
   const [loading, setLoading] = useState(true);
-  const [companyName, setCompanyName] = useState("Мебельное производство");
+  const [configError, setConfigError] = useState<string | null>(null);
+  const [companyName, setCompanyName] = useState("");
   const [catalogMaterials, setCatalogMaterials] = useState<Record<string, string[]>>({});
   const [ldspBrands, setLdspBrands] = useState<Array<{ brand: string; format?: string; type?: string }>>([]);
   const [trimming, setTrimming] = useState(10);
@@ -44,31 +46,49 @@ export const PublicDetailedCuttingWidget: React.FC<PublicDetailedCuttingWidgetPr
   const [submittedOrder, setSubmittedOrder] = useState<{
     projectId: string;
     emailSent: boolean;
+    emailError?: string;
   } | null>(null);
 
   useEffect(() => {
     let mounted = true;
     async function loadConfig() {
+      const cleanId = (companyId || "").trim();
+      if (!cleanId || ["default", "company", "undefined", "null"].includes(cleanId.toLowerCase())) {
+        if (mounted) {
+          setConfigError("Виджет распила не привязан к компании. Используйте персональную ссылку вида /имя-компании/raspil.");
+          setLoading(false);
+        }
+        return;
+      }
+
+      setConfigError(null);
       try {
-        const res = await fetch(`/api/widget/detailed-cutting/${companyId}/config`);
-        if (res.ok) {
-          const data = await res.json();
-          if (!mounted) return;
-          setCompanyName(data.companyName || "Мебельное производство");
-          if (data.catalogMaterials && typeof data.catalogMaterials === "object") {
-            setCatalogMaterials(data.catalogMaterials);
-          }
-          if (Array.isArray(data.ldspBrands)) {
-            setLdspBrands(data.ldspBrands);
-          }
-          if (typeof data.trimming === "number") setTrimming(data.trimming);
-          if (typeof data.kerf === "number") setKerf(data.kerf);
-          if (data.cuttingType === "nesting" || data.cuttingType === "saw") {
-            setCuttingType(data.cuttingType);
-          }
+        const res = await fetch(`/api/widget/detailed-cutting/${encodeURIComponent(cleanId)}/config`);
+        const data = await res.json().catch(() => ({}));
+        if (!mounted) return;
+        if (!res.ok) {
+          setConfigError(
+            data?.error ||
+              "Компания по этой ссылке не найдена. Проверьте корректность адреса виджета распила."
+          );
+          return;
+        }
+        setCompanyName(data.companyName || "Мебельное производство");
+        if (data.catalogMaterials && typeof data.catalogMaterials === "object") {
+          setCatalogMaterials(data.catalogMaterials);
+        }
+        if (Array.isArray(data.ldspBrands)) {
+          setLdspBrands(data.ldspBrands);
+        }
+        if (typeof data.trimming === "number") setTrimming(data.trimming);
+        if (typeof data.kerf === "number") setKerf(data.kerf);
+        if (data.cuttingType === "nesting" || data.cuttingType === "saw") {
+          setCuttingType(data.cuttingType);
         }
       } catch {
-        // Fallback to default catalog
+        if (mounted) {
+          setConfigError("Не удалось загрузить настройки компании. Попробуйте обновить страницу позже.");
+        }
       } finally {
         if (mounted) setLoading(false);
       }
@@ -96,7 +116,7 @@ export const PublicDetailedCuttingWidget: React.FC<PublicDetailedCuttingWidgetPr
 
     setSubmitting(true);
     try {
-      const res = await fetch(`/api/widget/detailed-cutting/${companyId}/submit`, {
+      const res = await fetch(`/api/widget/detailed-cutting/${encodeURIComponent(companyId.trim())}/submit`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -118,6 +138,7 @@ export const PublicDetailedCuttingWidget: React.FC<PublicDetailedCuttingWidgetPr
       setSubmittedOrder({
         projectId: data.projectId || "",
         emailSent: Boolean(data.emailSent),
+        emailError: data.emailError,
       });
     } catch (err: any) {
       setSubmitError(err?.message || "Ошибка отправки заказа. Попробуйте ещё раз.");
@@ -132,6 +153,24 @@ export const PublicDetailedCuttingWidget: React.FC<PublicDetailedCuttingWidgetPr
         <div className="flex items-center gap-2.5 text-sm font-bold text-gray-600">
           <Loader2 className="w-5 h-5 animate-spin text-emerald-600" />
           <span>Загрузка калькулятора раскроя...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (configError) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-amber-200 rounded-2xl p-6 text-center shadow-sm space-y-3">
+          <div className="w-12 h-12 mx-auto rounded-2xl bg-amber-50 text-amber-600 flex items-center justify-center">
+            <AlertTriangle className="w-6 h-6" />
+          </div>
+          <h1 className="text-lg font-extrabold text-gray-900">
+            Компания не найдена
+          </h1>
+          <p className="text-xs text-gray-600 leading-relaxed">
+            {configError}
+          </p>
         </div>
       </div>
     );
@@ -170,8 +209,13 @@ export const PublicDetailedCuttingWidget: React.FC<PublicDetailedCuttingWidgetPr
                 Заявка успешно отправлена!
               </h2>
               <p className="text-xs text-gray-600 leading-relaxed">
-                Ваш подетальный расчёт сохранён и передан менеджеру компании «{companyName}» вместе со сформированным файлом Excel. Мы свяжемся с вами в ближайшее время.
+                Ваш подетальный расчёт сохранён и передан менеджеру компании «{companyName}». Мы свяжемся с вами в ближайшее время.
               </p>
+              {!submittedOrder.emailSent && (
+                <p className="text-[11px] text-amber-700 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2">
+                  Заявка сохранена в системе компании, но копия на почту сейчас не доставлена. Менеджер увидит расчёт в разделе «Проекты».
+                </p>
+              )}
             </div>
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
               <button

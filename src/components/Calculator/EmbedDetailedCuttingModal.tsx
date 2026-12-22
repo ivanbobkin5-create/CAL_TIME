@@ -1,10 +1,11 @@
-import React, { useState } from "react";
-import { Check, Code2, Copy, ExternalLink, Mail, Save, X } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { AlertTriangle, Check, Code2, Copy, ExternalLink, Mail, Save, X } from "lucide-react";
 
 interface EmbedDetailedCuttingModalProps {
   isOpen: boolean;
   onClose: () => void;
   companyId: string;
+  companySlug?: string;
   companyName?: string;
   notificationEmail: string;
   onSaveNotificationEmail: (email: string) => Promise<void> | void;
@@ -14,6 +15,7 @@ export const EmbedDetailedCuttingModal: React.FC<EmbedDetailedCuttingModalProps>
   isOpen,
   onClose,
   companyId,
+  companySlug,
   companyName,
   notificationEmail,
   onSaveNotificationEmail,
@@ -24,13 +26,24 @@ export const EmbedDetailedCuttingModal: React.FC<EmbedDetailedCuttingModalProps>
   const [savingEmail, setSavingEmail] = useState(false);
   const [emailSaved, setEmailSaved] = useState(false);
 
+  useEffect(() => {
+    setEmailInput(notificationEmail || "");
+  }, [notificationEmail]);
+
   if (!isOpen) return null;
 
   const origin = typeof window !== "undefined" ? window.location.origin : "";
-  const widgetUrl = `${origin}/widget/detailed-cutting/${companyId || "default"}`;
-  const iframeSnippet = `<iframe src="${widgetUrl}" width="100%" height="820" frameborder="0" style="border: 1px solid #e5e7eb; border-radius: 16px; background: #f9fafb;" title="Подетальный калькулятор раскроя${companyName ? ` — ${companyName}` : ""}"></iframe>`;
+  const resolvedSlug = (companySlug || companyId || "").trim();
+  const isInvalidSlug =
+    !resolvedSlug ||
+    ["default", "company", "undefined", "null"].includes(resolvedSlug.toLowerCase());
+  const widgetUrl = isInvalidSlug ? "" : `${origin}/${encodeURIComponent(resolvedSlug)}/raspil`;
+  const iframeSnippet = widgetUrl
+    ? `<iframe src="${widgetUrl}" width="100%" height="820" frameborder="0" style="border: 1px solid #e5e7eb; border-radius: 16px; background: #f9fafb;" title="Подетальный калькулятор раскроя${companyName ? ` — ${companyName}` : ""}"></iframe>`
+    : "";
 
   const handleCopy = async (text: string, type: "code" | "url") => {
+    if (!text) return;
     try {
       await navigator.clipboard.writeText(text);
       if (type === "code") {
@@ -86,6 +99,15 @@ export const EmbedDetailedCuttingModal: React.FC<EmbedDetailedCuttingModalProps>
           </button>
         </div>
 
+        {isInvalidSlug && (
+          <div className="p-3.5 rounded-2xl bg-amber-50 border border-amber-200 flex items-start gap-2.5 text-xs text-amber-900">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+            <span>
+              Не удалось определить адрес компании для привязки виджета. Проверьте, что в настройках заполнено название компании, и откройте окно заново.
+            </span>
+          </div>
+        )}
+
         {/* Notification email setting */}
         <div className="p-4 rounded-2xl bg-blue-50/60 border border-blue-200 space-y-2.5">
           <div className="flex items-center gap-2 text-xs font-bold text-blue-900">
@@ -125,25 +147,34 @@ export const EmbedDetailedCuttingModal: React.FC<EmbedDetailedCuttingModalProps>
               type="text"
               readOnly
               value={widgetUrl}
+              placeholder="Ссылка недоступна без привязки к компании"
               className="flex-1 px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-mono text-gray-700 outline-none"
             />
             <button
               type="button"
+              disabled={!widgetUrl}
               onClick={() => handleCopy(widgetUrl, "url")}
-              className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 cursor-pointer shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-2 bg-white hover:bg-gray-50 disabled:opacity-50 border border-gray-200 rounded-xl text-xs font-bold text-gray-700 cursor-pointer shrink-0"
             >
               {copiedUrl ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
               <span>{copiedUrl ? "Скопировано" : "Копировать"}</span>
             </button>
-            <a
-              href={widgetUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-2 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl text-xs font-bold text-indigo-700 shrink-0"
-            >
-              <ExternalLink className="w-3.5 h-3.5" />
-              <span>Открыть</span>
-            </a>
+            {widgetUrl ? (
+              <a
+                href={widgetUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3 py-2 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 rounded-xl text-xs font-bold text-indigo-700 shrink-0"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Открыть</span>
+              </a>
+            ) : (
+              <span className="inline-flex items-center gap-1.5 px-3 py-2 bg-gray-100 border border-gray-200 rounded-xl text-xs font-bold text-gray-400 shrink-0 cursor-not-allowed">
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>Открыть</span>
+              </span>
+            )}
           </div>
         </div>
 
@@ -155,8 +186,9 @@ export const EmbedDetailedCuttingModal: React.FC<EmbedDetailedCuttingModalProps>
             </label>
             <button
               type="button"
+              disabled={!iframeSnippet}
               onClick={() => handleCopy(iframeSnippet, "code")}
-              className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 cursor-pointer"
+              className="inline-flex items-center gap-1 text-xs font-bold text-indigo-600 hover:text-indigo-800 disabled:opacity-50 cursor-pointer"
             >
               {copiedCode ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
               <span>{copiedCode ? "Код скопирован" : "Копировать код"}</span>

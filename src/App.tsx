@@ -23,7 +23,7 @@ import { initBitrix24, sendToBitrix24Deal, registerBitrix24Placement, fetchBitri
 import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import { motion, AnimatePresence } from "motion/react";
 import * as ReactDOM from "react-dom";
-import { formatPhoneNumber } from "./lib/utils";
+import { formatPhoneNumber, transliterate } from "./lib/utils";
 import { buildProjectsSummary } from "./lib/projectSummary";
 
 import Papa from "papaparse";
@@ -34,6 +34,7 @@ import { DEFAULT_SYSTEM_BRANDS, SystemBrandItem, parseFormatDimensions } from ".
 import { PartnerCabinetView } from "./components/Partner/PartnerCabinetView";
 import { DetailedCuttingWorkspace } from "./components/Calculator/DetailedCuttingWorkspace";
 import { EmbedDetailedCuttingModal } from "./components/Calculator/EmbedDetailedCuttingModal";
+import { PublicDetailedCuttingWidget } from "./components/Calculator/PublicDetailedCuttingWidget";
 import type {
   DetailedCuttingMaterialGroup,
   DetailedCuttingPartRow,
@@ -1866,6 +1867,11 @@ function onSnapshot(ref: any, callback: (snap: any) => void, errorCb?: (err: any
         }
         
         group.lastSignature = sig;
+        // Persist fresh server snapshots into IndexedDB/localStorage so reloads don't fall back to stale seed cache
+        if (url.startsWith("/api/db/")) {
+          const cacheValue = isCol ? text : JSON.stringify(parsed);
+          void safeSetLocalStorage(`meb_cache:${url}`, cacheValue);
+        }
         
         for (const sub of group.subscribers) {
           try {
@@ -2016,9 +2022,21 @@ const reportPriceChange = async (companyId: string, userId: string, userName: st
 export const calculateVatDetails = (baseSellingPrice: number, vatRateInput: any, includeVatInput: any) => {
   const vatRate = typeof vatRateInput === "number" ? vatRateInput : (parseFloat(vatRateInput) || 0);
   const includeVat = includeVatInput ?? true;
+  const basePrice = baseSellingPrice || 0;
 
-  if (includeVat && vatRate > 0) {
-    const finalPrice = Math.round((baseSellingPrice || 0) * (1 + vatRate / 100));
+  if (vatRate <= 0) {
+    return {
+      finalPrice: Math.round(basePrice),
+      vatText: "без НДС",
+      vatAmount: 0,
+      includeVat: Boolean(includeVat),
+      vatRate: 0,
+    };
+  }
+
+  if (includeVat) {
+    // Галочка «НДС включен в цену» отмечена -> цена продажи = закупка * коэффициент (без накрутки сверху)
+    const finalPrice = Math.round(basePrice);
     const vatAmount = Math.round(finalPrice - (finalPrice / (1 + vatRate / 100)));
     return {
       finalPrice,
@@ -2028,16 +2046,94 @@ export const calculateVatDetails = (baseSellingPrice: number, vatRateInput: any,
       vatRate,
     };
   } else {
-    const finalPrice = Math.round(baseSellingPrice || 0);
+    // Галочка снята -> прибавляем НДС сверху к цене продажи
+    const finalPrice = Math.round(basePrice * (1 + vatRate / 100));
+    const vatAmount = Math.round(finalPrice - basePrice);
     return {
       finalPrice,
-      vatText: "без НДС",
-      vatAmount: 0,
+      vatText: `в том числе НДС - ${vatAmount.toLocaleString("ru-RU")} руб.`,
+      vatAmount,
       includeVat: false,
-      vatRate: 0,
+      vatRate,
     };
   }
 };
+
+export function resolveMergeRoot(key: string, map: Record<string, string>): string {
+  let current = key;
+  const visited = new Set<string>();
+  while (map && map[current] && !visited.has(current)) {
+    visited.add(current);
+    const next = map[current];
+    if (!next || next === current) break;
+    current = next;
+  }
+  return current;
+}
+
+export function flattenMergedMaterials(
+  rawMap: Record<string, string> | undefined | null,
+  validKeys?: Set<string>,
+): Record<string, string> {
+  if (!rawMap || typeof rawMap !== "object") return {};
+  const result: Record<string, string> = {};
+  Object.keys(rawMap).forEach((k) => {
+    if (validKeys && !validKeys.has(k)) return;
+    let root = resolveMergeRoot(k, rawMap);
+    if (validKeys && !validKeys.has(root)) return;
+    if (root && root !== k) {
+      result[k] = root;
+    }
+  });
+  return result;
+}
+
+export function getMergeClusterKeys(
+  rootKey: string,
+  map: Record<string, string>,
+): string[] {
+  const trueRoot = resolveMergeRoot(rootKey, map);
+  const members = Object.keys(map || {}).filter(
+    (k) => k !== trueRoot && resolveMergeRoot(k, map) === trueRoot,
+  );
+  return [trueRoot, ...members];
+}
+
+export function mergeMaterialsIntoTarget(
+  prev: Record<string, string>,
+  targetKey: string,
+  sourceKeys: string[],
+): Record<string, string> {
+  const next: Record<string, string> = { ...(prev || {}) };
+  const rootTarget = resolveMergeRoot(targetKey, next);
+
+  sourceKeys.forEach((rawSrc) => {
+    if (!rawSrc || rawSrc === rootTarget) return;
+    const srcRoot = resolveMergeRoot(rawSrc, next);
+    if (srcRoot === rootTarget) return;
+
+    // Move all members of the source cluster straight under rootTarget
+    Object.keys(next).forEach((existingKey) => {
+      const existingRoot = resolveMergeRoot(existingKey, next);
+      if (existingRoot === srcRoot || existingRoot === rawSrc) {
+        if (existingKey !== rootTarget) {
+          next[existingKey] = rootTarget;
+        } else {
+          delete next[existingKey];
+        }
+      }
+    });
+
+    if (srcRoot !== rootTarget) {
+      next[srcRoot] = rootTarget;
+    }
+    if (rawSrc !== rootTarget) {
+      next[rawSrc] = rootTarget;
+    }
+  });
+
+  return flattenMergedMaterials(next);
+}
 
 async function addDoc(colRef: any, data: any) {
   const id = Math.random().toString(36).substr(2, 9);
@@ -4244,6 +4340,96 @@ interface DeliveryTariffs {
   loadingBase: number;
   floorPrice: number;
   elevatorPrice: number;
+}
+
+const DEFAULT_DELIVERY_TARIFFS: DeliveryTariffs = {
+  basePrice: 3000,
+  baseDistance: 30,
+  baseVolume: 10,
+  extraKmPrice: 50,
+  extraVolumePrice: 200,
+  extraLoaderPrice: 1000,
+  loadingBase: 500,
+  floorPrice: 200,
+  elevatorPrice: 500,
+};
+
+function resolveEffectiveDeliveryTariffs(
+  deliveryTariffs: Partial<DeliveryTariffs> | undefined | null,
+  productionSettings: any,
+  productionFormat: string,
+): DeliveryTariffs {
+  const prodTariffs = productionSettings?.general?.deliveryTariffs;
+  if (productionFormat === "contract" && prodTariffs) {
+    return {
+      basePrice: deliveryTariffs?.basePrice ?? prodTariffs.basePrice ?? DEFAULT_DELIVERY_TARIFFS.basePrice,
+      baseDistance: deliveryTariffs?.baseDistance ?? prodTariffs.baseDistance ?? DEFAULT_DELIVERY_TARIFFS.baseDistance,
+      baseVolume: deliveryTariffs?.baseVolume ?? prodTariffs.baseVolume ?? DEFAULT_DELIVERY_TARIFFS.baseVolume,
+      extraKmPrice: deliveryTariffs?.extraKmPrice ?? prodTariffs.extraKmPrice ?? DEFAULT_DELIVERY_TARIFFS.extraKmPrice,
+      extraVolumePrice: deliveryTariffs?.extraVolumePrice ?? prodTariffs.extraVolumePrice ?? DEFAULT_DELIVERY_TARIFFS.extraVolumePrice,
+      extraLoaderPrice: deliveryTariffs?.extraLoaderPrice ?? prodTariffs.extraLoaderPrice ?? DEFAULT_DELIVERY_TARIFFS.extraLoaderPrice,
+      loadingBase: deliveryTariffs?.loadingBase ?? prodTariffs.loadingBase ?? DEFAULT_DELIVERY_TARIFFS.loadingBase,
+      floorPrice: deliveryTariffs?.floorPrice ?? prodTariffs.floorPrice ?? DEFAULT_DELIVERY_TARIFFS.floorPrice,
+      elevatorPrice: deliveryTariffs?.elevatorPrice ?? prodTariffs.elevatorPrice ?? DEFAULT_DELIVERY_TARIFFS.elevatorPrice,
+    };
+  }
+  return {
+    basePrice: deliveryTariffs?.basePrice ?? DEFAULT_DELIVERY_TARIFFS.basePrice,
+    baseDistance: deliveryTariffs?.baseDistance ?? DEFAULT_DELIVERY_TARIFFS.baseDistance,
+    baseVolume: deliveryTariffs?.baseVolume ?? DEFAULT_DELIVERY_TARIFFS.baseVolume,
+    extraKmPrice: deliveryTariffs?.extraKmPrice ?? DEFAULT_DELIVERY_TARIFFS.extraKmPrice,
+    extraVolumePrice: deliveryTariffs?.extraVolumePrice ?? DEFAULT_DELIVERY_TARIFFS.extraVolumePrice,
+    extraLoaderPrice: deliveryTariffs?.extraLoaderPrice ?? DEFAULT_DELIVERY_TARIFFS.extraLoaderPrice,
+    loadingBase: deliveryTariffs?.loadingBase ?? DEFAULT_DELIVERY_TARIFFS.loadingBase,
+    floorPrice: deliveryTariffs?.floorPrice ?? DEFAULT_DELIVERY_TARIFFS.floorPrice,
+    elevatorPrice: deliveryTariffs?.elevatorPrice ?? DEFAULT_DELIVERY_TARIFFS.elevatorPrice,
+  };
+}
+
+function calculateUnifiedDeliveryFee(
+  serviceData: any,
+  tariffs: DeliveryTariffs,
+  totalLdspArea: number = 0,
+): number {
+  let fee = Number(tariffs?.basePrice ?? 0);
+  const distance = Number(serviceData?.distance) || 0;
+  const baseDistance = Number(tariffs?.baseDistance ?? 0);
+  if (distance > baseDistance) {
+    fee += (distance - baseDistance) * Number(tariffs?.extraKmPrice ?? 0);
+  }
+  const projectM2 = Number(totalLdspArea) || 0;
+  const baseVolume = Number(tariffs?.baseVolume ?? 0);
+  if (projectM2 > baseVolume) {
+    fee += (projectM2 - baseVolume) * Number(tariffs?.extraVolumePrice ?? 0);
+  }
+  let loadingFee = Number(tariffs?.loadingBase ?? 0);
+  const floor = parseInt(serviceData?.address?.floor) || 0;
+  if (floor > 1) {
+    if (serviceData?.address?.elevator === "none") {
+      loadingFee += (floor - 1) * Number(tariffs?.floorPrice ?? 0);
+    } else {
+      loadingFee += Number(tariffs?.elevatorPrice ?? 0);
+    }
+  }
+  fee += loadingFee;
+  if (serviceData?.extraLoader) {
+    fee += Number(tariffs?.extraLoaderPrice ?? 0);
+  }
+  return Math.round(fee);
+}
+
+function getLdspItemArea(item: any): number {
+  if (!item) return 0;
+  const directArea = Number(item.area);
+  if (Number.isFinite(directArea) && directArea > 0) return directArea;
+  if (Array.isArray(item.details)) {
+    return item.details.reduce(
+      (s: number, d: any) =>
+        s + (Number(d.area) || ((Number(d.width) || 0) * (Number(d.height) || 0)) / 1000000 * (Number(d.qty) || 1)),
+      0,
+    );
+  }
+  return 0;
 }
 
 const LDSP_BRANDS = [
@@ -8032,6 +8218,7 @@ const CalculatorView = ({
   setActiveTab,
   b24Context,
   companyId,
+  companySlug,
   companyName,
   notificationEmail = "",
   onSaveNotificationEmail,
@@ -8061,6 +8248,7 @@ const CalculatorView = ({
   setActiveTab?: (tab: any) => void;
   b24Context?: any;
   companyId?: string;
+  companySlug?: string;
   companyName?: string;
   notificationEmail?: string;
   onSaveNotificationEmail?: (email: string) => Promise<void> | void;
@@ -8192,6 +8380,7 @@ const CalculatorView = ({
   const [thicknessInputVal, setThicknessInputVal] = useState<string>("");
   const [dismissedDvpHdfNotice, setDismissedDvpHdfNotice] = useState(false);
   const [oversizedEdits, setOversizedEdits] = useState<Record<string, { width: string; height: string }>>({});
+  const [mergeSelection, setMergeSelection] = useState<Record<string, string[]>>({});
 
   const getStandardThicknessesForType = (matType: string): number[] => {
     const t = String(matType || "").trim().toUpperCase();
@@ -9426,68 +9615,227 @@ const CalculatorView = ({
                                   </button>
                                 </div>
                               )}
-                            {Object.keys(results)
-                              .filter(
-                                (lk) => {
-                                  if (lk === key) return false;
-                                  if (mergedMaterials[lk] || mergedMaterials[key]) return false;
-                                  const compat = checkMaterialMergeCompatibility(key, lk);
-                                  return compat.canMerge && compat.mergeType !== "facade_to_facade" && compat.mergeType !== "facade_to_ldsp";
-                                }
-                              )
-                              .map((lk) => {
-                                const lkItem = results[lk];
-                                const lkDecor = selectedDecor[lk] || lkItem.color || lkItem.name;
+                            {(() => {
+                              const attachedKeys = getMergeClusterKeys(key, mergedMaterials).filter(
+                                (ck) => ck !== key && results[ck],
+                              );
+                              const compatibleCandidates = Object.keys(results).filter((lk) => {
+                                if (lk === key) return false;
+                                if (resolveMergeRoot(lk, mergedMaterials) === key) return false;
+                                if (mergedMaterials[lk] || mergedMaterials[key]) return false;
+                                const compat = checkMaterialMergeCompatibility(key, lk);
                                 return (
-                                <div
-                                  key={lk}
-                                  className="flex items-center justify-between p-3 bg-blue-50 rounded-xl border border-blue-100 mb-2"
-                                >
-                                  <div className="flex items-center gap-2 text-sm text-blue-900">
-                                    <Combine className="w-4 h-4 text-blue-600" />
-                                    <span>
-                                      Материал совпадает с <strong>"{lkDecor}"</strong> ({results[lk].thickness}мм).
-                                      Объединить листы в один раскрой?
-                                    </span>
-                                  </div>
-                                  <div className="flex gap-2">
-                                    <button
-                                      onClick={() =>
-                                        setMergedMaterials((prev) => ({
-                                          ...prev,
-                                          [lk]: key,
-                                        }))
-                                      }
-                                      className="px-4 py-1 bg-blue-600 text-white rounded-lg text-xs font-bold hover:bg-blue-700 shadow-sm cursor-pointer"
-                                    >
-                                      Объединить
-                                    </button>
-                                  </div>
+                                  compat.canMerge &&
+                                  compat.mergeType !== "facade_to_facade" &&
+                                  compat.mergeType !== "facade_to_ldsp"
+                                );
+                              });
+                              const selectedForThis = (mergeSelection[key] || []).filter((sk) =>
+                                compatibleCandidates.includes(sk),
+                              );
+
+                              const toggleSelectCandidate = (lk: string) => {
+                                setMergeSelection((prev) => {
+                                  const curr = (prev[key] || []).filter((sk) =>
+                                    compatibleCandidates.includes(sk),
+                                  );
+                                  const next = curr.includes(lk)
+                                    ? curr.filter((x) => x !== lk)
+                                    : [...curr, lk];
+                                  return { ...prev, [key]: next };
+                                });
+                              };
+
+                              return (
+                                <div className="space-y-2">
+                                  {attachedKeys.length > 0 && (
+                                    <div className="p-3 bg-emerald-50 rounded-xl border border-emerald-200 space-y-2">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2 text-xs font-bold text-emerald-900">
+                                          <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                                          <span>
+                                            Главный декор раскроя — объединено {attachedKeys.length + 1} мат. (детали считаются в один общий лист)
+                                          </span>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setMergedMaterials((prev) => {
+                                              const next = { ...prev };
+                                              attachedKeys.forEach((ck) => {
+                                                delete next[ck];
+                                              });
+                                              return flattenMergedMaterials(next);
+                                            })
+                                          }
+                                          className="px-2.5 py-1 bg-white text-emerald-700 border border-emerald-200 rounded-lg text-[11px] font-bold hover:bg-emerald-100 cursor-pointer"
+                                        >
+                                          Разъединить все
+                                        </button>
+                                      </div>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {attachedKeys.map((ck) => {
+                                          const cItem = results[ck];
+                                          const cLabel =
+                                            selectedDecor[ck] || cItem?.color || cItem?.name || ck;
+                                          return (
+                                            <span
+                                              key={ck}
+                                              className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-white border border-emerald-200 rounded-lg text-[11px] font-medium text-emerald-900"
+                                            >
+                                              <span className="truncate max-w-[200px]">
+                                                {cItem?.type === "Фасад" ? "[Фасад] " : ""}
+                                                {cLabel} ({Number(cItem?.area || 0).toFixed(2)} м²)
+                                              </span>
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  setMergedMaterials((prev) => {
+                                                    const next = { ...prev };
+                                                    delete next[ck];
+                                                    return flattenMergedMaterials(next);
+                                                  })
+                                                }
+                                                className="text-emerald-600 hover:text-red-600 font-bold cursor-pointer"
+                                                title="Отсоединить этот материал от общего раскроя"
+                                              >
+                                                ×
+                                              </button>
+                                            </span>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  {compatibleCandidates.length === 1 && (() => {
+                                    const lk = compatibleCandidates[0];
+                                    const lkItem = results[lk];
+                                    const lkDecor = selectedDecor[lk] || lkItem.color || lkItem.name;
+                                    return (
+                                      <div className="flex flex-wrap items-center justify-between gap-2 p-3 bg-blue-50 rounded-xl border border-blue-100">
+                                        <div className="flex items-center gap-2 text-sm text-blue-900">
+                                          <Combine className="w-4 h-4 text-blue-600 shrink-0" />
+                                          <span>
+                                            Материал совпадает с <strong>"{lkDecor}"</strong> ({lkItem.thickness}мм).
+                                            {attachedKeys.length > 0
+                                              ? " Добавить в этот общий раскрой?"
+                                              : " Объединить листы в один раскрой?"}
+                                          </span>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setMergedMaterials((prev) =>
+                                              mergeMaterialsIntoTarget(prev, key, [lk]),
+                                            );
+                                            setMergeSelection((prev) => ({ ...prev, [key]: [] }));
+                                          }}
+                                          className="px-4 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-bold hover:bg-blue-700 shadow-sm cursor-pointer"
+                                        >
+                                          {attachedKeys.length > 0 ? "Добавить сюда" : "Объединить сюда"}
+                                        </button>
+                                      </div>
+                                    );
+                                  })()}
+
+                                  {compatibleCandidates.length >= 2 && (
+                                    <div className="p-3 bg-blue-50 rounded-xl border border-blue-200 space-y-2.5">
+                                      <div className="flex flex-wrap items-center justify-between gap-2">
+                                        <div className="flex items-center gap-2 text-xs font-bold text-blue-900">
+                                          <Combine className="w-4 h-4 text-blue-600 shrink-0" />
+                                          <span>
+                                            Найдено {compatibleCandidates.length} совпавших материалов — отметьте, какие объединить в этот раскрой:
+                                          </span>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setMergeSelection((prev) => ({
+                                              ...prev,
+                                              [key]:
+                                                selectedForThis.length === compatibleCandidates.length
+                                                  ? []
+                                                  : [...compatibleCandidates],
+                                            }))
+                                          }
+                                          className="text-[11px] font-bold text-blue-700 hover:text-blue-900 underline cursor-pointer"
+                                        >
+                                          {selectedForThis.length === compatibleCandidates.length
+                                            ? "Снять выбор"
+                                            : "Выбрать все"}
+                                        </button>
+                                      </div>
+                                      <div className="grid grid-cols-1 md:grid-cols-2 gap-1.5">
+                                        {compatibleCandidates.map((lk) => {
+                                          const lkItem = results[lk];
+                                          const lkDecor =
+                                            selectedDecor[lk] || lkItem.color || lkItem.name;
+                                          const isChecked = selectedForThis.includes(lk);
+                                          return (
+                                            <div
+                                              key={lk}
+                                              className={cn(
+                                                "flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition-colors",
+                                                isChecked
+                                                  ? "bg-white border-blue-400 text-blue-950"
+                                                  : "bg-white/70 border-blue-100 text-blue-900 hover:bg-white",
+                                              )}
+                                            >
+                                              <label className="flex items-center gap-2 cursor-pointer flex-1 min-w-0">
+                                                <input
+                                                  type="checkbox"
+                                                  checked={isChecked}
+                                                  onChange={() => toggleSelectCandidate(lk)}
+                                                  className="w-3.5 h-3.5 accent-blue-600 rounded shrink-0"
+                                                />
+                                                <span className="truncate font-medium">
+                                                  {lkDecor}{" "}
+                                                  <span className="text-[11px] text-gray-500">
+                                                    ({lkItem.thickness}мм, {Number(lkItem.area || 0).toFixed(2)} м²)
+                                                  </span>
+                                                </span>
+                                              </label>
+                                              <button
+                                                type="button"
+                                                onClick={() => {
+                                                  setMergedMaterials((prev) =>
+                                                    mergeMaterialsIntoTarget(prev, key, [lk]),
+                                                  );
+                                                  setMergeSelection((prev) => ({
+                                                    ...prev,
+                                                    [key]: (prev[key] || []).filter((x) => x !== lk),
+                                                  }));
+                                                }}
+                                                className="px-2 py-0.5 text-[11px] font-bold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded cursor-pointer shrink-0"
+                                              >
+                                                + Сюда
+                                              </button>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                      <div className="flex justify-end">
+                                        <button
+                                          type="button"
+                                          disabled={selectedForThis.length === 0}
+                                          onClick={() => {
+                                            if (selectedForThis.length === 0) return;
+                                            setMergedMaterials((prev) =>
+                                              mergeMaterialsIntoTarget(prev, key, selectedForThis),
+                                            );
+                                            setMergeSelection((prev) => ({ ...prev, [key]: [] }));
+                                          }}
+                                          className="px-4 py-1.5 bg-blue-600 disabled:bg-blue-300 text-white rounded-lg text-xs font-bold hover:bg-blue-700 shadow-sm cursor-pointer disabled:cursor-not-allowed"
+                                        >
+                                          Объединить выбранные сюда ({selectedForThis.length})
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
                                 </div>
                               );
-                            })}
-                            {mergedMaterials[key] && (
-                                <div className="flex items-center justify-between p-3 bg-green-50 rounded-xl border border-green-100 mb-2">
-                                  <div className="flex items-center gap-2 text-sm text-green-900">
-                                    <Check className="w-4 h-4 text-green-600" />
-                                    <span>
-                                      Материал объединен с <strong>"{results[mergedMaterials[key]].color}"</strong>.
-                                    </span>
-                                  </div>
-                                  <button
-                                    onClick={() =>
-                                      setMergedMaterials((prev) => {
-                                        const next = { ...prev };
-                                        delete next[key];
-                                        return next;
-                                      })
-                                    }
-                                    className="px-3 py-1 bg-white text-green-600 border border-green-200 rounded-lg text-xs font-bold hover:bg-green-100"
-                                  >
-                                    Отменить
-                                  </button>
-                                </div>
-                            )}
+                            })()}
                           </div>
                         )}
 
@@ -9874,14 +10222,14 @@ const CalculatorView = ({
                             </div>
                           </div>
                           <div className="flex items-center gap-2">
-                            {(item as any).originalType && toggleMaterialAsFacade && (
+                            {toggleMaterialAsFacade && (
                               <button
                                 type="button"
                                 onClick={() => toggleMaterialAsFacade(key)}
-                                className="px-2.5 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-600 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
-                                title="Вернуть материал в категорию корпусных материалов"
+                                className="px-2.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 border border-blue-200 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                                title="Перенести материал в категорию ЛДСП для расчёта по корпусным коэффициентам и объединения с листами ЛДСП"
                               >
-                                Вернуть в корпус
+                                Считать как ЛДСП
                               </button>
                             )}
                             <div className="flex gap-2 p-1 bg-gray-100 rounded-lg">
@@ -10340,7 +10688,8 @@ const CalculatorView = ({
                               {Object.keys(results)
                                 .filter((lk) => {
                                   if (lk === key) return false;
-                                  if (mergedMaterials[key] && mergedMaterials[key] !== lk) return false;
+                                  const keyRoot = mergedMaterials[key] ? resolveMergeRoot(key, mergedMaterials) : null;
+                                  if (keyRoot && keyRoot !== lk) return false;
                                   if (mergedMaterials[lk]) return false;
 
                                   const compat = checkMaterialMergeCompatibility(key, lk);
@@ -10429,10 +10778,9 @@ const CalculatorView = ({
                                         ) : (
                                           <button
                                             onClick={() =>
-                                              setMergedMaterials((prev) => ({
-                                                ...prev,
-                                                [key]: lk,
-                                              }))
+                                              setMergedMaterials((prev) =>
+                                                mergeMaterialsIntoTarget(prev, lk, [key]),
+                                              )
                                             }
                                             className="px-4 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-bold hover:bg-blue-700 shadow-sm cursor-pointer"
                                           >
@@ -10783,10 +11131,10 @@ const CalculatorView = ({
                 })
                 .map(([key, item]: any) => {
                   if (mergedMaterials[key]) {
-                    const targetKey = mergedMaterials[key];
+                    const targetKey = resolveMergeRoot(key, mergedMaterials);
                     const targetItem = results[targetKey];
                     return (
-                      <div key={key} className="mb-4 p-4 bg-gray-50 border border-dashed border-gray-300 rounded-xl flex items-center justify-between opacity-80">
+                      <div key={key} className="mb-4 p-4 bg-gray-50 border border-dashed border-gray-300 rounded-xl flex items-center justify-between opacity-85">
                          <div className="flex items-center gap-3">
                             <Combine className="w-5 h-5 text-gray-400" />
                             <div>
@@ -10801,9 +11149,9 @@ const CalculatorView = ({
                             onClick={() => setMergedMaterials(prev => {
                                const next = { ...prev };
                                delete next[key];
-                               return next;
+                               return flattenMergedMaterials(next);
                             })}
-                            className="bg-white px-4 py-2 border border-gray-200 rounded-lg text-sm font-bold text-gray-600 hover:bg-gray-50 transition-colors shadow-sm"
+                            className="bg-white px-4 py-2 border border-gray-200 rounded-lg text-sm font-bold text-gray-600 hover:bg-gray-50 transition-colors shadow-sm cursor-pointer"
                          >
                             Отменить объединение
                          </button>
@@ -10839,17 +11187,15 @@ const CalculatorView = ({
                           </h3>
                           <p className="text-sm text-gray-500">
                             Площадь: {(() => {
-                              let totalArea = item.area;
-                              Object.entries(mergedMaterials).forEach(([mKey, targetKey]) => {
-                                if (targetKey === key && results[mKey]) totalArea += results[mKey].area;
-                              });
+                              const clusterKeys = getMergeClusterKeys(key, mergedMaterials);
+                              const totalArea = clusterKeys.reduce((sum, ck) => sum + (results[ck]?.area || 0), 0);
                               return totalArea.toFixed(2);
                             })()} м²
                             {item.type !== "ХДФ" && item.type !== "ДВП" &&
                               (item.type !== "Фасад" ||
                                 (facadeType[key] || "sheet") === "sheet") &&
                               `, Кромка: ${(() => {
-                                const clusterKeys = [key, ...Object.entries(mergedMaterials).filter(([_, target]) => target === key).map(([mK]) => mK)];
+                                const clusterKeys = getMergeClusterKeys(key, mergedMaterials);
                                 const totalEdge = clusterKeys.reduce((sum, ck) => {
                                   const cItem = results[ck];
                                   if (!cItem) return sum;
@@ -10909,12 +11255,9 @@ const CalculatorView = ({
                       const longSheetMax = Math.max(maxW, maxH);
                       const shortSheetMax = Math.min(maxW, maxH);
 
-                      const combinedForCheck = [...item.details];
-                      Object.entries(mergedMaterials).forEach(([mKey, targetKey]) => {
-                        if (targetKey === key && results[mKey]) {
-                          combinedForCheck.push(...results[mKey].details);
-                        }
-                      });
+                      const combinedForCheck = getMergeClusterKeys(key, mergedMaterials).flatMap(
+                        (ck) => (results[ck]?.details || []),
+                      );
                       const oversizedList = packDetails(
                         combinedForCheck,
                         sheetWCheck,
@@ -11084,17 +11427,16 @@ const CalculatorView = ({
                             const sheetH =
                               sheetConfigs[key].height - trimming * 2;
                             
-                            const combinedDetails = [...item.details];
-                            Object.entries(mergedMaterials).forEach(([mKey, targetKey]) => {
-                              if (targetKey === key && results[mKey]) {
-                                const isFacadeSource = results[mKey].type === "Фасад";
-                                const mappedDetails = results[mKey].details.map((d: any) =>
-                                  isFacadeSource && !String(d.name || "").includes("[Фасад]")
-                                    ? { ...d, name: `[Фасад] ${d.name || "Фасад"}` }
-                                    : d,
-                                );
-                                combinedDetails.push(...mappedDetails);
-                              }
+                            const combinedDetails = getMergeClusterKeys(key, mergedMaterials).flatMap((ck) => {
+                              const cItem = results[ck];
+                              if (!cItem?.details) return [];
+                              if (ck === key) return cItem.details;
+                              const isFacadeSource = cItem.type === "Фасад";
+                              return cItem.details.map((d: any) =>
+                                isFacadeSource && !String(d.name || "").includes("[Фасад]")
+                                  ? { ...d, name: `[Фасад] ${d.name || "Фасад"}` }
+                                  : d,
+                              );
                             });
 
                             return packDetails(
@@ -11592,7 +11934,8 @@ const CalculatorView = ({
         <EmbedDetailedCuttingModal
           isOpen={isDetailedEmbedOpen}
           onClose={() => setIsDetailedEmbedOpen(false)}
-          companyId={companyId || "default"}
+          companyId={companyId || ""}
+          companySlug={companySlug || (companyName ? transliterate(companyName) : (companyId || ""))}
           companyName={companyName}
           notificationEmail={notificationEmail}
           onSaveNotificationEmail={async (email) => {
@@ -13949,13 +14292,10 @@ const SummaryView = ({
           coef = resolveBrandCoefficient(isLdspBrand ? "ldsp" : "facadeSheet", brand);
         }
 
-        // Collate details for merged materials
-        const combinedDetails = [...item.details];
-        Object.entries(mergedMaterials).forEach(([mKey, targetKey]) => {
-          if (targetKey === key && results[mKey]) {
-            combinedDetails.push(...results[mKey].details);
-          }
-        });
+        // Collate details for merged materials (always flattened to cluster root)
+        const combinedDetails = getMergeClusterKeys(key, mergedMaterials).flatMap(
+          (ck) => (results[ck]?.details || []),
+        );
 
         if (isCustomFacade) {
           const customType = facadeCustomType[key] || "Пленка";
@@ -14077,7 +14417,11 @@ const SummaryView = ({
 
           if (item.type === "ЛДСП" || item.type === "МДФ") {
             totalLdspSheets += sheetCount;
-            totalLdspArea += sheetCount * sheetArea;
+            const clusterKeysForArea = getMergeClusterKeys(key, mergedMaterials);
+            totalLdspArea += clusterKeysForArea.reduce(
+              (aSum, ck) => aSum + getLdspItemArea(results?.[ck]),
+              0,
+            );
           }
 
           const effectiveCalcMode = activeSummaryCalcMode;
@@ -14242,12 +14586,7 @@ const SummaryView = ({
           }
         > = {};
 
-        const clusterKeys = [
-          key,
-          ...Object.entries(mergedMaterials)
-            .filter(([_, target]) => target === key)
-            .map(([mKey]) => mKey),
-        ];
+        const clusterKeys = getMergeClusterKeys(key, mergedMaterials);
 
         clusterKeys.forEach((ck) => {
           const cItem = results[ck];
@@ -15319,41 +15658,17 @@ const SummaryView = ({
 
   // Add Delivery Fee if enabled
   if (serviceData.delivery) {
-    const deliveryCoef = currentCoefficients.delivery || 1.5;
-    let deliveryFee = deliveryTariffs?.basePrice || 0;
-
-    if (serviceData.distance > (deliveryTariffs?.baseDistance || 0)) {
-      deliveryFee +=
-        (serviceData.distance - (deliveryTariffs?.baseDistance || 0)) *
-        (deliveryTariffs?.extraKmPrice || 0);
-    }
-
-    // Calculate extra by LDSP area (m2).
-    // If no materials are present, this logic gracefully falls back to default logic since totalLdspArea will be 0.
-    const projectM2 = totalLdspArea;
-    if (projectM2 > (deliveryTariffs?.baseVolume || 0)) {
-      deliveryFee +=
-        (projectM2 - (deliveryTariffs?.baseVolume || 0)) *
-        (deliveryTariffs?.extraVolumePrice || 0);
-    }
-
-    // NEW: Loading/Lift calculation
-    let loadingFee = deliveryTariffs?.loadingBase || 0;
+    const effectiveSummaryTariffs = resolveEffectiveDeliveryTariffs(
+      deliveryTariffs,
+      productionSettings,
+      productionFormat,
+    );
     const floor = parseInt(serviceData.address.floor) || 0;
-    if (floor > 1) {
-      if (serviceData.address.elevator === "none") {
-        loadingFee += (floor - 1) * (deliveryTariffs?.floorPrice || 0);
-      } else {
-        loadingFee += deliveryTariffs?.elevatorPrice || 0;
-      }
-    }
-    deliveryFee += loadingFee;
-
-    if (serviceData.extraLoader) {
-      deliveryFee += deliveryTariffs?.extraLoaderPrice || 0;
-    }
-
-    const finalDeliveryFee = Math.round(deliveryFee);
+    const finalDeliveryFee = calculateUnifiedDeliveryFee(
+      serviceData,
+      effectiveSummaryTariffs,
+      totalLdspArea,
+    );
     summaryRows.push({
       type: "service",
       name: "Доставка на объект",
@@ -20010,8 +20325,10 @@ const SettingsView = ({
   isLinkingB24Account,
   linkExistingWebAccount,
   isConstructor3DAllowed,
+  isGeneralSettingsLoaded = false,
   companyEmployees = [],
 }: {
+  isGeneralSettingsLoaded?: boolean;
   companyEmployees?: any[];
   b24EmailInput?: string;
   setB24EmailInput?: (val: string) => void;
@@ -20445,7 +20762,7 @@ const SettingsView = ({
               }));
             }}
             onBlur={() => {
-              onSaveSettings(true);
+              onSaveSettings(true, { deliveryTariffs });
             }}
             className="w-full px-4 py-2 bg-white border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold"
           />
@@ -20488,7 +20805,7 @@ const SettingsView = ({
                 }));
               }}
               onBlur={() => {
-                onSaveSettings(true);
+                onSaveSettings(true, { deliveryTariffs });
               }}
               className="w-full px-2.5 py-1.5 bg-blue-50/30 border border-blue-200 focus:border-blue-500 focus:bg-white rounded-lg focus:ring-2 focus:ring-blue-500 outline-none text-xs font-bold text-blue-900"
             />
@@ -20545,25 +20862,62 @@ const SettingsView = ({
     latestOnSaveSettingsRef.current = onSaveSettings;
   }, [onSaveSettings]);
 
-  const hasMountedSettingsAutoSaveRef = useRef(false);
+  const hasSettledAfterLoadRef = useRef(false);
+  const lastAutoSaveSnapshotRef = useRef<string>("");
   useEffect(() => {
-    if (!hasMountedSettingsAutoSaveRef.current) {
-      hasMountedSettingsAutoSaveRef.current = true;
+    if (!isGeneralSettingsLoaded) {
+      hasSettledAfterLoadRef.current = false;
+      lastAutoSaveSnapshotRef.current = "";
       return;
     }
+    const snapshot = JSON.stringify({
+      calcMode,
+      trimming,
+      sawKerf,
+      cutterDiameter,
+      hardwareKitPrice,
+      assemblyPercentage,
+      assemblyPercentages,
+      minAssemblyPrice,
+      turnkeyAssemblyEnabled,
+      extraAssemblyServices,
+      assemblyIncludes,
+      deliveryTariffs,
+      mapLink,
+      productCategories,
+      defaultCuttingType,
+      companyInfo,
+      catalogMaterials,
+      specificationConfig,
+    });
+    if (!hasSettledAfterLoadRef.current) {
+      hasSettledAfterLoadRef.current = true;
+      lastAutoSaveSnapshotRef.current = snapshot;
+      return;
+    }
+    if (snapshot === lastAutoSaveSnapshotRef.current) {
+      return;
+    }
+    lastAutoSaveSnapshotRef.current = snapshot;
     const timer = setTimeout(() => {
       latestOnSaveSettingsRef.current(true);
     }, 1500);
     return () => clearTimeout(timer);
   }, [
+    isGeneralSettingsLoaded,
     companyData,
     ownProductionConfig,
     coefficients,
     calcMode,
     trimming,
+    sawKerf,
+    cutterDiameter,
     hardwareKitPrice,
     assemblyPercentage,
     assemblyPercentages,
+    minAssemblyPrice,
+    turnkeyAssemblyEnabled,
+    extraAssemblyServices,
     assemblyIncludes,
     deliveryTariffs,
     mapLink,
@@ -22346,6 +22700,28 @@ const SettingsView = ({
                   />
                 </div>
               </div>
+
+              <div className="p-4 bg-indigo-50/70 border border-indigo-200 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-2.5">
+                  <CheckCircle2 className="w-5 h-5 text-indigo-600 shrink-0" />
+                  <div>
+                    <span className="text-xs font-bold text-indigo-950 block font-sans">
+                      Настройки спецификаций и коммерческого предложения
+                    </span>
+                    <span className="text-[11px] text-indigo-700 font-medium block font-sans">
+                      Сохраняются в профиле компании и применяются ко всем документам
+                    </span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onSaveSettings(false)}
+                  className="px-5 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-indigo-200 flex items-center justify-center gap-2 shrink-0 active:scale-95"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  <span>Сохранить настройки спецификаций и КП</span>
+                </button>
+              </div>
             </section>
           </div>
         )}
@@ -23357,6 +23733,9 @@ const SettingsView = ({
                         setSawKerf(val);
                       }
                     }}
+                    onBlur={() => {
+                      if (!isContract) onSaveSettings(true);
+                    }}
                     disabled={isContract}
                     className={cn(
                       "w-24 p-2 border border-gray-200 rounded-lg text-right font-bold focus:ring-2 focus:ring-blue-500 outline-none",
@@ -23381,6 +23760,9 @@ const SettingsView = ({
                       !isContract &&
                       setTrimming(parseFloat(e.target.value) || 0)
                     }
+                    onBlur={() => {
+                      if (!isContract) onSaveSettings(true);
+                    }}
                     disabled={isContract}
                     className={cn(
                       "w-24 p-2 border border-gray-200 rounded-lg text-right font-bold focus:ring-2 focus:ring-blue-500 outline-none",
@@ -24171,7 +24553,7 @@ const SettingsView = ({
                                           }
                                         }}
                                         onBlur={() => {
-                                          onSaveSettings(true);
+                                          onSaveSettings(true, { assemblyPercentages: localAssemblyPercentages });
                                         }}
                                         className="w-14 px-2 py-1 text-center font-bold text-xs bg-blue-50/40 border border-blue-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 text-blue-900"
                                       />
@@ -24218,7 +24600,7 @@ const SettingsView = ({
                                     }
                                   }}
                                   onBlur={() => {
-                                    onSaveSettings(true);
+                                    onSaveSettings(true, { minAssemblyPrice });
                                   }}
                                   className="w-28 px-3 py-1.5 text-right font-bold text-xs bg-blue-50/40 border border-blue-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-blue-900"
                                 />
@@ -24247,9 +24629,15 @@ const SettingsView = ({
                               onClick={() => {
                                 const nextVal = !turnkeyAssemblyEnabled;
                                 if (setTurnkeyAssemblyEnabled) setTurnkeyAssemblyEnabled(nextVal);
+                                let nextExtra: any[] | undefined;
                                 if (nextVal && (!extraAssemblyServices || extraAssemblyServices.length === 0)) {
-                                  if (setExtraAssemblyServices) setExtraAssemblyServices(DEFAULT_EXTRA_ASSEMBLY_CATEGORIES);
+                                  nextExtra = DEFAULT_EXTRA_ASSEMBLY_CATEGORIES;
+                                  if (setExtraAssemblyServices) setExtraAssemblyServices(nextExtra);
                                 }
+                                onSaveSettings(true, {
+                                  turnkeyAssemblyEnabled: nextVal,
+                                  ...(nextExtra ? { extraAssemblyServices: nextExtra } : {}),
+                                });
                               }}
                               className={cn(
                                 "w-12 h-6 rounded-full relative transition-colors shrink-0",
@@ -24319,7 +24707,7 @@ const SettingsView = ({
                                   }));
                                 }}
                                 onBlur={() => {
-                                  onSaveSettings(true);
+                                  onSaveSettings(true, { hardwareKitPrice });
                                 }}
                                 className="w-full px-4 py-2 bg-white border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold"
                               />
@@ -24346,7 +24734,7 @@ const SettingsView = ({
                                   }));
                                 }}
                                 onBlur={() => {
-                                  onSaveSettings(true);
+                                  onSaveSettings(true, { hardwareKitPrice });
                                 }}
                                 className="w-full px-4 py-2 bg-white border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold"
                               />
@@ -24373,7 +24761,7 @@ const SettingsView = ({
                                   }));
                                 }}
                                 onBlur={() => {
-                                  onSaveSettings(true);
+                                  onSaveSettings(true, { hardwareKitPrice });
                                 }}
                                 className="w-full px-4 py-2 bg-white border border-gray-200 rounded-xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-bold"
                               />
@@ -24415,7 +24803,7 @@ const SettingsView = ({
                       .map(s => s.trim())
                       .filter(s => s !== "");
                     setAssemblyIncludes(lines);
-                    onSaveSettings(true);
+                    onSaveSettings(true, { assemblyIncludes: lines, _allowEmptyValues: true });
                   }}
                   className="w-full h-44 px-4 py-3 bg-gray-50 focus:bg-white border border-gray-200 rounded-2xl focus:ring-2 focus:ring-blue-500 outline-none text-sm font-medium leading-relaxed font-sans transition-all"
                   placeholder="Введите состав пакета сборки..."
@@ -24430,7 +24818,7 @@ const SettingsView = ({
                         .map(s => s.trim())
                         .filter(s => s !== "");
                       setAssemblyIncludes(lines);
-                      await onSaveSettings(false);
+                      await onSaveSettings(false, { assemblyIncludes: lines, _allowEmptyValues: true });
                     }}
                     className="px-3.5 py-1.5 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5"
                   >
@@ -24454,7 +24842,7 @@ const SettingsView = ({
                 type="text"
                 value={mapLink}
                 onChange={(e) => setMapLink(e.target.value)}
-                onBlur={() => onSaveSettings(true)}
+                onBlur={() => onSaveSettings(true, { mapLink, _allowEmptyValues: true })}
                 placeholder="https://yandex.ru/maps/..."
                 className="w-full md:w-80 px-4 py-2.5 bg-gray-50 focus:bg-white border border-gray-200 rounded-xl text-xs focus:ring-2 focus:ring-blue-500 outline-none transition-all font-medium text-gray-800"
               />
@@ -24480,7 +24868,16 @@ const SettingsView = ({
                     .map(s => s.trim())
                     .filter(s => s !== "");
                   setAssemblyIncludes(lines);
-                  onSaveSettings(false);
+                  onSaveSettings(false, {
+                    deliveryTariffs,
+                    assemblyPercentage: localAssemblyPercentage,
+                    assemblyPercentages: localAssemblyPercentages,
+                    minAssemblyPrice,
+                    hardwareKitPrice,
+                    assemblyIncludes: lines,
+                    mapLink,
+                    _allowEmptyValues: true,
+                  });
                 }}
                 className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-all shadow-md shadow-blue-200 flex items-center gap-2 shrink-0 active:scale-95"
               >
@@ -26261,7 +26658,10 @@ const SettingsView = ({
             <div className="p-4 bg-white border-t border-gray-100 flex items-center justify-end gap-3 shrink-0">
               <button
                 type="button"
-                onClick={() => setShowExtraAssemblyModal(false)}
+                onClick={() => {
+                  setShowExtraAssemblyModal(false);
+                  onSaveSettings(false, { extraAssemblyServices: extraAssemblyServices || [] });
+                }}
                 className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-md shadow-indigo-100 transition-all"
               >
                 Готово (Сохранить изменения)
@@ -26706,54 +27106,12 @@ const ServiceSectionView = ({
   };
 
   const effectiveTariffs = useMemo(() => {
-    const prodTariffs = productionSettings?.general?.deliveryTariffs;
-    if (productionFormat === "contract" && prodTariffs) {
-      return {
-        basePrice: deliveryTariffs?.basePrice || prodTariffs.basePrice || 3000,
-        baseDistance: deliveryTariffs?.baseDistance || prodTariffs.baseDistance || 30,
-        baseVolume: deliveryTariffs?.baseVolume || prodTariffs.baseVolume || 10,
-        extraKmPrice: deliveryTariffs?.extraKmPrice || prodTariffs.extraKmPrice || 50,
-        extraVolumePrice: deliveryTariffs?.extraVolumePrice || prodTariffs.extraVolumePrice || 200,
-        extraLoaderPrice: deliveryTariffs?.extraLoaderPrice || prodTariffs.extraLoaderPrice || 1000,
-        loadingBase: deliveryTariffs?.loadingBase || prodTariffs.loadingBase || 500,
-        floorPrice: deliveryTariffs?.floorPrice || prodTariffs.floorPrice || 200,
-        elevatorPrice: deliveryTariffs?.elevatorPrice || prodTariffs.elevatorPrice || 500,
-      };
-    }
-    return deliveryTariffs || {
-      basePrice: 3000, baseDistance: 30, baseVolume: 10, extraKmPrice: 50,
-      extraVolumePrice: 200, extraLoaderPrice: 1000, loadingBase: 500, floorPrice: 200, elevatorPrice: 500
-    };
+    return resolveEffectiveDeliveryTariffs(deliveryTariffs, productionSettings, productionFormat);
   }, [deliveryTariffs, productionSettings, productionFormat]);
 
   const calculatedDeliveryPrice = useMemo(() => {
     if (!data.delivery) return 0;
-    let fee = effectiveTariffs?.basePrice || 0;
-    if (data.distance > (effectiveTariffs?.baseDistance || 0)) {
-      fee +=
-        (data.distance - (effectiveTariffs?.baseDistance || 0)) *
-        (effectiveTariffs?.extraKmPrice || 0);
-    }
-    const projectM2 = totalLdspArea;
-    if (projectM2 > (effectiveTariffs?.baseVolume || 0)) {
-      fee +=
-        (projectM2 - (effectiveTariffs?.baseVolume || 0)) *
-        (effectiveTariffs?.extraVolumePrice || 0);
-    }
-    let loadingFee = effectiveTariffs?.loadingBase || 0;
-    const floor = parseInt(data.address?.floor) || 0;
-    if (floor > 1) {
-      if (data.address?.elevator === "none") {
-        loadingFee += (floor - 1) * (effectiveTariffs?.floorPrice || 0);
-      } else {
-        loadingFee += effectiveTariffs?.elevatorPrice || 0;
-      }
-    }
-    fee += loadingFee;
-    if (data.extraLoader) {
-      fee += effectiveTariffs?.extraLoaderPrice || 0;
-    }
-    return Math.round(fee);
+    return calculateUnifiedDeliveryFee(data, effectiveTariffs, totalLdspArea);
   }, [
     data.delivery,
     data.distance,
@@ -26765,16 +27123,24 @@ const ServiceSectionView = ({
   ]);
 
   const baseAssemblyFeeByPercent = useMemo(() => {
-    let pct = assemblyPercentage;
-    if (!pct && productionFormat === "contract" && productionSettings?.general?.assemblyPercentage) {
+    let pct: number = assemblyPercentage ?? 0;
+    if (
+      (assemblyPercentage === undefined || assemblyPercentage === null) &&
+      productionFormat === "contract" &&
+      productionSettings?.general?.assemblyPercentage !== undefined
+    ) {
       pct = productionSettings.general.assemblyPercentage;
     }
-    if (furnitureType && assemblyPercentages && assemblyPercentages[furnitureType] !== undefined && assemblyPercentages[furnitureType] > 0) {
+    if (furnitureType && assemblyPercentages && assemblyPercentages[furnitureType] !== undefined) {
       pct = assemblyPercentages[furnitureType];
-    } else if (furnitureType && productionFormat === "contract" && productionSettings?.general?.assemblyPercentages?.[furnitureType]) {
+    } else if (
+      furnitureType &&
+      productionFormat === "contract" &&
+      productionSettings?.general?.assemblyPercentages?.[furnitureType] !== undefined
+    ) {
       pct = productionSettings.general.assemblyPercentages[furnitureType];
     }
-    return Math.round(totalCost * ((pct || 10) / 100));
+    return Math.round(totalCost * (Number(pct ?? 0) / 100));
   }, [totalCost, assemblyPercentage, furnitureType, assemblyPercentages, productionSettings, productionFormat]);
 
   const effectiveMinAssembly = useMemo(() => {
@@ -42549,9 +42915,9 @@ export default function App() {
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/prices`),
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/promotions`),
         fetchWithTimeout(`/api/db/col/companies/${companyId}/employees`),
-        fetchWithTimeout(`/api/db/col/companies/${companyId}/products`),
-        fetchWithTimeout(`/api/db/col/companies/${companyId}/projects`, 20000),
-        fetchWithTimeout(`/api/db/col/companies/${companyId}/sets`, 20000),
+        fetchWithTimeout(`/api/db/col/companies/${companyId}/products`, 60000),
+        fetchWithTimeout(`/api/db/col/companies/${companyId}/projects`, 30000),
+        fetchWithTimeout(`/api/db/col/companies/${companyId}/sets`, 30000),
         fetchWithTimeout(`/api/db/col/companies`),
         fetchWithTimeout(`/api/erp/${companyId}/settings`)
       ]);
@@ -42620,7 +42986,7 @@ export default function App() {
             }
           })
           .catch((e) => console.warn("MFG categorySchemas fetch failed", e));
-        fetchWithTimeout(`/api/db/col/companies/${mfgId}/products`).then(async (mfgRes) => {
+        fetchWithTimeout(`/api/db/col/companies/${mfgId}/products`, 60000).then(async (mfgRes) => {
           if (mfgRes.ok) {
             const mfgData = await mfgRes.json();
             await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${mfgId}/products`, JSON.stringify(mfgData));
@@ -42684,8 +43050,18 @@ export default function App() {
           }));
         }
         isGeneralSettingsLoadedRef.current = true;
+        setIsGeneralSettingsLoaded(true);
         if (genData.calcMode) setCalcMode(genData.calcMode);
-        if (genData.specificationConfig) setSpecificationConfigReal(genData.specificationConfig);
+        if (genData.specificationConfig) {
+          setSpecificationConfigReal((prev: any) => ({
+            ...prev,
+            ...genData.specificationConfig,
+            contractSumIncludes: {
+              ...(prev?.contractSumIncludes || {}),
+              ...(genData.specificationConfig?.contractSumIncludes || {}),
+            },
+          }));
+        }
         if (genData.deliveryTariffs) setDeliveryTariffs(genData.deliveryTariffs);
         if (genData.assemblyPercentage !== undefined) {
           setAssemblyPercentage(genData.assemblyPercentage);
@@ -42722,7 +43098,16 @@ export default function App() {
         }));
       }
       if (!genData && genRes.status === "fulfilled" && genRes.value.status === 404) {
-        isGeneralSettingsLoadedRef.current = true;
+        const cachedGenKey = `meb_cache:/api/db/doc/companies/${companyId}/settings/general`;
+        let hasCachedGen = false;
+        try {
+          hasCachedGen = Boolean(localStorage.getItem(cachedGenKey));
+        } catch {}
+        // Never allow React defaults to overwrite an existing/cached company's settings after a transient 404 on deploy
+        if (companyId !== "e5om9lzxh" && !hasCachedGen) {
+          isGeneralSettingsLoadedRef.current = true;
+          setIsGeneralSettingsLoaded(true);
+        }
       }
 
       if (priceData) {
@@ -44147,6 +44532,7 @@ export default function App() {
   });
 
   const isGeneralSettingsLoadedRef = useRef<boolean>(false);
+  const [isGeneralSettingsLoaded, setIsGeneralSettingsLoaded] = useState<boolean>(false);
   const coefficientsDirtyRef = useRef<boolean>(false);
 
   const setCoefficients = useCallback((val: any) => {
@@ -45754,10 +46140,23 @@ export default function App() {
           continue;
         }
 
+        const isExplicitLdsp =
+          /\b(лдсп|дсп|egger|э[гг]+ер|lamarty|ламарти|kronospan|кроношпан|увадрев|чфмк|swiss\s*krono|nordeco)\b/i.test(matL) &&
+          !matL.includes("мдф") &&
+          !matL.includes("эмаль") &&
+          !matL.includes("пленк") &&
+          !matL.includes("плёнк") &&
+          !matL.includes("шпон") &&
+          !matL.includes("акрил") &&
+          !matL.includes("agt") &&
+          !matL.includes("агт");
+
         let catType: "ЛДСП" | "МДФ" | "ХДФ" | "Фасад" = "ЛДСП";
         if (effectiveThickness <= 4 || matL.includes("хдф") || matL.includes("двп") || matL.includes("оргалит")) {
           catType = "ХДФ";
-        } else if (matL.includes("фасад") || nameL.includes("фасад") || nameL.includes("дверь") || nameL.includes("фальшфасад") || matL.includes("эмаль") || matL.includes("пленка") || matL.includes("шпон") || matL.includes("акрил") || matL.includes("agt") || matL.includes("агт")) {
+        } else if (isExplicitLdsp) {
+          catType = "ЛДСП";
+        } else if (matL.includes("фасад") || nameL.includes("фасад") || nameL.includes("дверь") || nameL.includes("фальшфасад") || matL.includes("эмаль") || matL.includes("пленка") || matL.includes("плёнка") || matL.includes("шпон") || matL.includes("акрил") || matL.includes("agt") || matL.includes("агт")) {
           catType = "Фасад";
         } else if (matL.includes("мдф") && !matL.includes("хдф")) {
           catType = "МДФ";
@@ -45869,7 +46268,20 @@ export default function App() {
     setResults(grouped);
 
     const isB24DealActive = Boolean(b24Context?.dealId || String(currentProjectId || "").startsWith("b24_deal_"));
-    const preserveExistingHardware = isB24DealActive && !options?.skipHardwareModal;
+    const currentProjObjForBazis = projects.find((p: any) => p.id === currentProjectId);
+    const isExistingOrCopiedProject = Boolean(
+      currentProjObjForBazis && (
+        currentProjObjForBazis.isVariant ||
+        currentProjObjForBazis.variantGroupId ||
+        currentProjObjForBazis.originalProjectId ||
+        currentProjObjForBazis.data?.isVariant ||
+        currentProjObjForBazis.data?.variantGroupId ||
+        currentProjObjForBazis.data?.originalProjectId ||
+        String(currentProjectId || "").startsWith("proj_")
+      ),
+    );
+    const shouldPreserveProjectContext = isB24DealActive || isExistingOrCopiedProject;
+    const preserveExistingHardware = shouldPreserveProjectContext && !options?.skipHardwareModal;
 
     if (!preserveExistingHardware) {
       setUnmatchedBazisItems([]);
@@ -45885,10 +46297,10 @@ export default function App() {
     setCurrentSummaryRows([]);
 
     const fileNameWithoutExt = fileName.replace(/\.[^/.]+$/, "");
-    const targetProjectId = isB24DealActive
-      ? (currentProjectId || `b24_deal_${b24Context.dealId}`)
+    const targetProjectId = shouldPreserveProjectContext
+      ? (currentProjectId || (isB24DealActive ? `b24_deal_${b24Context.dealId}` : Date.now().toString()))
       : Date.now().toString();
-    const targetProjectName = (isB24DealActive && currentProjectName && currentProjectName !== "Новый проект")
+    const targetProjectName = (shouldPreserveProjectContext && currentProjectName && currentProjectName !== "Новый проект")
       ? currentProjectName
       : fileNameWithoutExt;
     setCurrentProjectId(targetProjectId);
@@ -46404,8 +46816,21 @@ export default function App() {
     });
 
     const isB24DealActive = Boolean(b24Context?.dealId || String(currentProjectId || "").startsWith("b24_deal_"));
+    const currentProjObjForReport = projects.find((p: any) => p.id === currentProjectId);
+    const shouldPreserveReportContext = Boolean(
+      isB24DealActive ||
+      (currentProjObjForReport && (
+        currentProjObjForReport.isVariant ||
+        currentProjObjForReport.variantGroupId ||
+        currentProjObjForReport.originalProjectId ||
+        currentProjObjForReport.data?.isVariant ||
+        currentProjObjForReport.data?.variantGroupId ||
+        currentProjObjForReport.data?.originalProjectId ||
+        String(currentProjectId || "").startsWith("proj_")
+      )),
+    );
     const mergedProducts = (() => {
-      if (!isB24DealActive) return matchedProductsList;
+      if (!shouldPreserveReportContext) return matchedProductsList;
       const updated = [...addedProducts];
       matchedProductsList.forEach((mp) => {
         const idx = updated.findIndex((p) => String(p.id) === String(mp.id) || (mp.article && p.article && String(p.article) === String(mp.article)));
@@ -46417,11 +46842,11 @@ export default function App() {
       });
       return updated;
     })();
-    const mergedUnmatched = isB24DealActive ? [...unmatchedBazisItems, ...unmatchedBazisItemsList] : unmatchedBazisItemsList;
-    const mergedFasteners = isB24DealActive ? [...bazisFasteners, ...bazisFastenersList] : bazisFastenersList;
+    const mergedUnmatched = shouldPreserveReportContext ? [...unmatchedBazisItems, ...unmatchedBazisItemsList] : unmatchedBazisItemsList;
+    const mergedFasteners = shouldPreserveReportContext ? [...bazisFasteners, ...bazisFastenersList] : bazisFastenersList;
 
     setAddedProducts(mergedProducts);
-    if (!isB24DealActive) {
+    if (!shouldPreserveReportContext) {
       setAddedServices([]);
       setManualFittings({});
       setCustomFittingQuantities({});
@@ -46432,7 +46857,7 @@ export default function App() {
 
     setUnmatchedBazisItems(mergedUnmatched);
     setBazisFasteners(mergedFasteners);
-    setDetailedFastenersMode(false);
+    setDetailedFastenersMode(shouldPreserveReportContext ? detailedFastenersMode : false);
     setSheetConfigs((prev) => ({ ...prev, ...initialSheetConfigs }));
     setRotations(initialRotations);
     setEdgeToEdge((prev) => ({ ...prev, ...initialEdgeToEdge }));
@@ -46440,10 +46865,10 @@ export default function App() {
     setResults(grouped);
 
     const fileNameWithoutExt = fileName.replace(/\.[^/.]+$/, "");
-    const targetProjectId = isB24DealActive
-      ? (currentProjectId || `b24_deal_${b24Context.dealId}`)
+    const targetProjectId = shouldPreserveReportContext
+      ? (currentProjectId || (isB24DealActive ? `b24_deal_${b24Context.dealId}` : Date.now().toString()))
       : Date.now().toString();
-    const targetProjectName = (isB24DealActive && currentProjectName && currentProjectName !== "Новый проект")
+    const targetProjectName = (shouldPreserveReportContext && currentProjectName && currentProjectName !== "Новый проект")
       ? currentProjectName
       : fileNameWithoutExt;
     setCurrentProjectId(targetProjectId);
@@ -46455,10 +46880,10 @@ export default function App() {
       currentProjectTotal: 0,
       currentSummaryRows: [],
       addedProducts: mergedProducts,
-      addedServices: isB24DealActive ? addedServices : [],
+      addedServices: shouldPreserveReportContext ? addedServices : [],
       unmatchedBazisItems: mergedUnmatched,
       bazisFasteners: mergedFasteners,
-      detailedFastenersMode: false,
+      detailedFastenersMode: shouldPreserveReportContext ? detailedFastenersMode : false,
     });
 
     setActiveTab("calculator");
@@ -47175,7 +47600,34 @@ export default function App() {
       return updated;
     })();
 
-    if (!isB24DealActive) {
+    const currentProjObjForPro100 = projects.find((p: any) => p.id === currentProjectId);
+    const shouldPreservePro100Context = Boolean(
+      isB24DealActive ||
+      (currentProjObjForPro100 && (
+        currentProjObjForPro100.isVariant ||
+        currentProjObjForPro100.variantGroupId ||
+        currentProjObjForPro100.originalProjectId ||
+        currentProjObjForPro100.data?.isVariant ||
+        currentProjObjForPro100.data?.variantGroupId ||
+        currentProjObjForPro100.data?.originalProjectId ||
+        String(currentProjectId || "").startsWith("proj_")
+      )),
+    );
+    const mergedPro100Products = (() => {
+      if (!shouldPreservePro100Context) return nextPro100Products;
+      const updated = [...addedProducts];
+      nextPro100Products.forEach((mp) => {
+        const idx = updated.findIndex((p) => String(p.id) === String(mp.id) || (mp.article && p.article && String(p.article) === String(mp.article)));
+        if (idx !== -1) {
+          updated[idx] = { ...updated[idx], ...mp };
+        } else {
+          updated.push(mp);
+        }
+      });
+      return updated;
+    })();
+
+    if (!shouldPreservePro100Context) {
       setUnmatchedBazisItems([]);
       setBazisFasteners([]);
       setDetailedFastenersMode(false);
@@ -47183,7 +47635,7 @@ export default function App() {
       setCustomFittingQuantities({});
       setRemovedFittings({});
     }
-    setAddedProducts(nextPro100Products);
+    setAddedProducts(mergedPro100Products);
 
     if (matchedProductsList.length > 0) {
       const totalQty = matchedProductsList.reduce((acc, item) => acc + item.quantity, 0);
@@ -47200,10 +47652,10 @@ export default function App() {
     setResults(grouped);
 
     const fileNameWithoutExt = fileName.replace(/\.[^/.]+$/, "");
-    const targetProjectId = isB24DealActive
-      ? (currentProjectId || `b24_deal_${b24Context.dealId}`)
+    const targetProjectId = shouldPreservePro100Context
+      ? (currentProjectId || (isB24DealActive ? `b24_deal_${b24Context.dealId}` : Date.now().toString()))
       : Date.now().toString();
-    const targetProjectName = (isB24DealActive && currentProjectName && currentProjectName !== "Новый проект")
+    const targetProjectName = (shouldPreservePro100Context && currentProjectName && currentProjectName !== "Новый проект")
       ? currentProjectName
       : fileNameWithoutExt;
     setCurrentProjectId(targetProjectId);
@@ -47214,11 +47666,11 @@ export default function App() {
       results: grouped,
       currentProjectTotal: 0,
       currentSummaryRows: [],
-      addedProducts: nextPro100Products,
-      addedServices: isB24DealActive ? addedServices : [],
-      unmatchedBazisItems: isB24DealActive ? unmatchedBazisItems : [],
-      bazisFasteners: isB24DealActive ? bazisFasteners : [],
-      detailedFastenersMode: isB24DealActive ? detailedFastenersMode : false,
+      addedProducts: mergedPro100Products,
+      addedServices: shouldPreservePro100Context ? addedServices : [],
+      unmatchedBazisItems: shouldPreservePro100Context ? unmatchedBazisItems : [],
+      bazisFasteners: shouldPreservePro100Context ? bazisFasteners : [],
+      detailedFastenersMode: shouldPreservePro100Context ? detailedFastenersMode : false,
     });
 
     setActiveTab("calculator");
@@ -47936,6 +48388,16 @@ export default function App() {
           productionFormat: companyData?.productionFormat || productionFormat || null,
           bitrix24DealId: resolvedB24DealIdStr,
           b24DealId: resolvedB24DealIdNum,
+          ...(existingProject?.variantGroupId || existingProject?.data?.variantGroupId
+            ? { variantGroupId: existingProject?.variantGroupId || existingProject?.data?.variantGroupId }
+            : {}),
+          ...(existingProject?.originalProjectId || existingProject?.data?.originalProjectId
+            ? { originalProjectId: existingProject?.originalProjectId || existingProject?.data?.originalProjectId }
+            : {}),
+          ...(existingProject?.isVariant || existingProject?.data?.isVariant ? { isVariant: true } : {}),
+          ...(existingProject?.parentProjectId || existingProject?.data?.parentProjectId
+            ? { parentProjectId: existingProject?.parentProjectId || existingProject?.data?.parentProjectId }
+            : {}),
           createdByPhoto: createdByPhotoValue,
           summary: freshSummary,
           summaryRows: activeSummaryRows,
@@ -48151,11 +48613,42 @@ export default function App() {
       const newId = dealIdStr
         ? `b24_deal_${dealIdStr}_${Date.now()}`
         : `proj_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const resolveProjectVariantGroupId = (proj: any, allProjs: any[]): string => {
+        const byId = new Map<string, any>();
+        for (const p of allProjs || []) {
+          if (p?.id) byId.set(String(p.id), p);
+        }
+        const visited = new Set<string>();
+        let curr: any = proj;
+        let rootId = String(proj.id);
+        let foundGroup: string | null = null;
+        while (curr && !visited.has(String(curr.id))) {
+          visited.add(String(curr.id));
+          rootId = String(curr.id);
+          const vg = curr.variantGroupId || curr.data?.variantGroupId;
+          if (vg) {
+            foundGroup = String(vg);
+          }
+          const parentId =
+            curr.originalProjectId ||
+            curr.parentProjectId ||
+            curr.data?.originalProjectId ||
+            curr.data?.parentProjectId;
+          if (parentId && byId.has(String(parentId))) {
+            curr = byId.get(String(parentId));
+          } else {
+            if (parentId && !foundGroup) {
+              rootId = String(parentId);
+            }
+            break;
+          }
+        }
+        return foundGroup || `vg_${rootId}`;
+      };
+
       const sharedGroupId = dealIdStr
         ? undefined
-        : sourceProject.variantGroupId ||
-          sourceProject.data?.variantGroupId ||
-          `vg_${sourceProject.id}`;
+        : resolveProjectVariantGroupId(sourceProject, projects);
 
       cloned.id = newId;
       cloned.name = `${sourceProject.name || "Проект"} (копия)`;
@@ -48189,24 +48682,53 @@ export default function App() {
         if (sharedGroupId) {
           cloned.data.variantGroupId = sharedGroupId;
         }
+        cloned.data.isVariant = true;
+        cloned.data.originalProjectId = sourceProject.id;
       }
 
-      // Ensure source project carries the shared variantGroupId so both stay grouped in ProjectsView
-      const updatedSource =
-        sharedGroupId && !sourceProject.variantGroupId
-          ? {
-              ...sourceProject,
-              variantGroupId: sharedGroupId,
-              data: sourceProject.data
-                ? { ...sourceProject.data, variantGroupId: sharedGroupId }
-                : sourceProject.data,
-            }
-          : null;
+      // Ensure source project (and its ancestors in the group) carry the shared variantGroupId
+      const ancestorIdsToPatch = new Set<string>();
+      if (sharedGroupId) {
+        const byId = new Map<string, any>();
+        for (const p of projects || []) {
+          if (p?.id) byId.set(String(p.id), p);
+        }
+        const visited = new Set<string>();
+        let curr: any = sourceProject;
+        while (curr && !visited.has(String(curr.id))) {
+          visited.add(String(curr.id));
+          if (
+            (curr.variantGroupId || curr.data?.variantGroupId) !== sharedGroupId ||
+            curr.data?.variantGroupId !== sharedGroupId
+          ) {
+            ancestorIdsToPatch.add(String(curr.id));
+          }
+          const parentId =
+            curr.originalProjectId ||
+            curr.parentProjectId ||
+            curr.data?.originalProjectId ||
+            curr.data?.parentProjectId;
+          if (parentId && byId.has(String(parentId))) {
+            curr = byId.get(String(parentId));
+          } else {
+            break;
+          }
+        }
+      }
 
       setProjects((prev) => {
-        const next = prev.map((p) =>
-          updatedSource && p.id === sourceProject.id ? updatedSource : p,
-        );
+        const next = prev.map((p) => {
+          if (sharedGroupId && ancestorIdsToPatch.has(String(p.id))) {
+            return {
+              ...p,
+              variantGroupId: sharedGroupId,
+              data: p.data
+                ? { ...p.data, variantGroupId: sharedGroupId }
+                : p.data,
+            };
+          }
+          return p;
+        });
         return [cloned, ...next];
       });
       recentProjectSaveAtRef.current[newId] = Date.now();
@@ -48214,13 +48736,17 @@ export default function App() {
       if (companyData?.id) {
         activeSavingProjectIdsRef.current.add(newId);
         try {
-          if (updatedSource) {
-            await setDoc(
-              doc(db, "companies", companyData.id, "projects", sourceProject.id),
-              { variantGroupId: sharedGroupId },
-              { merge: true },
+          if (sharedGroupId && ancestorIdsToPatch.size > 0) {
+            await Promise.all(
+              Array.from(ancestorIdsToPatch).map((ancId) => {
+                recentProjectSaveAtRef.current[ancId] = Date.now();
+                return setDoc(
+                  doc(db, "companies", companyData.id, "projects", ancId),
+                  { variantGroupId: sharedGroupId, data: { variantGroupId: sharedGroupId } },
+                  { merge: true },
+                );
+              }),
             );
-            recentProjectSaveAtRef.current[sourceProject.id] = Date.now();
           }
           await setDoc(
             doc(db, "companies", companyData.id, "projects", newId),
@@ -48747,7 +49273,10 @@ export default function App() {
     const nextFacadeCategory = d.facadeCategory || {};
     const nextFacadeMilling = d.facadeMilling || {};
     const nextFacadeThicknessOverride = d.facadeThicknessOverride || {};
-    const nextMergedMaterials = d.mergedMaterials || {};
+    const nextMergedMaterials = flattenMergedMaterials(
+      d.mergedMaterials || {},
+      new Set(Object.keys(d.results || {})),
+    );
     const nextSpareSheets = d.spareSheets || {};
     const nextAddedProducts = Array.isArray(d.addedProducts) ? d.addedProducts : [];
     const nextAddedServices = Array.isArray(d.addedServices) ? d.addedServices : [];
@@ -49547,9 +50076,14 @@ export default function App() {
 
   const saveGeneralSettings = async (silent: boolean = false, overrides?: any) => {
     if (!companyData?.id) return;
+    const generalLoaded = isGeneralSettingsLoadedRef.current;
+    // CRITICAL SAFETY GUARD: Never overwrite DB settings with React initial defaults before general settings have loaded
+    if (!generalLoaded && !overrides) {
+      return;
+    }
     touchSettingsLocal();
     lastTypedSpecificationConfigRef.current = Date.now();
-    console.log("DEBUG: saveGeneralSettings started. silent:", silent);
+    console.log("DEBUG: saveGeneralSettings started. silent:", silent, "generalLoaded:", generalLoaded);
     try {
       const isOwn =
         companyData.type === "Мебельное производство" ||
@@ -49611,7 +50145,7 @@ export default function App() {
       const shouldExplicitlySaveCoefficients = Boolean(
         overrides?.explicitCoefficientsSave ||
         overrides?.coefficients ||
-        (isGeneralSettingsLoadedRef.current && coefficientsDirtyRef.current)
+        (generalLoaded && coefficientsDirtyRef.current)
       );
       const shouldExplicitlySaveProdCoefficients = Boolean(
         overrides?.explicitCoefficientsSave
@@ -49635,35 +50169,95 @@ export default function App() {
           ? overrides.productCatalogConfig
           : latestCompany?.productCatalogConfig ?? null;
 
-      const generalPayload: Record<string, any> = {
-        calcMode,
-        trimming,
-        sawKerf,
-        cutterDiameter,
-        hardwareKitPrice,
-        assemblyPercentage,
-        assemblyPercentages,
-        minAssemblyPrice,
-        turnkeyAssemblyEnabled,
-        extraAssemblyServices,
-        assemblyIncludes,
-        deliveryTariffs,
-        mapLink,
-        productCategories,
-        defaultCuttingType,
-        companyInfo: mergedCompanyInfo,
-        catalogMaterials,
-        catalogServices,
-        customEdgeMapping,
-        specificationConfig,
-        landingPage: nextLandingPage,
-        readyMadeConfig: nextReadyMadeConfig,
-        productCatalogConfig: nextProductCatalogConfig,
-        constructor3dSettings: nextConstructor3dSettings,
-        erpConfig: currentErpConfig,
-        erpSettings: currentErpConfig,
-        _allowEmptyValues: true,
-      };
+      const nextTurnkeyAssemblyEnabled =
+        overrides?.turnkeyAssemblyEnabled !== undefined
+          ? Boolean(overrides.turnkeyAssemblyEnabled)
+          : turnkeyAssemblyEnabled;
+      const nextExtraAssemblyServices =
+        overrides?.extraAssemblyServices !== undefined
+          ? overrides.extraAssemblyServices
+          : extraAssemblyServices;
+      const nextSpecificationConfig =
+        overrides?.specificationConfig !== undefined
+          ? overrides.specificationConfig
+          : specificationConfig;
+      const nextDeliveryTariffs =
+        overrides?.deliveryTariffs !== undefined
+          ? overrides.deliveryTariffs
+          : deliveryTariffs;
+      const nextAssemblyPercentage =
+        overrides?.assemblyPercentage !== undefined
+          ? overrides.assemblyPercentage
+          : assemblyPercentage;
+      const nextAssemblyPercentages =
+        overrides?.assemblyPercentages !== undefined
+          ? overrides.assemblyPercentages
+          : assemblyPercentages;
+      const nextMinAssemblyPrice =
+        overrides?.minAssemblyPrice !== undefined
+          ? overrides.minAssemblyPrice
+          : minAssemblyPrice;
+      const nextHardwareKitPrice =
+        overrides?.hardwareKitPrice !== undefined
+          ? overrides.hardwareKitPrice
+          : hardwareKitPrice;
+      const nextAssemblyIncludes =
+        overrides?.assemblyIncludes !== undefined
+          ? overrides.assemblyIncludes
+          : assemblyIncludes;
+      const nextMapLink =
+        overrides?.mapLink !== undefined
+          ? overrides.mapLink
+          : mapLink;
+      const allowEmptyFlag = !silent || overrides?._allowEmptyValues === true;
+
+      const generalPayload: Record<string, any> = generalLoaded
+        ? {
+            calcMode,
+            trimming,
+            sawKerf,
+            cutterDiameter,
+            hardwareKitPrice: nextHardwareKitPrice,
+            assemblyPercentage: nextAssemblyPercentage,
+            assemblyPercentages: nextAssemblyPercentages,
+            minAssemblyPrice: nextMinAssemblyPrice,
+            turnkeyAssemblyEnabled: nextTurnkeyAssemblyEnabled,
+            extraAssemblyServices: nextExtraAssemblyServices,
+            assemblyIncludes: nextAssemblyIncludes,
+            deliveryTariffs: nextDeliveryTariffs,
+            mapLink: nextMapLink,
+            productCategories,
+            defaultCuttingType,
+            companyInfo: mergedCompanyInfo,
+            catalogMaterials,
+            catalogServices,
+            customEdgeMapping,
+            specificationConfig: nextSpecificationConfig,
+            landingPage: nextLandingPage,
+            readyMadeConfig: nextReadyMadeConfig,
+            productCatalogConfig: nextProductCatalogConfig,
+            constructor3dSettings: nextConstructor3dSettings,
+            erpConfig: currentErpConfig,
+            erpSettings: currentErpConfig,
+            _generalSettingsLoaded: true,
+            ...(allowEmptyFlag ? { _allowEmptyValues: true } : {}),
+          }
+        : {
+            ...(overrides?.landingPage !== undefined ? { landingPage: nextLandingPage } : {}),
+            ...(overrides?.readyMadeConfig !== undefined ? { readyMadeConfig: nextReadyMadeConfig } : {}),
+            ...(overrides?.productCatalogConfig !== undefined ? { productCatalogConfig: nextProductCatalogConfig } : {}),
+            ...(overrides?.constructor3dSettings !== undefined ? { constructor3dSettings: nextConstructor3dSettings } : {}),
+            ...(overrides?.erpConfig !== undefined ? { erpConfig: currentErpConfig, erpSettings: currentErpConfig } : {}),
+            ...(overrides?.deliveryTariffs !== undefined ? { deliveryTariffs: nextDeliveryTariffs } : {}),
+            ...(overrides?.assemblyPercentage !== undefined ? { assemblyPercentage: nextAssemblyPercentage } : {}),
+            ...(overrides?.assemblyPercentages !== undefined ? { assemblyPercentages: nextAssemblyPercentages } : {}),
+            ...(overrides?.minAssemblyPrice !== undefined ? { minAssemblyPrice: nextMinAssemblyPrice } : {}),
+            ...(overrides?.hardwareKitPrice !== undefined ? { hardwareKitPrice: nextHardwareKitPrice } : {}),
+            ...(overrides?.assemblyIncludes !== undefined ? { assemblyIncludes: nextAssemblyIncludes } : {}),
+            ...(overrides?.mapLink !== undefined ? { mapLink: nextMapLink } : {}),
+            ...(overrides?._allowEmptyValues === true ? { _allowEmptyValues: true } : {}),
+            _generalSettingsLoaded: false,
+          };
       if (shouldExplicitlySaveCoefficients) {
         generalPayload.coefficients = overrides?.coefficients || coefficients;
         generalPayload._coefficientsExplicitSave = true;
@@ -49690,39 +50284,58 @@ export default function App() {
         lastSavedOwnConfig.current = ownProductionConfig;
       }
 
-      const companyRootPayload: Record<string, any> = {
-        name: mergedCompanyInfo?.name || companyData.name || "",
-        phone: mergedCompanyInfo?.phone || companyData.phone || "",
-        city: mergedCompanyInfo?.city || companyData.city || "",
-        inn: mergedCompanyInfo?.inn || companyData.inn || "",
-        director: mergedCompanyInfo?.director || companyData.director || "",
-        bankName: mergedCompanyInfo?.bankName || companyData.bankName || "",
-        bitrix24: currentBitrix24,
-        landingPage: nextLandingPage,
-        readyMadeConfig: nextReadyMadeConfig,
-        productCatalogConfig: nextProductCatalogConfig,
-        constructor3dSettings: nextConstructor3dSettings,
-        erpConfig: currentErpConfig,
-        erpSettings: currentErpConfig,
-        mapLink: mapLink || "",
-        deliveryTariffs: deliveryTariffs || null,
-        assemblyPercentage: assemblyPercentage ?? 10,
-        assemblyPercentages: assemblyPercentages || {},
-        assemblyIncludes: assemblyIncludes || [],
-        minAssemblyPrice: minAssemblyPrice ?? 0,
-        turnkeyAssemblyEnabled: !!turnkeyAssemblyEnabled,
-        extraAssemblyServices: extraAssemblyServices || [],
-        hardwareKitPrice: hardwareKitPrice || null,
-        specificationConfig: specificationConfig || null,
-        companyInfo: mergedCompanyInfo,
-        defaultCuttingType: defaultCuttingType || "saw",
-        calcMode: calcMode || "sheet",
-        trimming: trimming ?? 10,
-        sawKerf: sawKerf ?? 4,
-        cutterDiameter: cutterDiameter ?? 8,
-        productCategories: productCategories || [],
-        _allowEmptyValues: true,
-      };
+      const companyRootPayload: Record<string, any> = generalLoaded
+        ? {
+            name: mergedCompanyInfo?.name || companyData.name || "",
+            phone: mergedCompanyInfo?.phone || companyData.phone || "",
+            city: mergedCompanyInfo?.city || companyData.city || "",
+            inn: mergedCompanyInfo?.inn || companyData.inn || "",
+            director: mergedCompanyInfo?.director || companyData.director || "",
+            bankName: mergedCompanyInfo?.bankName || companyData.bankName || "",
+            bitrix24: currentBitrix24,
+            landingPage: nextLandingPage,
+            readyMadeConfig: nextReadyMadeConfig,
+            productCatalogConfig: nextProductCatalogConfig,
+            constructor3dSettings: nextConstructor3dSettings,
+            erpConfig: currentErpConfig,
+            erpSettings: currentErpConfig,
+            mapLink: nextMapLink || "",
+            deliveryTariffs: nextDeliveryTariffs || null,
+            assemblyPercentage: nextAssemblyPercentage ?? 10,
+            assemblyPercentages: nextAssemblyPercentages || {},
+            assemblyIncludes: nextAssemblyIncludes || [],
+            minAssemblyPrice: nextMinAssemblyPrice ?? 0,
+            turnkeyAssemblyEnabled: !!nextTurnkeyAssemblyEnabled,
+            extraAssemblyServices: nextExtraAssemblyServices || [],
+            hardwareKitPrice: nextHardwareKitPrice || null,
+            specificationConfig: nextSpecificationConfig || null,
+            companyInfo: mergedCompanyInfo,
+            defaultCuttingType: defaultCuttingType || "saw",
+            calcMode: calcMode || "sheet",
+            trimming: trimming ?? 10,
+            sawKerf: sawKerf ?? 4,
+            cutterDiameter: cutterDiameter ?? 8,
+            productCategories: productCategories || [],
+            _generalSettingsLoaded: true,
+            ...(allowEmptyFlag ? { _allowEmptyValues: true } : {}),
+          }
+        : {
+            bitrix24: currentBitrix24,
+            ...(overrides?.landingPage !== undefined ? { landingPage: nextLandingPage } : {}),
+            ...(overrides?.readyMadeConfig !== undefined ? { readyMadeConfig: nextReadyMadeConfig } : {}),
+            ...(overrides?.productCatalogConfig !== undefined ? { productCatalogConfig: nextProductCatalogConfig } : {}),
+            ...(overrides?.constructor3dSettings !== undefined ? { constructor3dSettings: nextConstructor3dSettings } : {}),
+            ...(overrides?.erpConfig !== undefined ? { erpConfig: currentErpConfig, erpSettings: currentErpConfig } : {}),
+            ...(overrides?.deliveryTariffs !== undefined ? { deliveryTariffs: nextDeliveryTariffs } : {}),
+            ...(overrides?.assemblyPercentage !== undefined ? { assemblyPercentage: nextAssemblyPercentage } : {}),
+            ...(overrides?.assemblyPercentages !== undefined ? { assemblyPercentages: nextAssemblyPercentages } : {}),
+            ...(overrides?.minAssemblyPrice !== undefined ? { minAssemblyPrice: nextMinAssemblyPrice } : {}),
+            ...(overrides?.hardwareKitPrice !== undefined ? { hardwareKitPrice: nextHardwareKitPrice } : {}),
+            ...(overrides?.assemblyIncludes !== undefined ? { assemblyIncludes: nextAssemblyIncludes } : {}),
+            ...(overrides?.mapLink !== undefined ? { mapLink: nextMapLink } : {}),
+            ...(overrides?._allowEmptyValues === true ? { _allowEmptyValues: true } : {}),
+            _generalSettingsLoaded: false,
+          };
       if (shouldExplicitlySaveCoefficients) {
         companyRootPayload.coefficients = overrides?.coefficients || coefficients;
         companyRootPayload._coefficientsExplicitSave = true;
@@ -49757,10 +50370,12 @@ export default function App() {
       ];
 
       await Promise.all(savePromises);
-      await safeSetLocalStorage(
-        `meb_cache:/api/db/doc/companies/${companyData.id}/settings/general`,
-        JSON.stringify(generalPayload),
-      ).catch(() => {});
+      if (generalLoaded) {
+        await safeSetLocalStorage(
+          `meb_cache:/api/db/doc/companies/${companyData.id}/settings/general`,
+          JSON.stringify(generalPayload),
+        ).catch(() => {});
+      }
       if (shouldExplicitlySaveCoefficients) {
         coefficientsDirtyRef.current = false;
       }
@@ -49961,14 +50576,27 @@ export default function App() {
   };
 
   const toggleMaterialAsFacade = (key: string) => {
+    setMergedMaterials((prev) => {
+      const next: Record<string, string> = {};
+      Object.entries(prev || {}).forEach(([mKey, targetKey]) => {
+        if (mKey === key || targetKey === key) return;
+        next[mKey] = targetKey;
+      });
+      return flattenMergedMaterials(next);
+    });
     setResults((prev) => {
       if (!prev || !prev[key]) return prev;
       const item = prev[key];
-      if (item.type === "Фасад" && (item as any).originalType) {
-        const { originalType, ...rest } = item as any;
+      if (item.type === "Фасад") {
+        const targetType = (item as any).originalType || "ЛДСП";
+        const { originalType: _orig, ...rest } = item as any;
         return {
           ...prev,
-          [key]: { ...rest, type: originalType },
+          [key]: {
+            ...rest,
+            type: targetType,
+            name: targetType === "ХДФ" ? "ДВП/ХДФ" : targetType,
+          },
         };
       }
       return {
@@ -49977,6 +50605,7 @@ export default function App() {
           ...item,
           originalType: item.type,
           type: "Фасад",
+          name: "Фасады",
         },
       };
     });
@@ -50435,12 +51064,9 @@ export default function App() {
 
         itemFinalCost = calculatedArea * finalRawPrice * coef;
       } else {
-        const combinedDetails = [...item.details];
-        Object.entries(mergedMaterials).forEach(([mKey, targetKey]) => {
-          if (targetKey === key && results[mKey]) {
-            combinedDetails.push(...results[mKey].details);
-          }
-        });
+        const combinedDetails = getMergeClusterKeys(key, mergedMaterials).flatMap(
+          (ck) => (results[ck]?.details || []),
+        );
 
         const sheetW = (sheetConfigs[key]?.width || 2800) - trimming * 2;
         const sheetH = (sheetConfigs[key]?.height || 2070) - trimming * 2;
@@ -50630,7 +51256,25 @@ export default function App() {
         : (p.purchasePrice
           ? Math.round(p.purchasePrice * coeff)
           : p.price);
-      const itemCost = displayPrice * p.quantity;
+      const vatRate = p.vatRate ?? p.vat ?? 0;
+      const includeVat = p.includeVat ?? true;
+      const vatDetails = calculateVatDetails(displayPrice, vatRate, includeVat);
+      const itemCost = vatDetails.finalPrice * (Number(p.quantity) || 1);
+      total += itemCost;
+      productsOnlyTotal += itemCost;
+    });
+
+    const customOrderCats = Array.isArray(companyData?.productCatalogConfig?.customOrderCategories)
+      ? companyData.productCatalogConfig.customOrderCategories
+      : [];
+    (customOrderItems || []).forEach((coi) => {
+      const catName =
+        customOrderCats.find((c: any) => c.id === coi.categoryId)?.name ||
+        coi.categoryName ||
+        "Заказная позиция";
+      const rawCoeff = currentCoefficients?.products?.[catName] ?? currentCoefficients?.hardware ?? 1;
+      const saleUnitPrice = Math.round((coi.purchasePrice || 0) * rawCoeff);
+      const itemCost = Math.round(saleUnitPrice * (Number(coi.quantity) || 1));
       total += itemCost;
       productsOnlyTotal += itemCost;
     });
@@ -50719,11 +51363,14 @@ export default function App() {
     return <ERPApp aliasOrId={aliasOrId} catalogProducts={catalogProducts} initialUser={userData} initialCompany={companyData} />;
   }
 
-  // 3. /c/:aliasOrId Routes (Storefront or ERP)
+  // 3. /c/:aliasOrId Routes (Storefront, Detailed Cutting Widget, or ERP)
   if (currentPath.startsWith("/c/")) {
     const rawParts = currentPath.split("/c/")[1].split("/").filter(Boolean);
     const aliasOrId = rawParts[0];
     const subPath = rawParts.slice(1).join("/");
+    if (subPath === "raspil" || subPath.startsWith("raspil/")) {
+      return <PublicDetailedCuttingWidget companyId={aliasOrId} />;
+    }
     if (subPath === "erp" || subPath.startsWith("erp/")) {
       return <ERPApp aliasOrId={aliasOrId} catalogProducts={catalogProducts} initialUser={userData} initialCompany={companyData} />;
     }
@@ -50735,6 +51382,9 @@ export default function App() {
   if (pathSegments.length > 0 && storefrontPrefixes.includes(pathSegments[0].toLowerCase())) {
     const aliasOrId = pathSegments[1] || companyData?.alias || companyData?.id || "company";
     const subPath = pathSegments.slice(2).join("/");
+    if (subPath === "raspil" || subPath.startsWith("raspil/")) {
+      return <PublicDetailedCuttingWidget companyId={aliasOrId} />;
+    }
     if (subPath === "erp" || subPath.startsWith("erp/")) {
       return <ERPApp aliasOrId={aliasOrId} catalogProducts={catalogProducts} initialUser={userData} initialCompany={companyData} />;
     }
@@ -50744,6 +51394,9 @@ export default function App() {
   // 5. Handle custom domain mapped at root OR sub-path
   if (hostMappedAlias) {
     let subPath = currentPath === "/" ? "" : currentPath.substring(1);
+    if (subPath === "raspil" || subPath.startsWith("raspil/")) {
+      return <PublicDetailedCuttingWidget companyId={hostMappedAlias.companySlug} />;
+    }
     if (subPath === "erp" || subPath.startsWith("erp/")) {
       return <ERPApp aliasOrId={hostMappedAlias.companySlug} catalogProducts={catalogProducts} initialUser={userData} initialCompany={companyData} />;
     }
@@ -50802,10 +51455,10 @@ export default function App() {
     );
   }
 
-  // 7. Direct custom company slug routes (e.g. /mebelfaktura, /mebelfaktura/moduli, /mebelfaktura/erp)
+  // 7. Direct custom company slug routes (e.g. /mebelfaktura, /mebelfaktura/moduli, /mebelfaktura/raspil, /mebelfaktura/erp)
   const reservedSystemRoutes = [
     "", "app", "login", "register", "admin", "dashboard", "api", "assets", "static", "favicon.ico", "c",
-    "s", "store", "vitrina", "shop", "vtr", "erp", "edge-console", "installer", "p", "package", "pkg", "partner",
+    "s", "store", "vitrina", "shop", "vtr", "erp", "edge-console", "installer", "p", "package", "pkg", "partner", "widget",
     "legal", "terms", "privacy", "privacy-policy", "politika", "license", "eula", "oferta",
     "calculator", "projects", "products", "services", "service-section", "price", "production", 
     "employees", "salaries", "settings", "promotions", "specification", "profile", "procurement", 
@@ -50815,6 +51468,9 @@ export default function App() {
   if (pathSegments.length > 0 && !reservedSystemRoutes.includes(pathSegments[0].toLowerCase())) {
     const aliasOrId = pathSegments[0];
     const subPath = pathSegments.slice(1).join("/");
+    if (subPath === "raspil" || subPath.startsWith("raspil/")) {
+      return <PublicDetailedCuttingWidget companyId={aliasOrId} />;
+    }
     if (subPath === "erp" || subPath.startsWith("erp/")) {
       return <ERPApp aliasOrId={aliasOrId} catalogProducts={catalogProducts} initialUser={userData} initialCompany={companyData} />;
     }
@@ -52870,6 +53526,13 @@ export default function App() {
               setActiveTab={setActiveTab}
               b24Context={b24Context}
               companyId={companyData?.id || ""}
+              companySlug={
+                companyData?.slug ||
+                companyData?.alias ||
+                (companyData?.name ? transliterate(companyData.name) : "") ||
+                companyData?.id ||
+                ""
+              }
               companyName={companyData?.name || companyData?.companyInfo?.name || ""}
               notificationEmail={
                 companyData?.landingPage?.notificationEmail ||
@@ -53473,7 +54136,15 @@ export default function App() {
               mapLink={mapLink}
               productionSettings={productionSettings}
               productionFormat={productionFormat}
-              totalCost={totalCostForService}
+              totalCost={
+                currentSummaryRows && currentSummaryRows.length > 0
+                  ? Math.round(
+                      currentSummaryRows
+                        .filter((r: any) => r.type !== "service")
+                        .reduce((s: number, r: any) => s + (Number(r.total) || 0), 0),
+                    )
+                  : totalCostForService
+              }
               assemblyPercentage={assemblyPercentage}
               assemblyPercentages={assemblyPercentages}
               minAssemblyPrice={minAssemblyPrice}
@@ -53484,13 +54155,17 @@ export default function App() {
               assemblyIncludes={assemblyIncludes}
               totalLdspSheets={Object.entries(results || {}).reduce(
                 (sum, [key, item]: any) => {
+                  if (mergedMaterials[key]) return sum;
                   if (item.type === "ЛДСП" || item.type === "МДФ") {
+                    const combinedDetails = getMergeClusterKeys(key, mergedMaterials).flatMap(
+                      (ck) => results[ck]?.details || [],
+                    );
                     const sheetW =
                       (sheetConfigs[key]?.width || 2800) - trimming * 2;
                     const sheetH =
                       (sheetConfigs[key]?.height || 2070) - trimming * 2;
                     const sheets = packDetails(
-                      item.details,
+                      combinedDetails,
                       sheetW,
                       sheetH,
                       kerf,
@@ -53506,7 +54181,7 @@ export default function App() {
               )}
               totalLdspArea={Object.entries(results || {}).reduce((sum, [key, item]: any) => {
                 if (item.type === "ЛДСП" || item.type === "МДФ") {
-                  return sum + (item.totalArea || 0);
+                  return sum + getLdspItemArea(item);
                 }
                 return sum;
               }, 0)}
@@ -53598,6 +54273,7 @@ export default function App() {
             />
           ) : activeTab === "settings" && (userRole === "admin" || b24Context?.isBitrix24) ? (
             <SettingsView
+              isGeneralSettingsLoaded={isGeneralSettingsLoaded}
               isConstructor3DAllowed={isConstructor3DAllowed}
               companyEmployees={companyEmployees}
               userData={userData}

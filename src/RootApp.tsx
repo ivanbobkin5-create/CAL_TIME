@@ -10,6 +10,46 @@ import { PublicDetailedCuttingWidget } from './components/Calculator/PublicDetai
 import { PartnerCabinetView } from './components/Partner/PartnerCabinetView';
 import App from './App';
 
+const RESERVED_SYSTEM_ROUTES = new Set([
+  "", "app", "login", "register", "admin", "dashboard", "api", "assets", "static", "favicon.ico",
+  "c", "s", "store", "vitrina", "shop", "vtr", "erp", "edge-console", "installer", "p", "package",
+  "pkg", "partner", "widget", "legal", "terms", "privacy", "privacy-policy", "politika", "license",
+  "eula", "oferta", "calculator", "projects", "products", "services", "service-section", "price",
+  "production", "employees", "salaries", "settings", "promotions", "specification", "profile",
+  "procurement", "procurement_plan", "arrivals", "summary", "checkout_current", "ready_made",
+  "warehouse", "b24_dashboard", "partner_orders", "messenger", "b3d_test", "index.html",
+]);
+
+function parseDetailedWidgetRoute(pathname: string): { matched: boolean; companyId: string } {
+  const cleanPath = (pathname || "/").replace(/\/+$/, "") || "/";
+  const lowerPath = cleanPath.toLowerCase();
+
+  if (lowerPath === "/widget/detailed-cutting" || lowerPath.startsWith("/widget/detailed-cutting/")) {
+    const parts = cleanPath.split("/").filter(Boolean);
+    return { matched: true, companyId: parts[2] || "" };
+  }
+
+  const segments = cleanPath.split("/").filter(Boolean);
+  const storefrontPrefixes = new Set(["c", "s", "store", "vitrina", "shop", "vtr"]);
+  if (
+    segments.length >= 3 &&
+    storefrontPrefixes.has(segments[0].toLowerCase()) &&
+    segments[2].toLowerCase() === "raspil"
+  ) {
+    return { matched: true, companyId: segments[1] || "" };
+  }
+
+  if (
+    segments.length >= 2 &&
+    !RESERVED_SYSTEM_ROUTES.has(segments[0].toLowerCase()) &&
+    segments[1].toLowerCase() === "raspil"
+  ) {
+    return { matched: true, companyId: segments[0] || "" };
+  }
+
+  return { matched: false, companyId: "" };
+}
+
 function getInitialView(): 'landing' | 'login' | 'register' | 'app' | 'legal' | 'widget' | 'detailed_widget' | 'partner' {
   if (typeof window === 'undefined') return 'landing';
 
@@ -21,7 +61,7 @@ function getInitialView(): 'landing' | 'login' | 'register' | 'app' | 'legal' | 
     return 'widget';
   }
 
-  if (p.startsWith('/widget/detailed-cutting/')) {
+  if (parseDetailedWidgetRoute(p).matched) {
     return 'detailed_widget';
   }
 
@@ -227,8 +267,7 @@ export default function RootApp() {
   }
 
   if (view === 'detailed_widget') {
-    const parts = (window.location.pathname || '').split('/').filter(Boolean);
-    const widgetCompanyId = parts[2] || 'e5om9lzxh';
+    const { companyId: widgetCompanyId } = parseDetailedWidgetRoute(window.location.pathname || '');
     return <PublicDetailedCuttingWidget companyId={widgetCompanyId} />;
   }
 

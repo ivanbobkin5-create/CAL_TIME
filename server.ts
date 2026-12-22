@@ -139,6 +139,44 @@ function sanitizeIncomingForCoefficientProtection(
       sanitizedIncoming.coefficientsUpdatedAt = nowIso;
       backupPatch = { coefficients: sanitizedIncoming.coefficients, coefficientsUpdatedAt: nowIso };
     }
+
+    // Protect general settings (services, specification/KP, cutterDiameter, etc.) if client wrote before loading general settings
+    const generalSettingsLoadedFlag = sanitizedIncoming._generalSettingsLoaded;
+    delete sanitizedIncoming._generalSettingsLoaded;
+    if (
+      generalSettingsLoadedFlag === false &&
+      sanitizedIncoming._allowEmptyValues !== true &&
+      existingData &&
+      typeof existingData === "object" &&
+      Object.keys(existingData).length > 0
+    ) {
+      const protectedGeneralFields = [
+        "calcMode",
+        "trimming",
+        "sawKerf",
+        "cutterDiameter",
+        "defaultCuttingType",
+        "hardwareKitPrice",
+        "assemblyPercentage",
+        "assemblyPercentages",
+        "minAssemblyPrice",
+        "turnkeyAssemblyEnabled",
+        "extraAssemblyServices",
+        "assemblyIncludes",
+        "deliveryTariffs",
+        "mapLink",
+        "productCategories",
+        "catalogMaterials",
+        "catalogServices",
+        "customEdgeMapping",
+        "specificationConfig",
+      ];
+      for (const field of protectedGeneralFields) {
+        if (existingData[field] !== undefined && field in sanitizedIncoming) {
+          delete sanitizedIncoming[field];
+        }
+      }
+    }
   }
 
   if (isProductionSettings) {
@@ -406,7 +444,7 @@ function stripInternalMetaFlags(obj: any): any {
   if (Array.isArray(obj)) return obj;
   const clean: Record<string, any> = {};
   for (const key of Object.keys(obj)) {
-    if (key === '_allowEmptyValues' || key === '_allowEmptyExtraFacades' || key === '_coefficientsExplicitSave') {
+    if (key === '_allowEmptyValues' || key === '_allowEmptyExtraFacades' || key === '_coefficientsExplicitSave' || key === '_generalSettingsLoaded') {
       continue;
     }
     const val = obj[key];
@@ -425,7 +463,7 @@ function safeDeepMerge(target: any, source: any, forceAllowEmpty?: boolean): any
   const output: Record<string, any> = { ...target };
 
   for (const key of Object.keys(source)) {
-    if (key === '_allowEmptyValues' || key === '_allowEmptyExtraFacades' || key === '_coefficientsExplicitSave') {
+    if (key === '_allowEmptyValues' || key === '_allowEmptyExtraFacades' || key === '_coefficientsExplicitSave' || key === '_generalSettingsLoaded') {
       continue;
     }
     const srcVal = source[key];
@@ -842,19 +880,116 @@ function transliterate(str: string): string {
     }
   });
 
+  const parseLocalDocData = (doc: any): any => {
+    if (!doc) return null;
+    const raw =
+      typeof doc === "object" && "data" in doc && ("path" in doc || "collection" in doc || "docId" in doc)
+        ? doc.data
+        : doc;
+    if (typeof raw === "string") {
+      try {
+        return JSON.parse(raw);
+      } catch {
+        return null;
+      }
+    }
+    return raw && typeof raw === "object" ? raw : null;
+  };
+
+  const loadCompanyDocParsed = async (docPath: string): Promise<any> => {
+    if (isPostgresAvailable) {
+      try {
+        const dbDoc = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findUnique({ where: { path: docPath } })
+        );
+        if (dbDoc?.data) {
+          const parsed = JSON.parse(dbDoc.data);
+          localStore.setDoc(dbDoc.path, dbDoc.collection, dbDoc.docId || dbDoc.id, JSON.stringify(parsed), false, false);
+          return parsed;
+        }
+      } catch {}
+    }
+    const localDoc = localStore.getDoc(docPath);
+    if (localDoc && !localDoc.isSeedFallback) {
+      return parseLocalDocData(localDoc);
+    }
+    return parseLocalDocData(localDoc);
+  };
+
+  const resolveStrictCompany = async (aliasOrIdRaw: string): Promise<{ companyId: string; compData: any } | null> => {
+    let decoded = "";
+    try {
+      decoded = decodeURIComponent(String(aliasOrIdRaw || "")).trim();
+    } catch {
+      decoded = String(aliasOrIdRaw || "").trim();
+    }
+    const clean = normalizeCompanyPath(decoded);
+    const lowerClean = clean.toLowerCase();
+    if (!clean || lowerClean === "default" || lowerClean === "undefined" || lowerClean === "null" || lowerClean === "company") {
+      return null;
+    }
+
+    if (isPostgresAvailable) {
+      try {
+        const direct = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findUnique({ where: { path: `companies/${clean}` } })
+        );
+        if (direct?.data) {
+          const parsed = JSON.parse(direct.data);
+          return { companyId: direct.docId || clean, compData: parsed };
+        }
+        const allComps = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findMany({ where: { collection: "companies" } })
+        );
+        for (const doc of allComps) {
+          try {
+            const parsed = JSON.parse(doc.data);
+            const savedAlias = String(parsed?.landingPage?.alias || "").trim().toLowerCase();
+            const customSlug = String(parsed?.slug || "").trim().toLowerCase();
+            const autoAlias = transliterate(parsed?.name || parsed?.companyInfo?.name || "").toLowerCase();
+            if (
+              doc.docId === clean ||
+              doc.docId.toLowerCase() === lowerClean ||
+              (savedAlias && savedAlias === lowerClean) ||
+              (customSlug && customSlug === lowerClean) ||
+              (autoAlias && autoAlias === lowerClean)
+            ) {
+              return { companyId: doc.docId, compData: parsed };
+            }
+          } catch {}
+        }
+      } catch {}
+    }
+
+    const directLocal = localStore.getDoc(`companies/${clean}`);
+    if (directLocal) {
+      const parsed = parseLocalDocData(directLocal);
+      if (parsed) return { companyId: directLocal.docId || clean, compData: parsed };
+    }
+    for (const doc of localStore.getCollection("companies")) {
+      const parsed = parseLocalDocData(doc);
+      if (!parsed) continue;
+      const savedAlias = String(parsed?.landingPage?.alias || "").trim().toLowerCase();
+      const customSlug = String(parsed?.slug || "").trim().toLowerCase();
+      const autoAlias = transliterate(parsed?.name || parsed?.companyInfo?.name || "").toLowerCase();
+      if (
+        doc.docId === clean ||
+        doc.docId?.toLowerCase() === lowerClean ||
+        (savedAlias && savedAlias === lowerClean) ||
+        (customSlug && customSlug === lowerClean) ||
+        (autoAlias && autoAlias === lowerClean)
+      ) {
+        return { companyId: doc.docId || clean, compData: parsed };
+      }
+    }
+    return null;
+  };
+
   // Public 3D Constructor Widget Config
   app.get("/api/widget/constructor/:companyId/config", async (req, res) => {
     try {
       const { companyId } = req.params;
-      let compData: any = localStore.getDoc(`companies/${companyId}`);
-      if (!compData) {
-        try {
-          const doc = await dbQueryWithRetry(() =>
-            prisma.dbDocument.findUnique({ where: { path: `companies/${companyId}` } })
-          );
-          if (doc?.data) compData = JSON.parse(doc.data);
-        } catch {}
-      }
+      const compData: any = await loadCompanyDocParsed(`companies/${companyId}`);
 
       const isEnabled =
         companyId === "e5om9lzxh" ||
@@ -878,7 +1013,7 @@ function transliterate(str: string): string {
         } catch {}
       }
 
-      const materialsDoc: any = localStore.getDoc(`companies/${companyId}/settings/materials`);
+      const materialsDoc: any = await loadCompanyDocParsed(`companies/${companyId}/settings/materials`);
       const materials = Array.isArray(materialsDoc?.items) ? materialsDoc.items : [];
 
       res.json({
@@ -981,26 +1116,19 @@ function transliterate(str: string): string {
     }
   });
 
-  // Public Detailed Cutting Widget Config
+  // Public Detailed Cutting Widget Config (strict company binding)
   app.get("/api/widget/detailed-cutting/:companyId/config", async (req, res) => {
     try {
-      const { companyId } = req.params;
-      const loadDoc = async (docPath: string) => {
-        let docData: any = localStore.getDoc(docPath);
-        if (!docData) {
-          try {
-            const dbDoc = await dbQueryWithRetry(() =>
-              prisma.dbDocument.findUnique({ where: { path: docPath } })
-            );
-            if (dbDoc?.data) docData = JSON.parse(dbDoc.data);
-          } catch {}
-        }
-        return docData;
-      };
-
-      const compData = await loadDoc(`companies/${companyId}`);
-      const generalDoc = await loadDoc(`companies/${companyId}/settings/general`);
-      const prodDoc = await loadDoc(`companies/${companyId}/settings/production`);
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+      const resolved = await resolveStrictCompany(req.params.companyId);
+      if (!resolved) {
+        return res.status(404).json({ error: "Компания не найдена. Проверьте корректность ссылки на виджет." });
+      }
+      const { companyId, compData } = resolved;
+      const [generalDoc, prodDoc] = await Promise.all([
+        loadCompanyDocParsed(`companies/${companyId}/settings/general`),
+        loadCompanyDocParsed(`companies/${companyId}/settings/production`),
+      ]);
 
       const catalogMaterials =
         generalDoc?.catalogMaterials && typeof generalDoc.catalogMaterials === "object"
@@ -1028,6 +1156,7 @@ function transliterate(str: string): string {
 
       res.json({
         enabled: true,
+        companyId,
         companyName:
           compData?.companyInfo?.name ||
           compData?.name ||
@@ -1044,10 +1173,15 @@ function transliterate(str: string): string {
     }
   });
 
-  // Public Detailed Cutting Widget Submission (saves project + sends Excel template by email)
+  // Public Detailed Cutting Widget Submission (strict company binding + saves project + sends Excel template by email)
   app.post("/api/widget/detailed-cutting/:companyId/submit", async (req, res) => {
     try {
-      const { companyId } = req.params;
+      const resolved = await resolveStrictCompany(req.params.companyId);
+      if (!resolved) {
+        return res.status(404).json({ error: "Компания не найдена. Проверьте корректность ссылки на виджет." });
+      }
+      const companyId = resolved.companyId;
+      const compData = resolved.compData;
       const {
         clientName,
         clientPhone,
@@ -1286,35 +1420,27 @@ function transliterate(str: string): string {
 
       // Resolve notification email and send message with XLSX attached
       let emailSent = false;
+      let emailError: string | undefined;
       try {
-        let compData: any = localStore.getDoc(`companies/${companyId}`);
-        if (!compData) {
-          const cDoc = await dbQueryWithRetry(() =>
-            prisma.dbDocument.findUnique({ where: { path: `companies/${companyId}` } })
-          );
-          if (cDoc?.data) compData = JSON.parse(cDoc.data);
-        }
-        let genData: any = localStore.getDoc(`companies/${companyId}/settings/general`);
-        if (!genData) {
-          const gDoc = await dbQueryWithRetry(() =>
-            prisma.dbDocument.findUnique({ where: { path: `companies/${companyId}/settings/general` } })
-          );
-          if (gDoc?.data) genData = JSON.parse(gDoc.data);
-        }
+        const genData = await loadCompanyDocParsed(`companies/${companyId}/settings/general`);
 
-        const notificationEmail = String(
+        const rawNotificationEmail = String(
           genData?.landingPage?.notificationEmail ||
             compData?.landingPage?.notificationEmail ||
             genData?.landingPage?.email ||
             compData?.landingPage?.email ||
             genData?.companyInfo?.email ||
             compData?.companyInfo?.email ||
+            compData?.contactEmail ||
             compData?.email ||
             compData?.adminEmail ||
+            compData?.ownerEmail ||
             ""
         ).trim();
 
-        if (notificationEmail) {
+        if (!rawNotificationEmail) {
+          console.warn(`[WIDGET DETAILED CUTTING] No notification email configured for company ${companyId} (${compData?.name || ""}). Project ${projId} saved without email.`);
+        } else {
           const compName = compData?.companyInfo?.name || compData?.name || "Мебельная компания";
           const matRowsHtml = groups
             .map((g: any) => {
@@ -1356,18 +1482,31 @@ function transliterate(str: string): string {
           `.replace(/\n/g, " ");
 
           const mailRes = await sendEmail(
-            notificationEmail,
+            rawNotificationEmail,
             `📐 Заявка на распил с сайта от ${String(clientName)}`,
             htmlBody,
-            [{ filename: attachmentFilename, content: xlsxBuffer }]
+            [{ filename: attachmentFilename, content: xlsxBuffer }],
+            {
+              replyTo: clientEmail ? String(clientEmail).trim() : undefined,
+              smtpConfig: compData?.smtpHost ? {
+                host: compData.smtpHost,
+                port: Number(compData.smtpPort) || 465,
+                user: compData.smtpUser,
+                pass: compData.smtpPass,
+              } : undefined,
+            }
           );
           emailSent = Boolean(mailRes && (mailRes === true || (mailRes as any).success));
+          if (!emailSent && typeof mailRes === "object" && (mailRes as any).error) {
+            emailError = (mailRes as any).error;
+          }
         }
-      } catch (mailErr) {
+      } catch (mailErr: any) {
+        emailError = mailErr?.message || String(mailErr);
         console.error("Failed to send detailed cutting widget email:", mailErr);
       }
 
-      res.json({ success: true, projectId: projId, emailSent });
+      res.json({ success: true, projectId: projId, companyId, emailSent, ...(emailError ? { emailError } : {}) });
     } catch (e) {
       console.error("Error submitting detailed cutting widget:", e);
       res.status(500).json({ error: "Ошибка сохранения заказа" });
@@ -1993,9 +2132,18 @@ function transliterate(str: string): string {
     subject: string,
     message: string,
     attachments?: Array<{ filename: string; content: Buffer; contentType?: string }>,
+    options?: {
+      replyTo?: string;
+      smtpConfig?: { host?: string; port?: number; user?: string; pass?: string; from?: string };
+    }
   ) => {
+    const smtpHost = (options?.smtpConfig?.host || process.env.SMTP_HOST || 'smtp.timeweb.ru').trim();
+    const smtpPort = Number(options?.smtpConfig?.port || process.env.SMTP_PORT) || 465;
+    const smtpUser = (options?.smtpConfig?.user || process.env.SMTP_USER || 'noreply@mebel-plan.ru').trim();
+    const smtpPass = (options?.smtpConfig?.pass || process.env.SMTP_PASS || '').trim();
+
     // Check if SMTP is configured
-    if (!process.env.SMTP_HOST || !process.env.SMTP_USER || !process.env.SMTP_PASS) {
+    if (!smtpHost || !smtpUser || !smtpPass) {
       console.log("--- [SMTP NOT CONFIGURED] Fallback to console log ---");
       console.log(`To: ${email}`);
       console.log(`Subject: ${subject}`);
@@ -2006,15 +2154,10 @@ function transliterate(str: string): string {
       return true;
     }
 
-    console.log(`--- [SMTP ATTEMPT] Sending to ${email} via ${process.env.SMTP_HOST}:${process.env.SMTP_PORT} ---`);
-    console.log(`--- [SMTP CONFIG] User: ${process.env.SMTP_USER}, From: ${process.env.SMTP_FROM || 'not set'} ---`);
+    console.log(`--- [SMTP ATTEMPT] Sending to ${email} via ${smtpHost}:${smtpPort} ---`);
+    console.log(`--- [SMTP CONFIG] User: ${smtpUser}, From: ${options?.smtpConfig?.from || process.env.SMTP_FROM || 'not set'} ---`);
 
     try {
-      const smtpHost = (process.env.SMTP_HOST || 'smtp.timeweb.ru').trim();
-      const smtpPort = Number(process.env.SMTP_PORT) || 465;
-      const smtpUser = (process.env.SMTP_USER || 'noreply@mebel-plan.ru').trim();
-      const smtpPass = (process.env.SMTP_PASS || '').trim();
-      
       const transporter = nodemailer.createTransport({
         host: smtpHost,
         port: smtpPort,
@@ -2030,7 +2173,7 @@ function transliterate(str: string): string {
         tls: { rejectUnauthorized: false }
       });
 
-      let fromField = (process.env.SMTP_FROM || '').trim();
+      let fromField = (options?.smtpConfig?.from || process.env.SMTP_FROM || '').trim();
       if (!fromField) {
         fromField = `"Мебель План" <${smtpUser}>`;
       } else {
@@ -2047,14 +2190,35 @@ function transliterate(str: string): string {
         }
       }
 
+      const looksLikeHtml = /<[a-z][\s\S]*>/i.test(message);
+      const plainText = looksLikeHtml
+        ? message
+            .replace(/<style[\s\S]*?<\/style>/gi, " ")
+            .replace(/<br\s*\/?>/gi, "\n")
+            .replace(/<\/(p|div|tr|h[1-6]|li)>/gi, "\n")
+            .replace(/<\/td>/gi, " | ")
+            .replace(/<[^>]+>/g, " ")
+            .replace(/&nbsp;/gi, " ")
+            .replace(/&amp;/gi, "&")
+            .replace(/&lt;/gi, "<")
+            .replace(/&gt;/gi, ">")
+            .replace(/&quot;/gi, '"')
+            .replace(/&#039;/gi, "'")
+            .replace(/[ \t]+/g, " ")
+            .replace(/\n{3,}/g, "\n\n")
+            .trim()
+        : message;
+      const htmlContent = looksLikeHtml ? message : message.replace(/\n/g, '<br>');
+
       console.log(`--- [SMTP CONFIG USED] Host: ${smtpHost}, Port: ${smtpPort}, Secure: ${smtpPort === 465}, User: ${smtpUser}, From: ${fromField} ---`);
 
       const info = await transporter.sendMail({
         from: fromField,
         to: email,
+        ...(options?.replyTo ? { replyTo: options.replyTo } : {}),
         subject: subject,
-        text: message,
-        html: message.replace(/\n/g, '<br>'),
+        text: plainText,
+        html: htmlContent,
         ...(attachments && attachments.length > 0 ? { attachments } : {}),
       });
 
@@ -3123,7 +3287,10 @@ function transliterate(str: string): string {
         docPath.includes("/partner_sets/") ||
         docPath.includes("/employees/");
 
-      if ((!localDoc || isProductMissingImageInLocal || isLiveSyncedDoc) && isPostgresAvailable) {
+      if (
+        (!localDoc || isProductMissingImageInLocal || isLiveSyncedDoc) &&
+        (isPostgresAvailable || ((Boolean(localDoc?.isSeedFallback) || isLiveSyncedDoc) && Boolean(process.env.DATABASE_URL) && process.env.ERP_EDGE_MODE !== "1" && await checkPostgresStatus()))
+      ) {
         try {
           const doc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
           if (doc) {
@@ -3149,11 +3316,17 @@ function transliterate(str: string): string {
             return res.json(parsed);
           }
         } catch {
-          // Fall through to resilient localStore
+          // Fall through only if non-seed or DB unavailable
+          if (localDoc?.isSeedFallback && docPath.endsWith("/settings/general") && process.env.DATABASE_URL && process.env.ERP_EDGE_MODE !== "1") {
+            return res.status(503).json({ error: "Database temporarily unavailable" });
+          }
         }
       }
 
       if (localDoc && localParsed !== null) {
+        if (localDoc.isSeedFallback && docPath.endsWith("/settings/general") && process.env.DATABASE_URL && process.env.ERP_EDGE_MODE !== "1" && isPostgresAvailable) {
+          return res.status(404).json({ error: "Not found" });
+        }
         try {
           const parsed = localParsed;
           const lowerDocEmail = String(parsed?.email || "").toLowerCase().trim();
@@ -3210,9 +3383,11 @@ function transliterate(str: string): string {
       
       let docs: any[] = [];
       const localList = localStore.getCollection(colPath);
-      const shouldMergeWithPostgres =
-        isPostgresAvailable &&
-        (!colPath.endsWith("/products") || localList.length === 0);
+      const pgReady =
+        isPostgresAvailable ||
+        (Boolean(process.env.DATABASE_URL) && process.env.ERP_EDGE_MODE !== "1" && await checkPostgresStatus());
+      // Always merge with PostgreSQL (including /products) so employee-added catalog items are never hidden behind permanentSeed.json
+      const shouldMergeWithPostgres = pgReady;
 
       if (shouldMergeWithPostgres) {
         const byPath = new Map<string, any>();
@@ -3241,7 +3416,13 @@ function transliterate(str: string): string {
           }
 
           for (const d of pgDocs) {
-            localStore.setDoc(d.path, d.collection, d.docId || d.id, d.data, false, false);
+            const prevLocal = localStore.getDoc(d.path);
+            if (prevLocal && prevLocal.needsSync) {
+              continue;
+            }
+            if (!prevLocal || prevLocal.data !== d.data || prevLocal.isSeedFallback) {
+              localStore.setDoc(d.path, d.collection, d.docId || d.id, d.data, false, false);
+            }
             byPath.set(d.path, {
               id: d.id,
               docId: d.docId || d.id,
@@ -3514,8 +3695,8 @@ function transliterate(str: string): string {
         ? safeDeepMerge(localExistingObj, localGuard.sanitizedIncoming)
         : stripInternalMetaFlags(localGuard.sanitizedIncoming);
 
-      // Always save to resilient local storage immediately
-      localStore.setDoc(docPath, collection, docId, mergedData, shouldMerge, !isPostgresAvailable);
+      // Always save to resilient local storage immediately with needsSync=true until Postgres confirms
+      localStore.setDoc(docPath, collection, docId, mergedData, shouldMerge, true);
 
       let backupTriggered = false;
       if (localGuard.explicitSave && localGuard.companyId && localGuard.backupPatch) {
@@ -3523,7 +3704,10 @@ function transliterate(str: string): string {
         backupTriggered = true;
       }
 
-      if (isPostgresAvailable) {
+      const canWritePg =
+        isPostgresAvailable ||
+        (Boolean(process.env.DATABASE_URL) && process.env.ERP_EDGE_MODE !== "1" && await checkPostgresStatus());
+      if (canWritePg) {
         try {
           if (shouldMerge) {
             const existing = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
@@ -3563,8 +3747,9 @@ function transliterate(str: string): string {
             }));
           }
           localStore.markSynced(docPath);
-        } catch {
-          // Local store already saved
+        } catch (pgErr) {
+          // Keep needsSync=true so background sync retries writing this doc to Postgres
+          console.warn(`[DATABASE] Deferred sync for ${docPath}:`, (pgErr as any)?.message || pgErr);
         }
       }
       
@@ -3618,13 +3803,16 @@ function transliterate(str: string): string {
         ? safeDeepMerge(existingLocalObj, localGuard.sanitizedIncoming)
         : stripInternalMetaFlags(localGuard.sanitizedIncoming);
 
-      // Always update local store
-      localStore.setDoc(docPath, docPath.split('/').slice(0, -1).join('/'), docPath.split('/').pop()!, localMerged, true, !isPostgresAvailable);
+      // Always update local store with needsSync=true until Postgres confirms
+      localStore.setDoc(docPath, docPath.split('/').slice(0, -1).join('/'), docPath.split('/').pop()!, localMerged, true, true);
       if (localGuard.explicitSave && localGuard.companyId && localGuard.backupPatch) {
         persistCoefficientsBackup(localGuard.companyId, localGuard.backupPatch);
       }
 
-      if (isPostgresAvailable) {
+      const canPatchPg =
+        isPostgresAvailable ||
+        (Boolean(process.env.DATABASE_URL) && process.env.ERP_EDGE_MODE !== "1" && await checkPostgresStatus());
+      if (canPatchPg) {
         try {
           const existing = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
           if (existing) {
@@ -3646,8 +3834,8 @@ function transliterate(str: string): string {
             }));
           }
           localStore.markSynced(docPath);
-        } catch {
-          // Local store already saved
+        } catch (pgErr) {
+          console.warn(`[DATABASE] Deferred PATCH sync for ${docPath}:`, (pgErr as any)?.message || pgErr);
         }
       }
       
@@ -4693,6 +4881,44 @@ function transliterate(str: string): string {
     };
   };
 
+  const buildV19ChangelogSeedEntry = () => {
+    const nowIso = new Date().toISOString();
+    return {
+      id: "rel_v1_9_0_detailed_cutting",
+      version: "v1.9.0",
+      title: "Подетальный расчёт, виджет с Excel-шаблоном на сайт и умный контроль деталей",
+      highlights: [
+        "📐 Новый 4-й метод расчёта «Подетальный расчёт» — добавляйте материалы из базы и вводите размеры деталей, количество, кромку по сторонам и поворот текстуры прямо в таблице с мгновенным расчётом листов и кромки.",
+        "📊 Excel-шаблон и автозагрузка — скачивайте готовый бланк в Excel для клиентов или распаковывайте заполненный файл обратно в расчёт; если клиент ввёл своё название материала, система предложит сопоставить его с вашим прайсом.",
+        "🌐 Виджет «Встроить на сайт» — размещайте калькулятор подетального распила на своём сайте в один клик: заявки от клиентов приходят сразу на вашу почту с прикреплённым Excel-файлом.",
+        "🛡️ Умный контроль проекта при загрузке — предупреждения о нестандартной толщине ЛДСП (с ручной правкой без изменения файла), проверка смешения ДВП и ХДФ разной толщины, список деталей больше полезного формата листа с быстрой подгонкой размера и выбор варианта для «Создать на основании».",
+        "⚙️ Настройки партнёров и поставщиков — добавлен метод расчёта по умолчанию для подключённых компаний, обновлён выбор поставщика в заказных позициях и ускорен запуск сервера."
+      ],
+      beforeAfter: [
+        {
+          id: "ba_v19_1",
+          before: "Принимать заказы на распил без 3D/PRO100/Базис-проекта приходилось вручную в таблицах или по переписке с пересчётом на калькуляторе",
+          after: "Встроенный «Подетальный расчёт», готовый Excel-шаблон с автозагрузкой и виджет на сайт автоматически считают листы, кромку и отправляют заказ на почту"
+        },
+        {
+          id: "ba_v19_2",
+          before: "Ошибочная толщина материала (например, 11–12 мм у ЛДСП), разные ДВП/ХДФ или негабаритные детали могли незаметно исказить раскрой и смету",
+          after: "Система сама подсвечивает аномалии до запуска расчёта, позволяет сразу скорректировать толщину или размер детали и показывает точную формулу запаса и кратности кромки"
+        }
+      ],
+      imageUrl: "",
+      screenshotHint:
+        "💡 Совет для скриншота: Откройте в Калькуляторе карточку «Подетальный расчёт» с заполненной таблицей деталей, кнопками «Скачать шаблон» и «Встроить в сайт» (или окно предупреждения по толщине/негабариту) — такой кадр наглядно покажет новый сценарий работы.",
+      releaseDate: "2026-12-21",
+      status: "draft" as const,
+      ctaText: "Попробовать в Мебель План",
+      ctaUrl: "https://mebel-plan.ru",
+      hashtags: "#мебельплан #обновление #распил #мебельноепроизводство #калькулятормебели",
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+  };
+
   const getChangelogEntriesFromStore = async (): Promise<any[]> => {
     let entries: any[] = [];
     const localList = localStore.getCollection(RELEASE_CHANGELOG_COLLECTION);
@@ -4728,6 +4954,44 @@ function transliterate(str: string): string {
           !isPostgresAvailable
         );
         entries = [initialEntry];
+      }
+    }
+
+    const v19SentinelPath = "system/release_changelog_v1_9_0_seeded";
+    let v19Marker = localStore.getDoc(v19SentinelPath);
+    if (!v19Marker && isPostgresAvailable) {
+      try {
+        const pgMarker = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findUnique({ where: { path: v19SentinelPath } })
+        );
+        if (pgMarker) {
+          localStore.setDoc(pgMarker.path, pgMarker.collection, pgMarker.docId, pgMarker.data, false, false);
+          v19Marker = localStore.getDoc(v19SentinelPath);
+        }
+      } catch (_) {}
+    }
+    if (!v19Marker) {
+      const alreadyExists = entries.some(
+        (e) => e?.id === "rel_v1_9_0_detailed_cutting" || String(e?.version || "").trim() === "v1.9.0"
+      );
+      if (!alreadyExists) {
+        const v19Entry = buildV19ChangelogSeedEntry();
+        await saveChangelogEntryToStore(v19Entry);
+        entries.push(v19Entry);
+      }
+      const markerPayload = JSON.stringify({ seededAt: new Date().toISOString() });
+      localStore.setDoc(v19SentinelPath, "system", "release_changelog_v1_9_0_seeded", markerPayload, false, !isPostgresAvailable);
+      if (isPostgresAvailable) {
+        prisma.dbDocument.upsert({
+          where: { path: v19SentinelPath },
+          create: {
+            path: v19SentinelPath,
+            collection: "system",
+            docId: "release_changelog_v1_9_0_seeded",
+            data: markerPayload
+          },
+          update: { data: markerPayload }
+        }).catch(() => {});
       }
     }
 

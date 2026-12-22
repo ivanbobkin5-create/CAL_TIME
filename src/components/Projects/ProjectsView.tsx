@@ -1893,21 +1893,109 @@ export const ProjectsView = ({
   };
 
   const groupedStandaloneCards = useMemo(() => {
-    const groupsMap = new Map<string, { groupKey: string; dealId: string | null; variants: Project[] }>();
+    const byId = new Map<string, Project>();
+    for (const p of projects) {
+      if (p?.id) byId.set(String(p.id), p);
+    }
 
-    for (const p of sortedStandaloneProjects) {
-      const dealId = extractProjectDealId(p);
-      const variantGroupId = (p as any).variantGroupId || p.data?.variantGroupId;
-      const groupKey = dealId
-        ? `deal_${dealId}`
-        : variantGroupId
-        ? `vgroup_${variantGroupId}`
-        : `single_${p.id}`;
-
-      if (!groupsMap.has(groupKey)) {
-        groupsMap.set(groupKey, { groupKey, dealId, variants: [] });
+    const resolveRootGroupKey = (proj: Project): { groupKey: string; dealId: string | null } => {
+      const directDealId = extractProjectDealId(proj);
+      if (directDealId) {
+        return { groupKey: `deal_${directDealId}`, dealId: directDealId };
       }
-      groupsMap.get(groupKey)!.variants.push(p);
+
+      const visited = new Set<string>();
+      let curr: any = proj;
+      let foundDealId: string | null = null;
+      let foundGroupId: string | null = null;
+      let rootId = String(proj.id);
+
+      while (curr && !visited.has(String(curr.id))) {
+        visited.add(String(curr.id));
+        rootId = String(curr.id);
+
+        const dId = extractProjectDealId(curr);
+        if (dId) {
+          foundDealId = dId;
+          break;
+        }
+        const vg = curr.variantGroupId || curr.data?.variantGroupId;
+        if (vg && !foundGroupId) {
+          foundGroupId = String(vg);
+        }
+
+        const parentId =
+          curr.originalProjectId ||
+          curr.parentProjectId ||
+          curr.data?.originalProjectId ||
+          curr.data?.parentProjectId;
+        if (parentId && byId.has(String(parentId))) {
+          curr = byId.get(String(parentId));
+        } else {
+          if (parentId && !foundGroupId) {
+            // Preserve link even if parent project was deleted
+            foundGroupId = `vg_${String(parentId)}`;
+          }
+          break;
+        }
+      }
+
+      if (foundDealId) {
+        return { groupKey: `deal_${foundDealId}`, dealId: foundDealId };
+      }
+      if (foundGroupId) {
+        return { groupKey: `vgroup_${foundGroupId}`, dealId: null };
+      }
+      return { groupKey: `single_${rootId}`, dealId: null };
+    };
+
+    // Pass 1: link projects sharing variantGroupId or originalProjectId via Union-Find
+    const parentMap = new Map<string, string>();
+    const find = (x: string): string => {
+      if (!parentMap.has(x)) parentMap.set(x, x);
+      let root = x;
+      while (parentMap.get(root) !== root) root = parentMap.get(root)!;
+      let cur = x;
+      while (parentMap.get(cur) !== root) {
+        const next = parentMap.get(cur)!;
+        parentMap.set(cur, root);
+        cur = next;
+      }
+      return root;
+    };
+    const union = (a: string, b: string) => {
+      const ra = find(a);
+      const rb = find(b);
+      if (ra !== rb) parentMap.set(ra, rb);
+    };
+
+    const metaById = new Map<string, { dealId: string | null; key: string }>();
+    for (const p of sortedStandaloneProjects) {
+      const id = String(p.id);
+      const resolved = resolveRootGroupKey(p);
+      metaById.set(id, { dealId: resolved.dealId, key: resolved.groupKey });
+      find(id);
+      union(id, `KEY::${resolved.groupKey}`);
+
+      const vg = (p as any).variantGroupId || p.data?.variantGroupId;
+      if (vg) union(id, `VG::${String(vg)}`);
+
+      const origId = (p as any).originalProjectId || p.data?.originalProjectId;
+      if (origId) union(id, `ID::${String(origId)}`);
+      union(id, `ID::${id}`);
+    }
+
+    const groupsMap = new Map<string, { groupKey: string; dealId: string | null; variants: Project[] }>();
+    for (const p of sortedStandaloneProjects) {
+      const id = String(p.id);
+      const ufRoot = find(id);
+      const meta = metaById.get(id)!;
+      if (!groupsMap.has(ufRoot)) {
+        groupsMap.set(ufRoot, { groupKey: meta.key, dealId: meta.dealId, variants: [] });
+      }
+      const g = groupsMap.get(ufRoot)!;
+      if (!g.dealId && meta.dealId) g.dealId = meta.dealId;
+      g.variants.push(p);
     }
 
     const result: Array<{ groupKey: string; dealId: string | null; variants: Project[] }> = [];
