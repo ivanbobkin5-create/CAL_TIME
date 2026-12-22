@@ -966,6 +966,10 @@ const safeSetLocalStorage = async (key: string, value: string) => {
     }
 
     // 2. Store highly-pruned fallback in localStorage for 0ms synchronous startup
+    // Skip synchronous JSON.parse/prune for huge payloads (>500KB) already safely stored in IndexedDB
+    if (value.length > 500_000) {
+      return;
+    }
     const prunedValue = pruneCollectionForCache(key, value);
     localStorage.setItem(key, prunedValue);
   } catch (e: any) {
@@ -18833,15 +18837,26 @@ const CoefficientsTableSection = ({
     setHasUnsavedChanges(false);
   }, [categories, coefficients, ownProductionConfig, salonsInTable]);
 
+  const propsSyncSignature = useMemo(
+    () =>
+      JSON.stringify({
+        cats: categories.map((c) => c.id),
+        salons: salonsInTable.map((s) => s.id),
+        retail: coefficients?.retail || {},
+        designer: coefficients?.designer || {},
+        std: ownProductionConfig?.standardCoefficients || {},
+        salonCoeffs: ownProductionConfig?.salonCoefficients || {},
+        brands: ownProductionConfig?.brandCoefficients || [],
+      }),
+    [categories, salonsInTable, coefficients, ownProductionConfig],
+  );
+
+  // ALWAYS re-sync drafts whenever real server values arrive (never stay stuck on hardcoded React defaults!)
   useEffect(() => {
     if (!hasUnsavedChanges) {
       initDraftsFromProps();
     }
-  }, [
-    categories.map((c) => c.id).join(","),
-    salonsInTable.map((s) => s.id).join(","),
-    (ownProductionConfig.brandCoefficients || []).map((b) => b.id).join(","),
-  ]);
+  }, [propsSyncSignature, hasUnsavedChanges]);
 
   const handleCellChange = (key: string, rawVal: string) => {
     const cleanVal = rawVal.replace(/[^0-9.,]/g, "");
@@ -18888,16 +18903,22 @@ const CoefficientsTableSection = ({
       const catName = isProduct ? row.label : null;
       const baseId = row.id;
 
-      // Retail
-      const retNum = parseNum(drafts[`cat_retail_${row.id}`], 1.5);
+      // Retail (preserve existing saved value when cell is blank instead of forcing 1.5)
+      const existingRet = isProduct && catName
+        ? coefficients.retail?.products?.[catName] ?? 1.5
+        : coefficients.retail?.[baseId] ?? 1.5;
+      const retNum = parseNum(drafts[`cat_retail_${row.id}`], existingRet);
       if (isProduct && catName) {
         updatedRetail.products[catName] = retNum;
       } else {
         updatedRetail[baseId] = retNum;
       }
 
-      // Designer
-      const desNum = parseNum(drafts[`cat_designer_${row.id}`], 1.5);
+      // Designer (preserve existing saved value when cell is blank instead of forcing 1.5)
+      const existingDes = isProduct && catName
+        ? coefficients.designer?.products?.[catName] ?? 1.5
+        : coefficients.designer?.[baseId] ?? 1.5;
+      const desNum = parseNum(drafts[`cat_designer_${row.id}`], existingDes);
       if (isProduct && catName) {
         updatedDesigner.products[catName] = desNum;
       } else {
@@ -20326,9 +20347,11 @@ const SettingsView = ({
   linkExistingWebAccount,
   isConstructor3DAllowed,
   isGeneralSettingsLoaded = false,
+  isProductionConfigLoaded = false,
   companyEmployees = [],
 }: {
   isGeneralSettingsLoaded?: boolean;
+  isProductionConfigLoaded?: boolean;
   companyEmployees?: any[];
   b24EmailInput?: string;
   setB24EmailInput?: (val: string) => void;
@@ -20671,12 +20694,22 @@ const SettingsView = ({
       setOwnProductionConfig(nextOwnConfig);
     }
 
-    // Perform a single atomic save so concurrent saves cannot overwrite productCatalogConfig
+    // Perform a single atomic save using non-destructive seedMissingCoefficientsOnly
+    // so adding a custom-order category can NEVER overwrite any existing saved markup coefficients!
+    const seedGeneralCoeffs = coeffChanged
+      ? {
+          retail: { products: { [trimmedName]: coeff } },
+          designer: { products: { [trimmedName]: coeff } },
+        }
+      : undefined;
+    const seedProdCoeffs = needStdCoeffUpdate
+      ? { standardCoefficients: { [catKey]: coeff } }
+      : undefined;
     await onSaveSettings(true, {
       productCatalogConfig: nextCatalogConfig,
-      ...(coeffChanged ? { coefficients: nextCoeffs } : {}),
-      ...(needStdCoeffUpdate ? { ownProductionConfig: nextOwnConfig } : {}),
-      ...(coeffChanged || needStdCoeffUpdate ? { explicitCoefficientsSave: true } : {}),
+      ...(seedGeneralCoeffs ? { seedCoefficients: seedGeneralCoeffs } : {}),
+      ...(seedProdCoeffs ? { seedProductionCoefficients: seedProdCoeffs } : {}),
+      ...(coeffChanged || needStdCoeffUpdate ? { seedMissingCoefficientsOnly: true } : {}),
     });
 
     if (catEntry.specialSalaryConditions) {
@@ -20837,24 +20870,24 @@ const SettingsView = ({
   const [newExtraCatName, setNewExtraCatName] = useState("");
   const [newExtraSvcInputs, setNewExtraSvcInputs] = useState<Record<string, { name: string; unit: string; price: number }>>({});
 
-  // Sync from props only if user hasn't typed recently (to avoid snapshot race overwrite)
+  // Sync from props immediately on first load, or when user hasn't typed recently (avoids snapshot race overwrite)
   useEffect(() => {
-    if (Date.now() - lastTypedPercentagesRef.current > 4000) {
+    if (!isGeneralSettingsLoaded || Date.now() - lastTypedPercentagesRef.current > 4000) {
       setLocalAssemblyPercentages(assemblyPercentages || {});
     }
-  }, [assemblyPercentages]);
+  }, [assemblyPercentages, isGeneralSettingsLoaded]);
 
   useEffect(() => {
-    if (Date.now() - lastMovedAssemblyPercentageRef.current > 4000) {
+    if (!isGeneralSettingsLoaded || Date.now() - lastMovedAssemblyPercentageRef.current > 4000) {
       setLocalAssemblyPercentage(assemblyPercentage);
     }
-  }, [assemblyPercentage]);
+  }, [assemblyPercentage, isGeneralSettingsLoaded]);
 
   useEffect(() => {
-    if (Date.now() - lastTypedAssemblyIncludesRef.current > 4000) {
+    if (!isGeneralSettingsLoaded || Date.now() - lastTypedAssemblyIncludesRef.current > 4000) {
       setLocalAssemblyIncludesText((assemblyIncludes || []).join("\n"));
     }
-  }, [assemblyIncludes]);
+  }, [assemblyIncludes, isGeneralSettingsLoaded]);
 
   // Auto-save settings on change via latest callback ref (prevents stale closures)
   const latestOnSaveSettingsRef = useRef(onSaveSettings);
@@ -21213,6 +21246,17 @@ const SettingsView = ({
       };
     });
   };
+
+  if (!isGeneralSettingsLoaded || !isProductionConfigLoaded) {
+    return (
+      <div className="p-6 max-w-5xl mx-auto">
+        <div className="flex items-center justify-center py-24 text-gray-500 font-medium gap-3">
+          <div className="w-5 h-5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
+          <span>Загрузка сохранённых настроек...</span>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="p-6 max-w-5xl mx-auto space-y-8 animate-in fade-in slide-in-from-bottom-4 duration-500">
@@ -31351,6 +31395,11 @@ const ProductsView = ({
   };
 
   const [activeProductsView, setActiveProductsView] = useState<'catalog' | 'moderation'>('catalog');
+  const PRODUCTS_PAGE_SIZE = 60;
+  const [visibleProductsCount, setVisibleProductsCount] = useState<number>(PRODUCTS_PAGE_SIZE);
+  useEffect(() => {
+    setVisibleProductsCount(PRODUCTS_PAGE_SIZE);
+  }, [selectedCategory, search, activeProductsView, filterOwnCatalog, filterProductionCatalog, showHiddenOnly]);
 
   const handleCreateProduct = async () => {
     console.log("handleCreateProduct called, newProduct:", newProduct);
@@ -32502,6 +32551,16 @@ const ProductsView = ({
         const viewsB = productViews[b.id] || 0;
         if (viewsB !== viewsA) {
           return viewsB - viewsA;
+        }
+        const isXmlA = String(a.id || "").startsWith("xml_") ? 1 : 0;
+        const isXmlB = String(b.id || "").startsWith("xml_") ? 1 : 0;
+        if (isXmlA !== isXmlB) {
+          return isXmlA - isXmlB;
+        }
+        const timeA = a.updatedAt ? Date.parse(a.updatedAt) || 0 : 0;
+        const timeB = b.updatedAt ? Date.parse(b.updatedAt) || 0 : 0;
+        if (timeB !== timeA) {
+          return timeB - timeA;
         }
         return String(b.id).localeCompare(String(a.id));
       });
@@ -40300,8 +40359,9 @@ const ProductsView = ({
           )}
         </div>
       ) : (
+        <>
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5 gap-4">
-          {filteredProducts.map((product) => {
+          {filteredProducts.slice(0, visibleProductsCount).map((product) => {
             const isKitchen = product.category === "Кухонные гарнитуры" || product.category === "Кухонный гарнитур";
             const imagesList = (product.images || []).filter(Boolean);
             if (imagesList.length === 0 && product.image) {
@@ -41025,6 +41085,21 @@ const ProductsView = ({
             );
           })}
         </div>
+        {filteredProducts.length > visibleProductsCount && (
+          <div className="flex flex-col items-center justify-center gap-2 py-6">
+            <p className="text-xs font-medium text-gray-500">
+              Показано {Math.min(visibleProductsCount, filteredProducts.length)} из {filteredProducts.length}
+            </p>
+            <button
+              type="button"
+              onClick={() => setVisibleProductsCount((c) => c + PRODUCTS_PAGE_SIZE)}
+              className="px-6 py-2.5 bg-white border border-gray-200 text-gray-800 font-bold text-sm rounded-xl hover:bg-gray-50 hover:border-blue-300 shadow-sm transition-colors cursor-pointer"
+            >
+              Показать ещё ({Math.min(PRODUCTS_PAGE_SIZE, filteredProducts.length - visibleProductsCount)})
+            </button>
+          </div>
+        )}
+        </>
       )}
 
       {catalogProducts.length > 0 && filteredProducts.length === 0 && (
@@ -42526,6 +42601,7 @@ export default function App() {
   };
 
   const isProductionConfigLoadedRef = useRef<boolean>(false);
+  const [isProductionConfigLoaded, setIsProductionConfigLoaded] = useState<boolean>(false);
   const lastSavedProductionConfigRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -42546,9 +42622,14 @@ export default function App() {
 
     const persistNow = async () => {
       try {
+        // NEVER send markup coefficient tables from background ownProductionConfig auto-save
+        const safeProdPayload: any = { ...ownProductionConfig, _allowEmptyValues: true };
+        delete safeProdPayload.standardCoefficients;
+        delete safeProdPayload.salonCoefficients;
+        delete safeProdPayload.brandCoefficients;
         await setDoc(
           doc(db, "companies", companyData.id, "settings", "production"),
-          { ...ownProductionConfig, _allowEmptyValues: true },
+          safeProdPayload,
           { merge: true }
         );
         lastSavedProductionConfigRef.current = configStr;
@@ -42804,6 +42885,7 @@ export default function App() {
               lastSavedProductionConfigRef.current = JSON.stringify(data);
               lastSavedOwnConfig.current = data;
               isProductionConfigLoadedRef.current = true;
+              setIsProductionConfigLoaded(true);
             }
             if (key.includes('general')) {
               if (data.defaultCuttingType) setDefaultCuttingType(data.defaultCuttingType);
@@ -42888,16 +42970,20 @@ export default function App() {
         }
       }
 
-      // If we have some basic cached data, let's open the app immediately
-      const hasBasicCache = (await idbCache.get(`meb_cache:/api/db/col/companies/${companyId}/products`)) || localStorage.getItem(`meb_cache:/api/db/col/companies/${companyId}/products`);
-      if (hasBasicCache) {
+      // If we have cached settings, open the app immediately without flashing defaults
+      const hasCachedGeneral = Boolean((await idbCache.get(`meb_cache:/api/db/doc/companies/${companyId}/settings/general`)) || localStorage.getItem(`meb_cache:/api/db/doc/companies/${companyId}/settings/general`));
+      const hasBasicCache = Boolean((await idbCache.get(`meb_cache:/api/db/col/companies/${companyId}/products`)) || localStorage.getItem(`meb_cache:/api/db/col/companies/${companyId}/products`));
+      if (hasCachedGeneral) {
+        isGeneralSettingsLoadedRef.current = true;
+        setIsGeneralSettingsLoaded(true);
+      }
+      if (hasBasicCache && hasCachedGeneral) {
         setPreloadProgress(100);
         setPreloadStatus("Загрузка из кэша...");
-        // Non-blocking background sync starts now
         setIsPreloaded(true);
       }
 
-      // 2. Parallel background fetch for fresh data
+      // 2. Two-stage fetch: Stage A loads small settings docs (~50-150ms) first so UI never waits for 40MB collections or flashes defaults!
       setPreloadStatus("Синхронизация данных...");
       setPreloadProgress(30);
       
@@ -42908,21 +42994,23 @@ export default function App() {
         ]);
       };
 
-      const [catRes, prodRes, genRes, priceRes, promoRes, empRes, prodColRes, projRes, setsColRes, compsColRes, erpRes] = await Promise.allSettled([
+      // Kick off heavy Stage B collections immediately in parallel, NOT blocking Stage A settings!
+      const productsFetchPromise = fetchWithTimeout(`/api/db/col/companies/${companyId}/products`, 60000);
+      const projectsFetchPromise = fetchWithTimeout(`/api/db/col/companies/${companyId}/projects`, 30000);
+      const setsFetchPromise = fetchWithTimeout(`/api/db/col/companies/${companyId}/sets`, 30000);
+
+      const [catRes, prodRes, genRes, priceRes, promoRes, empRes, compsColRes, erpRes] = await Promise.allSettled([
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/categories`),
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/production`),
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/general`),
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/prices`),
         fetchWithTimeout(`/api/db/doc/companies/${companyId}/settings/promotions`),
         fetchWithTimeout(`/api/db/col/companies/${companyId}/employees`),
-        fetchWithTimeout(`/api/db/col/companies/${companyId}/products`, 60000),
-        fetchWithTimeout(`/api/db/col/companies/${companyId}/projects`, 30000),
-        fetchWithTimeout(`/api/db/col/companies/${companyId}/sets`, 30000),
         fetchWithTimeout(`/api/db/col/companies`),
         fetchWithTimeout(`/api/erp/${companyId}/settings`)
       ]);
 
-      // Process settled results
+      // Process Stage A settled results immediately
       const results: any[] = await Promise.all([
         catRes.status === 'fulfilled' && catRes.value.ok ? catRes.value.json() : Promise.resolve(null),
         prodRes.status === 'fulfilled' && prodRes.value.ok ? prodRes.value.json() : Promise.resolve(null),
@@ -42930,14 +43018,11 @@ export default function App() {
         priceRes.status === 'fulfilled' && priceRes.value.ok ? priceRes.value.json() : Promise.resolve(null),
         promoRes.status === 'fulfilled' && promoRes.value.ok ? promoRes.value.json() : Promise.resolve(null),
         empRes.status === 'fulfilled' && empRes.value.ok ? empRes.value.json() : Promise.resolve(null),
-        prodColRes.status === 'fulfilled' && prodColRes.value.ok ? prodColRes.value.json() : Promise.resolve(null),
-        projRes.status === 'fulfilled' && projRes.value.ok ? projRes.value.json() : Promise.resolve(null),
-        setsColRes.status === 'fulfilled' && setsColRes.value.ok ? setsColRes.value.json() : Promise.resolve(null),
         compsColRes.status === 'fulfilled' && compsColRes.value.ok ? compsColRes.value.json() : Promise.resolve(null),
         erpRes.status === 'fulfilled' && erpRes.value.ok ? erpRes.value.json() : Promise.resolve(null)
       ]);
 
-      const [catData, prodData, genData, priceData, promoData, empData, prodColData, projData, setsColData, compsColData, erpApiData] = results;
+      const [catData, prodData, genData, priceData, promoData, empData, compsColData, erpApiData] = results;
 
       if (compsColData && Array.isArray(compsColData)) {
         const compList = compsColData.map((d: any) => ({
@@ -43031,8 +43116,18 @@ export default function App() {
         lastSavedProductionConfigRef.current = JSON.stringify(prodData);
         lastSavedOwnConfig.current = prodData;
         isProductionConfigLoadedRef.current = true;
-      } else {
-        isProductionConfigLoadedRef.current = true;
+        setIsProductionConfigLoaded(true);
+      } else if (prodRes.status === "fulfilled" && prodRes.value.status === 404) {
+        const cachedProdKey = `meb_cache:/api/db/doc/companies/${companyId}/settings/production`;
+        let hasCachedProd = false;
+        try {
+          hasCachedProd = Boolean(localStorage.getItem(cachedProdKey));
+        } catch {}
+        // Never allow React defaults to overwrite an existing/cached company's production settings on transient 404/deploy
+        if (companyId !== "e5om9lzxh" && !hasCachedProd) {
+          isProductionConfigLoadedRef.current = true;
+          setIsProductionConfigLoaded(true);
+        }
       }
 
       if (genData) {
@@ -43049,8 +43144,6 @@ export default function App() {
             products: { ...(prev?.products || {}), ...(genData.coefficients?.products || {}) },
           }));
         }
-        isGeneralSettingsLoadedRef.current = true;
-        setIsGeneralSettingsLoaded(true);
         if (genData.calcMode) setCalcMode(genData.calcMode);
         if (genData.specificationConfig) {
           setSpecificationConfigReal((prev: any) => ({
@@ -43090,6 +43183,9 @@ export default function App() {
           ...(genData.constructor3dSettings !== undefined ? { constructor3dSettings: genData.constructor3dSettings } : {}),
           ...(resolvedErpSettings ? { erpConfig: resolvedErpSettings, erpSettings: resolvedErpSettings } : {}),
         }));
+        // Mark general settings loaded ONLY AFTER all saved fields have been queued into state (zero flash of defaults)
+        isGeneralSettingsLoadedRef.current = true;
+        setIsGeneralSettingsLoaded(true);
       } else if (erpApiData?.settings && Object.keys(erpApiData.settings).length > 0) {
         setCompanyData((prev: any) => ({
           ...prev,
@@ -43123,68 +43219,88 @@ export default function App() {
 
       if (empData) await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${companyId}/employees`, JSON.stringify(empData));
 
-      if (prodColData) {
-        await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${companyId}/products`, JSON.stringify(prodColData));
-        const hydratedProdCol = await hydrateCollectionWithImages(`/api/db/col/companies/${companyId}/products`, prodColData);
-        const prods = hydratedProdCol.map((d: any) => ({ id: d.id, companyId, ...d.data }));
-        setOwnProducts(prods);
-        const readyCats = genData?.readyMadeConfig?.categories || companyData?.readyMadeConfig?.categories;
-        const itemCategories = prods
-          .map((p: any) => p.category)
-          .filter((c: any) => c && typeof c === "string" && !isReadyMadeCategoryName(c, readyCats) && !isEdgeCategory(c));
-        if (itemCategories.length > 0) {
-          setProductCategories((prev) => mergeCategories(prev, itemCategories, readyCats));
-        }
-      }
-      
-      let allFetchedProjs = Array.isArray(projData) ? [...projData] : [];
-      let allFetchedSets = Array.isArray(setsColData) ? [...setsColData] : [];
-
-      if (allFetchedProjs.length > 0) {
-        const seenIds = new Set<string>();
-        const uniqueProjs = allFetchedProjs.filter((d: any) => {
-          if (!d.id || seenIds.has(d.id)) return false;
-          seenIds.add(d.id);
-          return true;
-        });
-
-        await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${companyId}/projects`, JSON.stringify(uniqueProjs));
-        setProjects(uniqueProjs.map((d: any) => {
-          const item = { id: d.id, ...(d.data || d) };
-          if (!item.bitrix24DealId) {
-            const idMatch = String(item.id || "").match(/b24_deal_(\d+)/);
-            if (idMatch) {
-              item.bitrix24DealId = idMatch[1];
-              item.b24DealId = Number(idMatch[1]);
-            } else if (item.b24DealId) {
-              item.bitrix24DealId = String(item.b24DealId);
-            } else if (item.dealId) {
-              item.bitrix24DealId = String(item.dealId);
-            } else if (item.data?.b24DealId) {
-              item.bitrix24DealId = String(item.data.b24DealId);
-            } else if (item.data?.bitrix24DealId) {
-              item.bitrix24DealId = String(item.data.bitrix24DealId);
-            }
-          }
-          return item;
-        }));
-      }
-
-      if (allFetchedSets.length > 0) {
-        const seenSetIds = new Set<string>();
-        const uniqueSets = allFetchedSets.filter((d: any) => {
-          if (!d.id || seenSetIds.has(d.id)) return false;
-          seenSetIds.add(d.id);
-          return true;
-        });
-
-        await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${companyId}/sets`, JSON.stringify(uniqueSets));
-        setProjectSets(uniqueSets.map((d: any) => ({ id: d.id, ...(d.data || d) })));
-      }
-
+      // Open the app IMMEDIATELY after Stage A settings are applied (never wait for 40MB products/projects!)
       setPreloadProgress(100);
       setPreloadStatus("Готово!");
-      await new Promise(resolve => setTimeout(resolve, 200));
+      setIsPreloaded(true);
+
+      // Stage B: Apply heavy collections independently as soon as each one finishes
+      const productsDone = productsFetchPromise
+        .then(async (res) => {
+          if (!res.ok) return;
+          const prodColData = await res.json();
+          if (!prodColData) return;
+          await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${companyId}/products`, JSON.stringify(prodColData));
+          const hydratedProdCol = await hydrateCollectionWithImages(`/api/db/col/companies/${companyId}/products`, prodColData);
+          const prods = hydratedProdCol.map((d: any) => ({ id: d.id, companyId, ...d.data }));
+          setOwnProducts(prods);
+          const readyCats = genData?.readyMadeConfig?.categories || companyData?.readyMadeConfig?.categories;
+          const itemCategories = prods
+            .map((p: any) => p.category)
+            .filter((c: any) => c && typeof c === "string" && !isReadyMadeCategoryName(c, readyCats) && !isEdgeCategory(c));
+          if (itemCategories.length > 0) {
+            setProductCategories((prev) => mergeCategories(prev, itemCategories, readyCats));
+          }
+        })
+        .catch((err) => console.warn("Background products preload failed:", err));
+
+      const projectsDone = projectsFetchPromise
+        .then(async (res) => {
+          if (!res.ok) return;
+          const projData = await res.json();
+          const allFetchedProjs = Array.isArray(projData) ? [...projData] : [];
+          if (allFetchedProjs.length > 0) {
+            const seenIds = new Set<string>();
+            const uniqueProjs = allFetchedProjs.filter((d: any) => {
+              if (!d.id || seenIds.has(d.id)) return false;
+              seenIds.add(d.id);
+              return true;
+            });
+            await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${companyId}/projects`, JSON.stringify(uniqueProjs));
+            setProjects(uniqueProjs.map((d: any) => {
+              const item = { id: d.id, ...(d.data || d) };
+              if (!item.bitrix24DealId) {
+                const idMatch = String(item.id || "").match(/b24_deal_(\d+)/);
+                if (idMatch) {
+                  item.bitrix24DealId = idMatch[1];
+                  item.b24DealId = Number(idMatch[1]);
+                } else if (item.b24DealId) {
+                  item.bitrix24DealId = String(item.b24DealId);
+                } else if (item.dealId) {
+                  item.bitrix24DealId = String(item.dealId);
+                } else if (item.data?.b24DealId) {
+                  item.bitrix24DealId = String(item.data.b24DealId);
+                } else if (item.data?.bitrix24DealId) {
+                  item.bitrix24DealId = String(item.data.bitrix24DealId);
+                }
+              }
+              return item;
+            }));
+          }
+        })
+        .catch((err) => console.warn("Background projects preload failed:", err))
+        .finally(() => setIsProjectsLoading(false));
+
+      const setsDone = setsFetchPromise
+        .then(async (res) => {
+          if (!res.ok) return;
+          const setsColData = await res.json();
+          const allFetchedSets = Array.isArray(setsColData) ? [...setsColData] : [];
+          if (allFetchedSets.length > 0) {
+            const seenSetIds = new Set<string>();
+            const uniqueSets = allFetchedSets.filter((d: any) => {
+              if (!d.id || seenSetIds.has(d.id)) return false;
+              seenSetIds.add(d.id);
+              return true;
+            });
+            await safeSetLocalStorage(`meb_cache:/api/db/col/companies/${companyId}/sets`, JSON.stringify(uniqueSets));
+            setProjectSets(uniqueSets.map((d: any) => ({ id: d.id, ...(d.data || d) })));
+          }
+        })
+        .catch((err) => console.warn("Background sets preload failed:", err))
+        .finally(() => setIsSetsLoading(false));
+
+      await Promise.allSettled([productsDone, projectsDone, setsDone]);
     } catch (err) {
       console.error("Preloading error:", err);
     } finally {
@@ -49805,9 +49921,13 @@ export default function App() {
       lastSavedProductionConfigRef.current = JSON.stringify(updated);
       lastSavedOwnConfig.current = updated;
       if (companyData?.id) {
+        const safeProd: any = { ...updated, _allowEmptyValues: true };
+        delete safeProd.standardCoefficients;
+        delete safeProd.salonCoefficients;
+        delete safeProd.brandCoefficients;
         setDoc(
           doc(db, "companies", companyData.id, "settings", "production"),
-          { ...updated, _allowEmptyValues: true },
+          safeProd,
           { merge: true }
         ).catch((err) => console.error("Error saving production config directly:", err));
       }
@@ -49847,9 +49967,13 @@ export default function App() {
                 lastSavedProductionConfigRef.current = JSON.stringify(updated);
                 lastSavedOwnConfig.current = updated;
                 if (companyData?.id) {
+                  const safeProd: any = { ...updated, _allowEmptyValues: true };
+                  delete safeProd.standardCoefficients;
+                  delete safeProd.salonCoefficients;
+                  delete safeProd.brandCoefficients;
                   setDoc(
                     doc(db, "companies", companyData.id, "settings", "production"),
-                    { ...updated, _allowEmptyValues: true },
+                    safeProd,
                     { merge: true }
                   ).catch((err) => console.error("Error saving production config directly:", err));
                 }
@@ -49875,9 +49999,13 @@ export default function App() {
           lastSavedProductionConfigRef.current = JSON.stringify(updated);
           lastSavedOwnConfig.current = updated;
           if (companyData?.id) {
+            const safeProd: any = { ...updated, _allowEmptyValues: true };
+            delete safeProd.standardCoefficients;
+            delete safeProd.salonCoefficients;
+            delete safeProd.brandCoefficients;
             setDoc(
               doc(db, "companies", companyData.id, "settings", "production"),
-              { ...updated, _allowEmptyValues: true },
+              safeProd,
               { merge: true }
             ).catch((err) => console.error("Error saving production config directly:", err));
           }
@@ -49911,9 +50039,13 @@ export default function App() {
       lastSavedProductionConfigRef.current = JSON.stringify(config);
       lastSavedOwnConfig.current = config;
 
+      const safeProdSave: any = { ...config, _allowEmptyValues: true, _allowEmptyExtraFacades: true };
+      delete safeProdSave.standardCoefficients;
+      delete safeProdSave.salonCoefficients;
+      delete safeProdSave.brandCoefficients;
       await setDoc(
         doc(db, "companies", companyData.id, "settings", "production"),
-        { ...config, _allowEmptyValues: true, _allowEmptyExtraFacades: true },
+        safeProdSave,
         { merge: true },
       );
 
@@ -50142,13 +50274,15 @@ export default function App() {
 
       // CRITICAL SAFETY GUARD: Only persist markup coefficients when explicitly edited/saved by user.
       // Background auto-saves or unrelated settings saves MUST NEVER touch saved markup coefficients.
+      const seedMissingCoefficientsOnly = Boolean(overrides?.seedMissingCoefficientsOnly);
       const shouldExplicitlySaveCoefficients = Boolean(
-        overrides?.explicitCoefficientsSave ||
-        overrides?.coefficients ||
-        (generalLoaded && coefficientsDirtyRef.current)
+        !seedMissingCoefficientsOnly &&
+        (overrides?.explicitCoefficientsSave ||
+          overrides?.coefficients ||
+          (generalLoaded && coefficientsDirtyRef.current))
       );
       const shouldExplicitlySaveProdCoefficients = Boolean(
-        overrides?.explicitCoefficientsSave
+        !seedMissingCoefficientsOnly && overrides?.explicitCoefficientsSave
       );
 
       const latestCompany = companyDataRef.current || companyData;
@@ -50258,7 +50392,10 @@ export default function App() {
             ...(overrides?._allowEmptyValues === true ? { _allowEmptyValues: true } : {}),
             _generalSettingsLoaded: false,
           };
-      if (shouldExplicitlySaveCoefficients) {
+      if (seedMissingCoefficientsOnly && overrides?.seedCoefficients) {
+        generalPayload.coefficients = overrides.seedCoefficients;
+        generalPayload._seedMissingCoefficientsOnly = true;
+      } else if (shouldExplicitlySaveCoefficients) {
         generalPayload.coefficients = overrides?.coefficients || coefficients;
         generalPayload._coefficientsExplicitSave = true;
       }
@@ -50269,7 +50406,13 @@ export default function App() {
         _allowEmptyValues: true,
         _allowEmptyExtraFacades: true,
       };
-      if (shouldExplicitlySaveProdCoefficients) {
+      if (seedMissingCoefficientsOnly && overrides?.seedProductionCoefficients) {
+        delete productionPayload.standardCoefficients;
+        delete productionPayload.salonCoefficients;
+        delete productionPayload.brandCoefficients;
+        Object.assign(productionPayload, overrides.seedProductionCoefficients);
+        productionPayload._seedMissingCoefficientsOnly = true;
+      } else if (shouldExplicitlySaveProdCoefficients) {
         productionPayload._coefficientsExplicitSave = true;
       } else {
         delete productionPayload.standardCoefficients;
@@ -50336,7 +50479,10 @@ export default function App() {
             ...(overrides?._allowEmptyValues === true ? { _allowEmptyValues: true } : {}),
             _generalSettingsLoaded: false,
           };
-      if (shouldExplicitlySaveCoefficients) {
+      if (seedMissingCoefficientsOnly && overrides?.seedCoefficients) {
+        companyRootPayload.coefficients = overrides.seedCoefficients;
+        companyRootPayload._seedMissingCoefficientsOnly = true;
+      } else if (shouldExplicitlySaveCoefficients) {
         companyRootPayload.coefficients = overrides?.coefficients || coefficients;
         companyRootPayload._coefficientsExplicitSave = true;
       }
@@ -50376,7 +50522,7 @@ export default function App() {
           JSON.stringify(generalPayload),
         ).catch(() => {});
       }
-      if (shouldExplicitlySaveCoefficients) {
+      if (shouldExplicitlySaveCoefficients || seedMissingCoefficientsOnly) {
         coefficientsDirtyRef.current = false;
       }
       touchSettingsLocal();
@@ -54274,6 +54420,7 @@ export default function App() {
           ) : activeTab === "settings" && (userRole === "admin" || b24Context?.isBitrix24) ? (
             <SettingsView
               isGeneralSettingsLoaded={isGeneralSettingsLoaded}
+              isProductionConfigLoaded={isProductionConfigLoaded}
               isConstructor3DAllowed={isConstructor3DAllowed}
               companyEmployees={companyEmployees}
               userData={userData}

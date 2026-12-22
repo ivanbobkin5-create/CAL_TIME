@@ -89,7 +89,9 @@ function stripInternalMetaFlags(obj: any): any {
     if (
       key === "_allowEmptyValues" ||
       key === "_allowEmptyExtraFacades" ||
-      key === "_coefficientsExplicitSave"
+      key === "_coefficientsExplicitSave" ||
+      key === "_seedMissingCoefficientsOnly" ||
+      key === "_generalSettingsLoaded"
     ) {
       continue;
     }
@@ -112,7 +114,9 @@ function safeDeepMerge(target: any, source: any, forceAllowEmpty?: boolean): any
     if (
       key === "_allowEmptyValues" ||
       key === "_allowEmptyExtraFacades" ||
-      key === "_coefficientsExplicitSave"
+      key === "_coefficientsExplicitSave" ||
+      key === "_seedMissingCoefficientsOnly" ||
+      key === "_generalSettingsLoaded"
     ) {
       continue;
     }

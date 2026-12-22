@@ -9,6 +9,8 @@ import bcrypt from "bcryptjs";
 import nodemailer from "nodemailer";
 import jwt from "jsonwebtoken";
 import compression from "compression";
+import zlib from "zlib";
+import crypto from "crypto";
 import { localStore, mergeStageScanningProgress, SyncOutboxEvent, SyncPackagePayload } from "./src/services/localStore";
 import { LDSP_DATABASE } from "./src/constants";
 import { DEFAULT_SYSTEM_BRANDS } from "./src/constants/systemBrands";
@@ -115,7 +117,9 @@ function sanitizeIncomingForCoefficientProtection(
 
   const sanitizedIncoming: any = { ...incomingData };
   const explicitSave = sanitizedIncoming._coefficientsExplicitSave === true;
+  const seedMissingOnly = sanitizedIncoming._seedMissingCoefficientsOnly === true;
   delete sanitizedIncoming._coefficientsExplicitSave;
+  delete sanitizedIncoming._seedMissingCoefficientsOnly;
 
   const parts = docPath.split("/");
   const isCompanyPath = parts[0] === "companies" && Boolean(parts[1]);
@@ -127,9 +131,32 @@ function sanitizeIncomingForCoefficientProtection(
 
   let backupPatch: Record<string, any> | null = null;
 
+  const mergeMissingNestedCoeffs = (existingObj: any, incomingObj: any): any => {
+    const out: Record<string, any> =
+      existingObj && typeof existingObj === "object" && !Array.isArray(existingObj)
+        ? { ...existingObj }
+        : {};
+    if (!incomingObj || typeof incomingObj !== "object" || Array.isArray(incomingObj)) {
+      return out;
+    }
+    for (const [k, v] of Object.entries(incomingObj)) {
+      if (v && typeof v === "object" && !Array.isArray(v)) {
+        out[k] = mergeMissingNestedCoeffs(out[k], v);
+      } else if (out[k] === undefined && v !== undefined) {
+        out[k] = v;
+      }
+    }
+    return out;
+  };
+
   if (isGeneralSettings || isCompanyRoot) {
     const existingHasCoeffs = hasMeaningfulCoefficients(existingData?.coefficients);
-    if (existingHasCoeffs && !explicitSave) {
+    if (seedMissingOnly && "coefficients" in sanitizedIncoming) {
+      sanitizedIncoming.coefficients = mergeMissingNestedCoeffs(
+        existingData?.coefficients,
+        sanitizedIncoming.coefficients
+      );
+    } else if (existingHasCoeffs && !explicitSave) {
       if ("coefficients" in sanitizedIncoming) {
         console.log(`[COEFF-GUARD] Preserved saved coefficients on implicit write to ${docPath}`);
         delete sanitizedIncoming.coefficients;
@@ -191,7 +218,23 @@ function sanitizeIncomingForCoefficientProtection(
     const hasExistingBrands =
       Array.isArray(existingData?.brandCoefficients) && existingData.brandCoefficients.length > 0;
 
-    if (!explicitSave) {
+    if (seedMissingOnly) {
+      if ("standardCoefficients" in sanitizedIncoming) {
+        sanitizedIncoming.standardCoefficients = mergeMissingNestedCoeffs(
+          existingData?.standardCoefficients,
+          sanitizedIncoming.standardCoefficients
+        );
+      }
+      if ("salonCoefficients" in sanitizedIncoming) {
+        sanitizedIncoming.salonCoefficients = mergeMissingNestedCoeffs(
+          existingData?.salonCoefficients,
+          sanitizedIncoming.salonCoefficients
+        );
+      }
+      if (hasExistingBrands && "brandCoefficients" in sanitizedIncoming) {
+        delete sanitizedIncoming.brandCoefficients;
+      }
+    } else if (!explicitSave) {
       if (hasExistingStd && "standardCoefficients" in sanitizedIncoming) {
         delete sanitizedIncoming.standardCoefficients;
       }
@@ -367,6 +410,126 @@ let b2bThreadsMemoryCache: { map: Map<string, any>; hydratedFromPg: boolean; exp
   expiresAt: 0,
 };
 
+// High-speed in-memory collection response cache with ETag & pre-compressed gzip for /products, /projects, /sets
+interface ColCacheEntry {
+  byPath: Map<string, string>;
+  rawJson: string | null;
+  gzipBuf: Buffer | null;
+  etag: string | null;
+  dirty: boolean;
+  builtAt: number;
+  gzipPending: boolean;
+}
+const colResponseCache = new Map<string, ColCacheEntry>();
+
+function isCacheableHeavyCollection(colPath: string): boolean {
+  return colPath.endsWith("/products") || colPath.endsWith("/projects") || colPath.endsWith("/sets");
+}
+
+function formatLightColItem(colPath: string, docId: string, docPath: string, rawData: any): string {
+  let parsedData: any = {};
+  try {
+    parsedData = typeof rawData === "string" ? JSON.parse(rawData) : (rawData || {});
+  } catch {
+    parsedData = {};
+  }
+  if (colPath.endsWith("/products") && parsedData && typeof parsedData === "object") {
+    const ownerCompMatch = colPath.match(/^companies\/([^/]+)\/products$/);
+    const ownerCompanyId = ownerCompMatch ? ownerCompMatch[1] : undefined;
+    const hasImage = Boolean(
+      parsedData.hasImage ||
+      parsedData.image ||
+      parsedData.imageUrl ||
+      parsedData.photo ||
+      (Array.isArray(parsedData.images) && parsedData.images.length > 0) ||
+      (Array.isArray(parsedData.photos) && parsedData.photos.length > 0)
+    );
+    const lightData: any = { ...parsedData, hasImage };
+    if (ownerCompanyId) {
+      lightData.companyId = ownerCompanyId;
+    }
+    if (typeof lightData.image === "string" && (lightData.image.startsWith("data:") || lightData.image.length > 1000)) {
+      delete lightData.image;
+    }
+    if (Array.isArray(lightData.images)) {
+      const externalImgs = lightData.images.filter((img: any) => typeof img === "string" && !img.startsWith("data:") && img.length < 1000);
+      if (externalImgs.length > 0) {
+        lightData.images = externalImgs;
+      } else {
+        delete lightData.images;
+      }
+    }
+    parsedData = lightData;
+  }
+  return JSON.stringify({ id: docId, data: parsedData, path: docPath });
+}
+
+function patchColCacheDoc(docPath: string, rawData: any) {
+  if (!docPath) return;
+  const parts = docPath.split("/").filter(Boolean);
+  if (parts.length < 2) return;
+  const docId = parts[parts.length - 1];
+  const colPath = parts.slice(0, -1).join("/");
+  const entry = colResponseCache.get(colPath);
+  if (!entry) return;
+  entry.byPath.set(docPath, formatLightColItem(colPath, docId, docPath, rawData));
+  entry.dirty = true;
+  entry.rawJson = null;
+  entry.gzipBuf = null;
+  entry.etag = null;
+}
+
+function deleteColCacheDoc(docPath: string) {
+  if (!docPath) return;
+  const parts = docPath.split("/").filter(Boolean);
+  if (parts.length < 2) return;
+  const colPath = parts.slice(0, -1).join("/");
+  const entry = colResponseCache.get(colPath);
+  if (entry && entry.byPath.delete(docPath)) {
+    entry.dirty = true;
+    entry.rawJson = null;
+    entry.gzipBuf = null;
+    entry.etag = null;
+  }
+  // If deleting a whole collection path or company subtree, drop matching entries
+  colResponseCache.delete(docPath);
+  for (const key of colResponseCache.keys()) {
+    if (key.startsWith(docPath + "/")) {
+      colResponseCache.delete(key);
+    }
+  }
+}
+
+function finalizeColCacheEntry(colPath: string, entry: ColCacheEntry): ColCacheEntry {
+  if (!entry.dirty && entry.rawJson !== null && entry.etag !== null) {
+    return entry;
+  }
+  const items = Array.from(entry.byPath.values());
+  const rawJson = "[" + items.join(",") + "]";
+  const hash = crypto.createHash("sha1").update(String(rawJson.length)).update(rawJson.slice(0, 2048)).update(rawJson.slice(-2048)).digest("hex").slice(0, 16);
+  const etag = `W/"${items.length}-${rawJson.length}-${hash}"`;
+  entry.rawJson = rawJson;
+  entry.etag = etag;
+  entry.dirty = false;
+  entry.gzipBuf = null;
+  entry.builtAt = Date.now();
+  if (!entry.gzipPending && rawJson.length > 100_000) {
+    entry.gzipPending = true;
+    const snapJson = rawJson;
+    const snapEtag = etag;
+    zlib.gzip(Buffer.from(snapJson, "utf8"), { level: 4 }, (err, buf) => {
+      const cur = colResponseCache.get(colPath);
+      if (cur && cur.etag === snapEtag) {
+        if (!err && buf) cur.gzipBuf = buf;
+        cur.gzipPending = false;
+      } else if (cur) {
+        cur.gzipPending = false;
+      }
+    });
+  }
+  return entry;
+}
+
 function invalidateCache(docPath: string) {
   if (!docPath) return;
   if (docPath.startsWith("companies/")) {
@@ -380,6 +543,19 @@ function invalidateCache(docPath: string) {
     }
     if (docPath.includes("/partner_sets/") || docPath.includes("/partner_projects/") || docPath.includes("/sets/") || docPath.includes("/projects/")) {
       b2bPartnersResponseCache.clear();
+    }
+  }
+  // Keep cached collection responses immediately fresh on every write/delete
+  const parts = docPath.split("/").filter(Boolean);
+  if (parts.length >= 2) {
+    const colPath = parts.slice(0, -1).join("/");
+    if (isCacheableHeavyCollection(colPath)) {
+      const doc = localStore.getDoc(docPath);
+      if (doc) {
+        patchColCacheDoc(docPath, doc.data);
+      } else {
+        deleteColCacheDoc(docPath);
+      }
     }
   }
 }
@@ -444,7 +620,7 @@ function stripInternalMetaFlags(obj: any): any {
   if (Array.isArray(obj)) return obj;
   const clean: Record<string, any> = {};
   for (const key of Object.keys(obj)) {
-    if (key === '_allowEmptyValues' || key === '_allowEmptyExtraFacades' || key === '_coefficientsExplicitSave' || key === '_generalSettingsLoaded') {
+    if (key === '_allowEmptyValues' || key === '_allowEmptyExtraFacades' || key === '_coefficientsExplicitSave' || key === '_seedMissingCoefficientsOnly' || key === '_generalSettingsLoaded') {
       continue;
     }
     const val = obj[key];
@@ -463,7 +639,7 @@ function safeDeepMerge(target: any, source: any, forceAllowEmpty?: boolean): any
   const output: Record<string, any> = { ...target };
 
   for (const key of Object.keys(source)) {
-    if (key === '_allowEmptyValues' || key === '_allowEmptyExtraFacades' || key === '_coefficientsExplicitSave' || key === '_generalSettingsLoaded') {
+    if (key === '_allowEmptyValues' || key === '_allowEmptyExtraFacades' || key === '_coefficientsExplicitSave' || key === '_seedMissingCoefficientsOnly' || key === '_generalSettingsLoaded') {
       continue;
     }
     const srcVal = source[key];
@@ -3295,7 +3471,7 @@ function transliterate(str: string): string {
           const doc = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
           if (doc) {
             const parsed = JSON.parse(doc.data);
-            // Auto-recover coefficients from backup if settings/general somehow lost them
+            // Auto-recover coefficients from backup if settings/general or settings/production somehow lost them
             if (docPath.endsWith("/settings/general") && !hasMeaningfulCoefficients(parsed?.coefficients)) {
               const cid = docPath.split("/")[1];
               if (cid) {
@@ -3312,19 +3488,46 @@ function transliterate(str: string): string {
                 } catch (_) {}
               }
             }
+            if (docPath.endsWith("/settings/production")) {
+              const missingStd = !parsed?.standardCoefficients || Object.keys(parsed.standardCoefficients).length === 0;
+              const missingSalons = !parsed?.salonCoefficients || Object.keys(parsed.salonCoefficients).length === 0;
+              const missingBrands = !Array.isArray(parsed?.brandCoefficients) || parsed.brandCoefficients.length === 0;
+              if (missingStd || missingSalons || missingBrands) {
+                const cid = docPath.split("/")[1];
+                if (cid) {
+                  try {
+                    const backupDoc = await dbQueryWithRetry(() =>
+                      prisma.dbDocument.findUnique({ where: { path: `companies/${cid}/settings/coefficients_backup` } })
+                    );
+                    if (backupDoc?.data) {
+                      const backupParsed = JSON.parse(backupDoc.data);
+                      if (missingStd && backupParsed?.standardCoefficients && Object.keys(backupParsed.standardCoefficients).length > 0) {
+                        parsed.standardCoefficients = backupParsed.standardCoefficients;
+                      }
+                      if (missingSalons && backupParsed?.salonCoefficients && Object.keys(backupParsed.salonCoefficients).length > 0) {
+                        parsed.salonCoefficients = backupParsed.salonCoefficients;
+                      }
+                      if (missingBrands && Array.isArray(backupParsed?.brandCoefficients) && backupParsed.brandCoefficients.length > 0) {
+                        parsed.brandCoefficients = backupParsed.brandCoefficients;
+                      }
+                    }
+                  } catch (_) {}
+                }
+              }
+            }
             localStore.setDoc(doc.path, doc.collection, doc.docId, JSON.stringify(parsed), false, false);
             return res.json(parsed);
           }
         } catch {
           // Fall through only if non-seed or DB unavailable
-          if (localDoc?.isSeedFallback && docPath.endsWith("/settings/general") && process.env.DATABASE_URL && process.env.ERP_EDGE_MODE !== "1") {
+          if (localDoc?.isSeedFallback && (docPath.endsWith("/settings/general") || docPath.endsWith("/settings/production")) && process.env.DATABASE_URL && process.env.ERP_EDGE_MODE !== "1") {
             return res.status(503).json({ error: "Database temporarily unavailable" });
           }
         }
       }
 
       if (localDoc && localParsed !== null) {
-        if (localDoc.isSeedFallback && docPath.endsWith("/settings/general") && process.env.DATABASE_URL && process.env.ERP_EDGE_MODE !== "1" && isPostgresAvailable) {
+        if (localDoc.isSeedFallback && (docPath.endsWith("/settings/general") || docPath.endsWith("/settings/production")) && process.env.DATABASE_URL && process.env.ERP_EDGE_MODE !== "1" && isPostgresAvailable) {
           return res.status(404).json({ error: "Not found" });
         }
         try {
@@ -3374,13 +3577,35 @@ function transliterate(str: string): string {
   app.get("/api/db/col/*", async (req, res) => {
     try {
       const colPath = normalizeCompanyPath(req.params[0] || "");
-      
-      // Fully prevent any client or intermediary caching of database queries
-      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
-      res.setHeader("Pragma", "no-cache");
-      res.setHeader("Expires", "0");
-      res.setHeader("Surrogate-Control", "no-store");
-      
+      const isHeavyCol = isCacheableHeavyCollection(colPath);
+
+      if (isHeavyCol) {
+        // Revalidate via ETag (304 in ~1ms) while always staying fresh after writes
+        res.setHeader("Cache-Control", "no-cache, must-revalidate");
+        const existingEntry = colResponseCache.get(colPath);
+        if (existingEntry) {
+          const ready = finalizeColCacheEntry(colPath, existingEntry);
+          res.setHeader("ETag", ready.etag!);
+          if (req.headers["if-none-match"] === ready.etag) {
+            return res.status(304).end();
+          }
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          const acceptsGzip = String(req.headers["accept-encoding"] || "").includes("gzip");
+          if (acceptsGzip && ready.gzipBuf) {
+            res.setHeader("Content-Encoding", "gzip");
+            res.setHeader("Vary", "Accept-Encoding");
+            return res.end(ready.gzipBuf);
+          }
+          return res.send(ready.rawJson!);
+        }
+      } else {
+        // Fully prevent any client or intermediary caching of small database queries
+        res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
+        res.setHeader("Pragma", "no-cache");
+        res.setHeader("Expires", "0");
+        res.setHeader("Surrogate-Control", "no-store");
+      }
+
       let docs: any[] = [];
       const localList = localStore.getCollection(colPath);
       const pgReady =
@@ -3614,6 +3839,30 @@ function transliterate(str: string): string {
         });
       }
       
+      if (isHeavyCol && pgReady) {
+        const byPath = new Map<string, string>();
+        for (const item of mapped) {
+          byPath.set(item.path, JSON.stringify({ id: item.id, data: item.data, path: item.path }));
+        }
+        const entry: ColCacheEntry = {
+          byPath,
+          rawJson: null,
+          gzipBuf: null,
+          etag: null,
+          dirty: true,
+          builtAt: Date.now(),
+          gzipPending: false,
+        };
+        colResponseCache.set(colPath, entry);
+        const ready = finalizeColCacheEntry(colPath, entry);
+        res.setHeader("ETag", ready.etag!);
+        if (req.headers["if-none-match"] === ready.etag) {
+          return res.status(304).end();
+        }
+        res.setHeader("Content-Type", "application/json; charset=utf-8");
+        return res.send(ready.rawJson!);
+      }
+
       res.json(mapped);
     } catch (e: any) {
       const errMsg = (e?.stack || e?.message || String(e)).replace(/\r?\n/g, " -- ");
@@ -3698,15 +3947,11 @@ function transliterate(str: string): string {
       // Always save to resilient local storage immediately with needsSync=true until Postgres confirms
       localStore.setDoc(docPath, collection, docId, mergedData, shouldMerge, true);
 
-      let backupTriggered = false;
-      if (localGuard.explicitSave && localGuard.companyId && localGuard.backupPatch) {
-        persistCoefficientsBackup(localGuard.companyId, localGuard.backupPatch);
-        backupTriggered = true;
-      }
-
       const canWritePg =
         isPostgresAvailable ||
         (Boolean(process.env.DATABASE_URL) && process.env.ERP_EDGE_MODE !== "1" && await checkPostgresStatus());
+
+      let pgWriteSucceeded = false;
       if (canWritePg) {
         try {
           if (shouldMerge) {
@@ -3735,7 +3980,7 @@ function transliterate(str: string): string {
             }));
             // Keep localStore strictly synchronized with authoritative Postgres result
             localStore.setDoc(docPath, collection, docId, pgJson, false, false);
-            if (!backupTriggered && pgGuard.explicitSave && pgGuard.companyId && pgGuard.backupPatch) {
+            if (pgGuard.explicitSave && pgGuard.companyId && pgGuard.backupPatch) {
               persistCoefficientsBackup(pgGuard.companyId, pgGuard.backupPatch);
             }
           } else {
@@ -3747,10 +3992,15 @@ function transliterate(str: string): string {
             }));
           }
           localStore.markSynced(docPath);
+          pgWriteSucceeded = true;
         } catch (pgErr) {
           // Keep needsSync=true so background sync retries writing this doc to Postgres
           console.warn(`[DATABASE] Deferred sync for ${docPath}:`, (pgErr as any)?.message || pgErr);
         }
+      }
+
+      if (!pgWriteSucceeded && localGuard.explicitSave && localGuard.companyId && localGuard.backupPatch) {
+        persistCoefficientsBackup(localGuard.companyId, localGuard.backupPatch);
       }
       
       invalidateCache(docPath);
@@ -3805,13 +4055,11 @@ function transliterate(str: string): string {
 
       // Always update local store with needsSync=true until Postgres confirms
       localStore.setDoc(docPath, docPath.split('/').slice(0, -1).join('/'), docPath.split('/').pop()!, localMerged, true, true);
-      if (localGuard.explicitSave && localGuard.companyId && localGuard.backupPatch) {
-        persistCoefficientsBackup(localGuard.companyId, localGuard.backupPatch);
-      }
 
       const canPatchPg =
         isPostgresAvailable ||
         (Boolean(process.env.DATABASE_URL) && process.env.ERP_EDGE_MODE !== "1" && await checkPostgresStatus());
+      let pgPatchSucceeded = false;
       if (canPatchPg) {
         try {
           const existing = await dbQueryWithRetry(() => prisma.dbDocument.findUnique({ where: { path: docPath } }));
@@ -3834,9 +4082,14 @@ function transliterate(str: string): string {
             }));
           }
           localStore.markSynced(docPath);
+          pgPatchSucceeded = true;
         } catch (pgErr) {
           console.warn(`[DATABASE] Deferred PATCH sync for ${docPath}:`, (pgErr as any)?.message || pgErr);
         }
+      }
+
+      if (!pgPatchSucceeded && localGuard.explicitSave && localGuard.companyId && localGuard.backupPatch) {
+        persistCoefficientsBackup(localGuard.companyId, localGuard.backupPatch);
       }
       
       invalidateCache(docPath);
@@ -12668,10 +12921,14 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
     }
 
     const categoryMapping: Record<string, string> = feedConfig.categoryMapping || {};
-    const enabledCategoryIds: string[] | null = Array.isArray(feedConfig.enabledCategoryIds) && feedConfig.enabledCategoryIds.length > 0
-      ? feedConfig.enabledCategoryIds.map(String)
-      : null;
-    const enabledCatSet = enabledCategoryIds ? new Set(enabledCategoryIds) : null;
+    const enabledCategoryIds: string[] = Array.isArray(feedConfig.enabledCategoryIds)
+      ? feedConfig.enabledCategoryIds.map(String).filter(Boolean)
+      : [];
+    // SAFETY GUARD: Never dump an entire supplier XML catalog into a company catalog without explicit category selection
+    if (enabledCategoryIds.length === 0 && feedConfig.importAllCategories !== true) {
+      throw new Error("Не выбраны категории для импорта из XML-выгрузки. Отметьте нужные категории в настройках поставщика перед синхронизацией.");
+    }
+    const enabledCatSet = enabledCategoryIds.length > 0 ? new Set(enabledCategoryIds) : null;
 
     const purchasePriceSource: string = feedConfig.purchasePriceSource || (parsed.priceParamNames.includes("Цена ОПТ, RUR") ? "param:Цена ОПТ, RUR" : "price_tag");
     const purchaseDiscountPercent = Number(feedConfig.purchaseDiscountPercent || 0);
@@ -12983,6 +13240,7 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
       const { companyId, supplierId } = req.params;
       const { xmlFeedConfig, rawXml } = req.body || {};
       const result = await executeSupplierXmlSync(companyId, supplierId, xmlFeedConfig, rawXml);
+      colResponseCache.delete(`companies/${normalizeCompanyPath(companyId || "")}/products`);
       res.json(result);
     } catch (e: any) {
       console.error("[XML SYNC ERROR]:", e);
@@ -12993,37 +13251,180 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
     }
   });
 
-  // Endpoint 3: Delete all XML-synced products of a specific supplier
+  // Endpoint 3: Delete all XML-synced products of a specific supplier (from BOTH localStore and PostgreSQL)
   app.delete("/api/companies/:companyId/suppliers/:supplierId/xml-products", async (req, res) => {
     try {
       const cleanCompanyId = normalizeCompanyPath(req.params.companyId || "");
       const { supplierId } = req.params;
       const prodCollectionPath = `companies/${cleanCompanyId}/products`;
-      const localProds = localStore.getCollection(prodCollectionPath);
-      const pathsToDelete: string[] = [];
+      const pathsSet = new Set<string>();
 
+      const localProds = localStore.getCollection(prodCollectionPath);
       for (const d of localProds) {
         try {
           const p = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
           if (p && (String(p.supplierId) === String(supplierId) || String(p.id || "").startsWith(`xml_${supplierId}_`))) {
-            pathsToDelete.push(d.path);
+            pathsSet.add(d.path);
           }
         } catch (_) {}
       }
 
+      if (isPostgresAvailable) {
+        const pgMatches = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findMany({
+            where: {
+              collection: prodCollectionPath,
+              OR: [
+                { docId: { startsWith: `xml_${supplierId}_` } },
+                { data: { contains: `"supplierId":"${supplierId}"` } },
+              ],
+            },
+            select: { path: true },
+          })
+        ).catch(() => []);
+        for (const row of pgMatches) {
+          pathsSet.add(row.path);
+        }
+      }
+
+      const pathsToDelete = Array.from(pathsSet);
       for (const p of pathsToDelete) {
         localStore.deleteDoc(p);
       }
 
       if (isPostgresAvailable && pathsToDelete.length > 0) {
-        await dbQueryWithRetry(() =>
-          prisma.dbDocument.deleteMany({
-            where: { path: { in: pathsToDelete } },
-          })
-        ).catch(() => null);
+        const chunkSize = 2000;
+        for (let i = 0; i < pathsToDelete.length; i += chunkSize) {
+          const chunk = pathsToDelete.slice(i, i + chunkSize);
+          await dbQueryWithRetry(() =>
+            prisma.dbDocument.deleteMany({
+              where: { path: { in: chunk } },
+            })
+          );
+        }
       }
 
+      colResponseCache.delete(prodCollectionPath);
       res.json({ success: true, deletedCount: pathsToDelete.length });
+    } catch (e: any) {
+      res.status(500).json({ success: false, error: e?.message || String(e) });
+    }
+  });
+
+  // Endpoint 4: Dry-run or remove orphaned XML-synced products whose supplier no longer exists or has no XML feed
+  app.delete("/api/companies/:companyId/xml-products/orphaned", async (req, res) => {
+    try {
+      const cleanCompanyId = normalizeCompanyPath(req.params.companyId || "");
+      const dryRun = req.query.dryRun === "1" || req.query.dryRun === "true";
+      const prodCollectionPath = `companies/${cleanCompanyId}/products`;
+      const supCollectionPath = `companies/${cleanCompanyId}/suppliers`;
+
+      const activeXmlSupplierIds = new Set<string>();
+      const activeSuppliers: Array<{ id: string; name: string; hasXml: boolean }> = [];
+      const seenSup = new Set<string>();
+      const collectSup = (raw: any, fallbackId: string) => {
+        try {
+          const s = typeof raw === "string" ? JSON.parse(raw) : raw;
+          const sid = String(s?.id || fallbackId || "");
+          if (!sid || seenSup.has(sid)) return;
+          seenSup.add(sid);
+          const hasXml = Boolean(s?.xmlFeedConfig?.xmlUrl || s?.xmlFeedConfig?.enabled);
+          if (hasXml) activeXmlSupplierIds.add(sid);
+          activeSuppliers.push({ id: sid, name: String(s?.name || sid), hasXml });
+        } catch (_) {}
+      };
+
+      for (const d of localStore.getCollection(supCollectionPath)) {
+        collectSup(d.data, d.docId || d.id);
+      }
+      if (isPostgresAvailable) {
+        const pgSups = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findMany({ where: { collection: supCollectionPath } })
+        ).catch(() => []);
+        for (const d of pgSups) {
+          collectSup(d.data, d.docId || d.id);
+        }
+      }
+
+      const toDeletePaths: string[] = [];
+      const skippedManual: string[] = [];
+      const byPrefix: Record<string, number> = {};
+
+      const inspectDoc = (docPath: string, docId: string, rawData: any) => {
+        if (!docId.startsWith("xml_")) return;
+        let obj: any = null;
+        try {
+          obj = typeof rawData === "string" ? JSON.parse(rawData) : rawData;
+        } catch (_) {}
+        const supId = String(obj?.supplierId || "");
+        if (supId && activeXmlSupplierIds.has(supId)) return;
+        // Never remove any item created/added manually by an employee
+        if (obj?.addedBy || obj?.createdBy) {
+          skippedManual.push(docId);
+          return;
+        }
+        toDeletePaths.push(docPath);
+        const prefix = docId.split("_").slice(0, 3).join("_");
+        byPrefix[prefix] = (byPrefix[prefix] || 0) + 1;
+      };
+
+      const seenPaths = new Set<string>();
+      if (isPostgresAvailable) {
+        const pgXmlDocs = await dbQueryWithRetry(() =>
+          prisma.dbDocument.findMany({
+            where: {
+              collection: prodCollectionPath,
+              docId: { startsWith: "xml_" },
+            },
+            select: { path: true, docId: true, data: true },
+          })
+        );
+        for (const d of pgXmlDocs) {
+          seenPaths.add(d.path);
+          inspectDoc(d.path, d.docId, d.data);
+        }
+      }
+      for (const d of localStore.getCollection(prodCollectionPath)) {
+        if (seenPaths.has(d.path)) continue;
+        inspectDoc(d.path, d.docId || d.id, d.data);
+      }
+
+      if (dryRun) {
+        return res.json({
+          success: true,
+          dryRun: true,
+          wouldDeleteCount: toDeletePaths.length,
+          skippedManualCount: skippedManual.length,
+          byPrefix,
+          activeSuppliers,
+        });
+      }
+
+      for (const p of toDeletePaths) {
+        localStore.deleteDoc(p);
+      }
+
+      if (isPostgresAvailable && toDeletePaths.length > 0) {
+        const chunkSize = 2000;
+        for (let i = 0; i < toDeletePaths.length; i += chunkSize) {
+          const chunk = toDeletePaths.slice(i, i + chunkSize);
+          await dbQueryWithRetry(() =>
+            prisma.dbDocument.deleteMany({
+              where: { path: { in: chunk } },
+            })
+          );
+        }
+      }
+
+      colResponseCache.delete(prodCollectionPath);
+      res.json({
+        success: true,
+        dryRun: false,
+        deletedCount: toDeletePaths.length,
+        skippedManualCount: skippedManual.length,
+        byPrefix,
+        activeSuppliers,
+      });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e?.message || String(e) });
     }
@@ -17528,6 +17929,32 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
           b2bThreadsMemoryCache.expiresAt = 0;
           b2bAllCompaniesCache = null;
           console.log(`--- [BOOTSTRAP PRELOAD] Cached ${docs.length} critical documents (all companies, settings & chat threads) from PostgreSQL into localStore ---`);
+          // Background warm-up of main company products cache so first catalog open is instant
+          setTimeout(async () => {
+            try {
+              const colPath = "companies/e5om9lzxh/products";
+              if (colResponseCache.has(colPath)) return;
+              const pgDocs = await dbQueryWithRetry(() => prisma.dbDocument.findMany({ where: { collection: colPath } }));
+              const byPath = new Map<string, string>();
+              for (const d of pgDocs) {
+                byPath.set(d.path, formatLightColItem(colPath, d.docId || d.id, d.path, d.data));
+              }
+              const entry: ColCacheEntry = {
+                byPath,
+                rawJson: null,
+                gzipBuf: null,
+                etag: null,
+                dirty: true,
+                builtAt: Date.now(),
+                gzipPending: false,
+              };
+              colResponseCache.set(colPath, entry);
+              finalizeColCacheEntry(colPath, entry);
+              console.log(`--- [BOOTSTRAP PRELOAD] Warmed ${pgDocs.length} products into instant memory/gzip cache ---`);
+            } catch (warmErr: any) {
+              console.warn("--- [BOOTSTRAP PRELOAD] Product cache warm-up skipped:", warmErr?.message || warmErr);
+            }
+          }, 1500);
         } catch (dbErr: any) {
           console.warn("--- [BOOTSTRAP ADMIN] Notice during PostgreSQL bootstrap/preload:", dbErr);
           isPostgresAvailable = false;
