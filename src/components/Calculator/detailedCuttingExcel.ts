@@ -179,10 +179,10 @@ export function buildDetailedCuttingWorkbook(options: {
     "Длина (мм)",
     "Ширина (мм)",
     "Количество (шт)",
-    "Кромка Верх (мм)",
-    "Кромка Низ (мм)",
-    "Кромка Лево (мм)",
-    "Кромка Право (мм)",
+    "Кромка L1 (длина, мм)",
+    "Кромка L2 (длина, мм)",
+    "Кромка W1 (ширина, мм)",
+    "Кромка W2 (ширина, мм)",
     "Вращать (Да/Нет)",
   ];
 
@@ -207,10 +207,10 @@ export function buildDetailedCuttingWorkbook(options: {
         part.length || 0,
         part.width || 0,
         part.qty || 1,
-        part.edgeTop ? edgeThick || "Да" : "",
-        part.edgeBottom ? edgeThick || "Да" : "",
         part.edgeLeft ? edgeThick || "Да" : "",
         part.edgeRight ? edgeThick || "Да" : "",
+        part.edgeTop ? edgeThick || "Да" : "",
+        part.edgeBottom ? edgeThick || "Да" : "",
         part.canRotate ? "Да" : "Нет",
       ]);
     });
@@ -558,10 +558,10 @@ export async function parseDetailedCuttingExcelFile(
       colMap.width = widIdx;
       colMap.dimsCombined = dimsIdx;
       colMap.qty = qtyIdx;
-      colMap.edgeTop = cells.findIndex((c) => /верх|top|длин.*1|кромка\s*1|l1/.test(c));
-      colMap.edgeBottom = cells.findIndex((c) => /низ|bottom|длин.*2|кромка\s*2|l2/.test(c));
-      colMap.edgeLeft = cells.findIndex((c) => /лев|left|ширин.*1|кромка\s*3|w1/.test(c));
-      colMap.edgeRight = cells.findIndex((c) => /прав|right|ширин.*2|кромка\s*4|w2/.test(c));
+      colMap.edgeLeft = cells.findIndex((c) => /лев|left|длин.*1|кромка\s*1|\bl1\b/.test(c));
+      colMap.edgeRight = cells.findIndex((c) => /прав|right|длин.*2|кромка\s*2|\bl2\b/.test(c));
+      colMap.edgeTop = cells.findIndex((c) => /верх|top|ширин.*1|кромка\s*3|\bw1\b/.test(c));
+      colMap.edgeBottom = cells.findIndex((c) => /низ|bottom|ширин.*2|кромка\s*4|\bw2\b/.test(c));
       colMap.edgeGeneric = cells.findIndex((c) => /^кромка$|^кромление$|^edge$/.test(c));
       colMap.rotate = cells.findIndex((c) => /вращ|поворот|текстур|rotat/.test(c));
       break;
@@ -580,10 +580,10 @@ export async function parseDetailedCuttingExcelFile(
       width: 5,
       dimsCombined: -1,
       qty: 6,
-      edgeTop: 7,
-      edgeBottom: 8,
-      edgeLeft: 9,
-      edgeRight: 10,
+      edgeLeft: 7,
+      edgeRight: 8,
+      edgeTop: 9,
+      edgeBottom: 10,
       edgeGeneric: -1,
       rotate: 11,
     };

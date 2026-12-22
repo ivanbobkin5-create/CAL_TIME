@@ -8018,9 +8018,20 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
 
   // --- OAuth 2.0 Integration ---
   app.get("/api/auth/bitrix24/url", (req, res) => {
-    const redirectUri = `${process.env.APP_URL}/auth/callback`;
+    const clientId = String(process.env.B24_CLIENT_ID || "").trim();
+    const clientSecret = String(process.env.B24_CLIENT_SECRET || "").trim();
+    if (!clientId || !clientSecret) {
+      return res.status(400).json({
+        error:
+          "Внешняя OAuth-авторизация не настроена на сервере (отсутствуют B24_CLIENT_ID / B24_CLIENT_SECRET от Маркетплейса Битрикс24). Если приложение уже установлено из Маркетплейса — откройте его из Битрикс24 или используйте входящий вебхук.",
+      });
+    }
+    const hostHeader = req.get("x-forwarded-host") || req.get("host") || "mebel-plan.ru";
+    const proto = req.get("x-forwarded-proto") || "https";
+    const appBase = (process.env.APP_URL || `${proto}://${hostHeader}`).replace(/\/$/, "");
+    const redirectUri = `${appBase}/auth/callback`;
     const params = new URLSearchParams({
-      client_id: process.env.B24_CLIENT_ID!,
+      client_id: clientId,
       redirect_uri: redirectUri,
       response_type: "code",
       scope: "crm,tasks,user",

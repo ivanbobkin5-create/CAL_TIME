@@ -785,8 +785,8 @@ export const DetailedCuttingWorkspace: React.FC<DetailedCuttingWorkspaceProps> =
                         <th className="py-2.5 px-2 w-28 text-center">Ширина (мм)</th>
                         <th className="py-2.5 px-2 w-24 text-center">Кол-во</th>
                         {!isThinSheet && (
-                          <th className="py-2.5 px-3 min-w-[230px]">
-                            Кромка (В/Н по ширине, Л/П по длине)
+                          <th className="py-2.5 px-3 min-w-[240px]">
+                            Кромка (L1/L2 по длине, W1/W2 по ширине)
                           </th>
                         )}
                         <th className="py-2.5 px-2 w-24 text-center">Вращать</th>
@@ -875,10 +875,10 @@ export const DetailedCuttingWorkspace: React.FC<DetailedCuttingWorkspaceProps> =
                                   <div className="flex items-center gap-1.5 flex-wrap">
                                     {(
                                       [
-                                        { key: "edgeTop", label: "В", title: `Верх (ширина ${part.width} мм)` },
-                                        { key: "edgeBottom", label: "Н", title: `Низ (ширина ${part.width} мм)` },
-                                        { key: "edgeLeft", label: "Л", title: `Лево (длина ${part.length} мм)` },
-                                        { key: "edgeRight", label: "П", title: `Право (длина ${part.length} мм)` },
+                                        { key: "edgeLeft", label: "L1", title: `L1 — длина 1 (${part.length} мм)` },
+                                        { key: "edgeRight", label: "L2", title: `L2 — длина 2 (${part.length} мм)` },
+                                        { key: "edgeTop", label: "W1", title: `W1 — ширина 1 (${part.width} мм)` },
+                                        { key: "edgeBottom", label: "W2", title: `W2 — ширина 2 (${part.width} мм)` },
                                       ] as const
                                     ).map((side) => {
                                       const active = part[side.key];

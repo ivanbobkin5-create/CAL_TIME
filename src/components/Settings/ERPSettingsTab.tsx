@@ -265,16 +265,34 @@ export const ERPSettingsTab: React.FC<ERPSettingsTabProps> = ({
           </div>
 
           <div className="pt-4 border-t border-slate-200/60 space-y-4">
+            {(companyData?.bitrix24?.domain || companyData?.bitrix24?.accessToken) && (
+              <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-bold">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  <span>
+                    Портал Битрикс24 подключен{companyData?.bitrix24?.domain ? `: ${companyData.bitrix24.domain}` : ""}
+                  </span>
+                </div>
+                <span className="px-2 py-0.5 rounded-md bg-white border border-emerald-200 text-[10px] font-bold text-emerald-700">
+                  {companyData?.bitrix24?.accessToken ? "OAuth / Маркетплейс" : "Вебхук"}
+                </span>
+              </div>
+            )}
+
             {/* OAuth Integration - New Button */}
             <button
               type="button"
               onClick={async () => {
                 try {
                   const response = await fetch('/api/auth/bitrix24/url');
-                  const { url } = await response.json();
+                  const data = await response.json().catch(() => ({}));
+                  if (!response.ok || !data?.url) {
+                    showAlert("Подключение Битрикс24 (OAuth)", data?.error || "Не удалось сформировать ссылку OAuth-авторизации.");
+                    return;
+                  }
                   
-                  const authWindow = window.open(
-                    url,
+                  window.open(
+                    data.url,
                     'oauth_popup',
                     'width=600,height=700'
                   );
@@ -282,14 +300,13 @@ export const ERPSettingsTab: React.FC<ERPSettingsTabProps> = ({
                   const handleMessage = (event: MessageEvent) => {
                     if (event.data?.type === 'OAUTH_AUTH_SUCCESS') {
                       window.removeEventListener('message', handleMessage);
-                      alert("Аккаунт Битрикс24 успешно связан!");
-                      // Optionally reload settings
+                      showAlert("Успех", "Аккаунт Битрикс24 успешно связан!");
                     }
                   };
                   window.addEventListener('message', handleMessage);
                 } catch (error) {
                   console.error('OAuth error:', error);
-                  alert('Ошибка при попытке подключения');
+                  showAlert("Ошибка", "Ошибка при попытке подключения к Битрикс24");
                 }
               }}
               className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl transition-all shadow-sm flex items-center gap-2 mb-2 w-full justify-center"

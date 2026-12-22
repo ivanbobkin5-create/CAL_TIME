@@ -41,6 +41,7 @@ import type {
 } from "./components/Calculator/detailedCuttingExcel";
 import {
   CategorySchemaModal,
+  type BuiltInCategoryFieldInfo,
   type CategoryFilterParam,
   type CategorySchemasMap,
   resolveProductCustomParamValue,
@@ -48,6 +49,193 @@ import {
 } from "./components/Products/CategorySchemaModal";
 
 let GLOBAL_SYSTEM_BRANDS: SystemBrandItem[] = [...DEFAULT_SYSTEM_BRANDS];
+
+const getLocalIsoDateStr = () => {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+};
+
+const isPromoMatchingProduct = (
+  promo: any,
+  product: any,
+  customerType?: string,
+  scopeField: "discountScopes" | "cashbackScopes" = "discountScopes",
+) => {
+  if (!promo || promo.isActive === false) return false;
+  const today = getLocalIsoDateStr();
+  if (promo.startDate && today < promo.startDate) return false;
+  if (promo.endDate && today > promo.endDate) return false;
+  if (
+    Array.isArray(promo.buyerTypes) &&
+    promo.buyerTypes.length > 0 &&
+    customerType &&
+    !promo.buyerTypes.includes(customerType)
+  ) {
+    return false;
+  }
+  const scopes: string[] = Array.isArray(promo[scopeField]) ? promo[scopeField] : [];
+  if (!scopes.includes("specific_products")) return false;
+  const targetIds: string[] = Array.isArray(promo.targetProductIds)
+    ? promo.targetProductIds.map((id: any) => String(id))
+    : [];
+  if (targetIds.length === 0) return false;
+  const prodRawIds = [product?.id, product?.parentProductId]
+    .filter((v) => v !== undefined && v !== null)
+    .map((v) => String(v));
+  const cleanProdIds = prodRawIds.map((id) => id.split("_var_")[0]);
+  return targetIds.some((tid) => {
+    const cleanTid = tid.split("_var_")[0];
+    return (
+      prodRawIds.includes(tid) ||
+      cleanProdIds.includes(tid) ||
+      cleanProdIds.includes(cleanTid)
+    );
+  });
+};
+
+const computeCatalogPromoState = (
+  product: any,
+  promotions: any[] | undefined,
+  customerType?: string,
+) => {
+  const activePromos: any[] = [];
+  let maxDiscount = 0;
+  let directDiscount = 0;
+  let markupDiscount = 0;
+  if (Array.isArray(promotions)) {
+    for (const promo of promotions) {
+      if (
+        promo.promoType === "discount" &&
+        isPromoMatchingProduct(promo, product, customerType, "discountScopes")
+      ) {
+        activePromos.push(promo);
+        const pct = Number(promo.discountPercent) || 0;
+        if (pct > 0) {
+          maxDiscount = Math.max(maxDiscount, pct);
+          if (promo.discountNeedMarkup) {
+            markupDiscount = Math.max(markupDiscount, pct);
+          } else {
+            directDiscount = Math.max(directDiscount, pct);
+          }
+        }
+      } else if (
+        promo.promoType === "cashback" &&
+        isPromoMatchingProduct(promo, product, customerType, "cashbackScopes")
+      ) {
+        activePromos.push(promo);
+      }
+    }
+  }
+  return { activePromos, maxDiscount, directDiscount, markupDiscount };
+};
+
+const COMMON_PRODUCT_CARD_FIELDS: BuiltInCategoryFieldInfo[] = [
+  { label: "Название", typeLabel: "Текст" },
+  { label: "Артикул", typeLabel: "Текст" },
+  { label: "Цвет / Декор", typeLabel: "Текст" },
+  { label: "Закупочная цена", typeLabel: "Число (₽)" },
+  { label: "Ед. изм.", typeLabel: "Список" },
+  { label: "НДС", typeLabel: "Список" },
+];
+
+const BUILT_IN_CATEGORY_FIELDS_MAP: Record<string, BuiltInCategoryFieldInfo[]> = {
+  "Столешницы и стеновые": [
+    { label: "Группа (Столешница / Стеновая панель)", typeLabel: "Список", isFilter: true },
+    { label: "Тип (ЛДСП / МДФ / Компакт-ламинат)", typeLabel: "Список", isFilter: true },
+    { label: "Производитель (Бренд)", typeLabel: "Список (Скиф, EGGER, Slotex)", isFilter: true },
+    { label: "Длина", typeLabel: "Список (мм)", isFilter: true },
+    { label: "Глубина", typeLabel: "Список (мм)", isFilter: true },
+    { label: "Толщина", typeLabel: "Список (мм)", isFilter: true },
+    { label: "Завал", typeLabel: "Список (R3, R5, R9)", isFilter: true },
+  ],
+  "Крепежные элементы и цоколь": [
+    { label: "Группа товара", typeLabel: "Список (Навесы, Цоколь, Крепеж)", isFilter: true },
+    { label: "Бренд", typeLabel: "Список", isFilter: true },
+    { label: "Максимальная нагрузка", typeLabel: "Число (кг)", isFilter: true },
+    { label: "Назначение", typeLabel: "Список", isFilter: true },
+    { label: "Высота цоколя", typeLabel: "Список (100, 120, 150 мм)", isFilter: true },
+    { label: "Материал цоколя", typeLabel: "Список (Пластик, Алюминий)", isFilter: true },
+    { label: "Цвет цоколя", typeLabel: "Текст / Список", isFilter: true },
+  ],
+  "Ручки и крючки": [
+    { label: "Ручка / Крючок", typeLabel: "Переключатель", isFilter: true },
+    { label: "Тип ручки / крючка", typeLabel: "Список", isFilter: true },
+    { label: "Длина / Размер", typeLabel: "Текст (мм)", isFilter: true },
+    { label: "Цвет", typeLabel: "Текст", isFilter: true },
+    { label: "Материал", typeLabel: "Текст", isFilter: true },
+    { label: "Бренд (Производитель)", typeLabel: "Список", isFilter: true },
+  ],
+  "Мойки и аксессуары": [
+    { label: "Группа товара", typeLabel: "Мойки / Смесители / Фильтры / Дозаторы / Аксессуары", isFilter: true },
+    { label: "Цвет / Декор", typeLabel: "Текст", isFilter: true },
+    { label: "Бренд", typeLabel: "Список", isFilter: true },
+    { label: "Материал", typeLabel: "Список", isFilter: true },
+    { label: "Тип монтажа", typeLabel: "Список (Накладной / Подстольный)", isFilter: true },
+    { label: "Ширина модуля", typeLabel: "Список (мм)", isFilter: true },
+    { label: "Форма", typeLabel: "Список", isFilter: true },
+    { label: "Наличие крыла", typeLabel: "Список (Да / Нет)", isFilter: true },
+    { label: "Расположение крыла", typeLabel: "Список", isFilter: true },
+    { label: "Количество чаш", typeLabel: "Список (1 / 2)", isFilter: true },
+    { label: "Подключение фильтра", typeLabel: "Список (Да / Нет)", isFilter: true },
+  ],
+  "Петли": [
+    { label: "Производитель", typeLabel: "Список (Hettich, Blum, GTV и др.)", isFilter: true },
+    { label: "Тип петли", typeLabel: "Список (Накладная / Полунакладная / Вкладная)", isFilter: true },
+    { label: "Амортизация", typeLabel: "Список (С доводчиком / Без доводчика / Без пружины)", isFilter: true },
+  ],
+  "Системы выдвижения": [
+    { label: "Подкатегория", typeLabel: "Список", isFilter: true },
+    { label: "Производитель", typeLabel: "Список", isFilter: true },
+    { label: "Тип направляющих", typeLabel: "Список", isFilter: true },
+    { label: "Тип выдвижения", typeLabel: "Список (Полное / Неполное)" },
+    { label: "Глубина", typeLabel: "Список (мм)", isFilter: true },
+    { label: "Высота (мм) / Тип ящика", typeLabel: "Список" },
+  ],
+  "Выдвижные корзины": [
+    { label: "Бренд", typeLabel: "Список", isFilter: true },
+    { label: "Направляющие", typeLabel: "Список", isFilter: true },
+    { label: "Тип корзины", typeLabel: "Список", isFilter: true },
+    { label: "Цвет", typeLabel: "Список", isFilter: true },
+    { label: "Ширина", typeLabel: "Список (мм)", isFilter: true },
+  ],
+  "Посудосушители": [
+    { label: "Ширина", typeLabel: "Список (мм)", isFilter: true },
+    { label: "База размещения", typeLabel: "Список (Нижняя / Верхняя база)", isFilter: true },
+    { label: "Бренд", typeLabel: "Список", isFilter: true },
+  ],
+  "Подъёмные механизмы": [],
+  "Освещение": [
+    { label: "Тип освещения", typeLabel: "Список (Блоки питания, Профили, Ленты, Кнопки)", isFilter: true },
+  ],
+  "Оснащение шкафов": [
+    { label: "Группа товара", typeLabel: "Список", isFilter: true },
+    { label: "Применение", typeLabel: "Список", isFilter: true },
+    { label: "Бренд", typeLabel: "Список", isFilter: true },
+    { label: "Цвет / Декор", typeLabel: "Текст", isFilter: true },
+  ],
+  "Кухонные модули": [
+    { label: "Угловой модуль", typeLabel: "Чекбокс" },
+    { label: "Группа модуля", typeLabel: "Список (Нижние, Верхние, Антресоли, Пеналы)", isFilter: true },
+    { label: "Тип конструкции", typeLabel: "Список", isFilter: true },
+    { label: "Высота", typeLabel: "Список (мм)", isFilter: true },
+    { label: "Глубина", typeLabel: "Список (мм)", isFilter: true },
+    { label: "Ширина модуля", typeLabel: "Текст (мм)", isFilter: true },
+    { label: "Материал / Кромка", typeLabel: "Текст" },
+    { label: "Фурнитура и стандартная комплектация", typeLabel: "Конструктор" },
+  ],
+  "Сопутствующие товары": [],
+  "Мебельные ноги и опоры": [],
+};
+
+const getBuiltInCategoryFields = (categoryName: string | null): BuiltInCategoryFieldInfo[] => {
+  if (!categoryName) return [];
+  const trimmed = categoryName.trim();
+  const specific = BUILT_IN_CATEGORY_FIELDS_MAP[trimmed] || [];
+  return [...COMMON_PRODUCT_CARD_FIELDS, ...specific];
+};
 
 const switchLayout = (text: string) => {
   if (!text) return ["", "", ""];
@@ -8296,7 +8484,7 @@ const CalculatorView = ({
   filteredFacadeDecors: { brand: string; name: string }[];
   edgeDecor: Record<string, string>;
   edgeToEdge: Record<string, boolean>;
-  toggleEdgeToEdge: (key: string) => void;
+  toggleEdgeToEdge: (key: string, defaultOn?: boolean) => void;
   expandedResults: Set<string>;
   toggleExpanded: (key: string) => void;
   sheetConfigs: Record<string, SheetConfig>;
@@ -11203,7 +11391,9 @@ const CalculatorView = ({
                                 const totalEdge = clusterKeys.reduce((sum, ck) => {
                                   const cItem = results[ck];
                                   if (!cItem) return sum;
-                                  return sum + (edgeToEdge[ck] || cItem.type === "Фасад" ? (cItem.details.reduce((s: any, d: any) => s + (d.width + d.height) * 2, 0) / 1000) : cItem.edgeLength);
+                                  const isSheetFacade = cItem.type === "Фасад" && (facadeType[ck] || "sheet") === "sheet";
+                                  const isAllAround = isSheetFacade ? edgeToEdge[ck] !== false : Boolean(edgeToEdge[ck]);
+                                  return sum + (isAllAround ? (cItem.details.reduce((s: any, d: any) => s + (d.width + d.height) * 2, 0) / 1000) : cItem.edgeLength);
                                 }, 0);
                                 return totalEdge.toFixed(2);
                               })()} м`}
@@ -11211,9 +11401,13 @@ const CalculatorView = ({
                         </div>
                       </div>
                       <div className="flex gap-2">
-                        {item.type !== "ХДФ" && item.type !== "ДВП" && item.type !== "Фасад" && (
+                        {item.type !== "ХДФ" &&
+                          item.type !== "ДВП" &&
+                          (item.type !== "Фасад" ||
+                            (facadeType[key] || "sheet") === "sheet") && (
                           <div className="flex gap-2">
-                            <button
+                            {item.type !== "Фасад" && (
+                              <button
                                 onClick={() => toggleSpareSheet(key)}
                                 className={cn(
                                     "px-3 py-1.5 rounded-lg text-sm font-medium transition-all flex items-center gap-1",
@@ -11224,14 +11418,15 @@ const CalculatorView = ({
                                       ? "animate-pulse"
                                       : ""
                                 )}
-                            >
-                                <Plus className="w-4 h-4" /> Запасной лист
-                            </button>
+                              >
+                                  <Plus className="w-4 h-4" /> Запасной лист
+                              </button>
+                            )}
                             <button
-                              onClick={() => toggleEdgeToEdge(key)}
+                              onClick={() => toggleEdgeToEdge(key, item.type === "Фасад")}
                               className={cn(
-                                "px-3 py-1.5 rounded-lg text-sm font-medium transition-all",
-                                edgeToEdge[key]
+                                "px-3 py-1.5 rounded-lg text-sm font-medium transition-all cursor-pointer",
+                                (item.type === "Фасад" ? edgeToEdge[key] !== false : Boolean(edgeToEdge[key]))
                                   ? "bg-green-600 text-white shadow-md shadow-green-100"
                                   : "bg-gray-100 text-gray-600 hover:bg-gray-200",
                               )}
@@ -11554,14 +11749,16 @@ const CalculatorView = ({
                                         0.85;
 
                                       // Determine rendered edges based on orientation
+                                      const isSheetFacadeMap = item.type === "Фасад" && (facadeType[key] || "sheet") === "sheet";
+                                      const effectiveEdgeAllAround = isSheetFacadeMap ? edgeToEdge[key] !== false : Boolean(edgeToEdge[key]);
                                       let eTop =
-                                        (d.rotated ? d.edgeSides?.left : d.edgeSides?.top) || edgeToEdge[key];
+                                        (d.rotated ? d.edgeSides?.left : d.edgeSides?.top) || effectiveEdgeAllAround;
                                       let eBottom =
-                                        (d.rotated ? d.edgeSides?.right : d.edgeSides?.bottom) || edgeToEdge[key];
+                                        (d.rotated ? d.edgeSides?.right : d.edgeSides?.bottom) || effectiveEdgeAllAround;
                                       let eLeft =
-                                        (d.rotated ? d.edgeSides?.bottom : d.edgeSides?.left) || edgeToEdge[key];
+                                        (d.rotated ? d.edgeSides?.bottom : d.edgeSides?.left) || effectiveEdgeAllAround;
                                       let eRight =
-                                        (d.rotated ? d.edgeSides?.top : d.edgeSides?.right) || edgeToEdge[key];
+                                        (d.rotated ? d.edgeSides?.top : d.edgeSides?.right) || effectiveEdgeAllAround;
 
                                       return (
                                         <div
@@ -14723,7 +14920,7 @@ const SummaryView = ({
             let remainingGlueRemoval = regularEdgeLengthToRemove;
             cItem.details.forEach((d: any) => {
               let partLen = 0;
-              if (edgeToEdge[ck] || isFacade) {
+              if (isFacade ? edgeToEdge[ck] !== false : Boolean(edgeToEdge[ck])) {
                 partLen = ((d.width + d.height) * 2) / 1000;
               } else {
                 const s = d.edgeSides || {
@@ -15743,10 +15940,13 @@ const SummaryView = ({
   };
 
   const eligiblePromotions = (promotions || []).filter(promo => {
-    if (promo.isActive === false) return false;
-    const today = new Date().toISOString().split('T')[0];
-    if (today < promo.startDate || today > promo.endDate) return false;
-    if (!promo.buyerTypes.includes(customerType)) return false;
+    if (!promo || promo.isActive === false) return false;
+    const today = getLocalIsoDateStr();
+    if (promo.startDate && today < promo.startDate) return false;
+    if (promo.endDate && today > promo.endDate) return false;
+    if (Array.isArray(promo.buyerTypes) && promo.buyerTypes.length > 0 && customerType && !promo.buyerTypes.includes(customerType)) {
+      return false;
+    }
     return true;
   });
 
@@ -15814,9 +16014,12 @@ const SummaryView = ({
       summaryRows.forEach(row => {
         const cat = getRowCategory(row);
         let applies = promo.discountScopes?.includes("all_project") || promo.discountScopes?.includes(cat);
-        if (promo.discountScopes?.includes("specific_products") && row.type === 'product' && row.productId) {
-           const cleanRowProdId = String(row.productId).split('_var_')[0];
-           if (promo.targetProductIds?.includes(cleanRowProdId)) {
+        const rowProdId = row.productId || row.id || row.key || row.rawProduct?.id;
+        if (promo.discountScopes?.includes("specific_products") && (row.type === 'product' || row.isProductPricingRow) && !row.isCustomOrderItem && rowProdId) {
+           const rawIdStr = String(rowProdId);
+           const cleanRowProdId = rawIdStr.split('_var_')[0];
+           const targetIdsStr = (promo.targetProductIds || []).map((id: any) => String(id));
+           if (targetIdsStr.some((tid: string) => tid === rawIdStr || tid === cleanRowProdId || tid.split('_var_')[0] === cleanRowProdId)) {
               applies = true;
            }
         }
@@ -15840,9 +16043,12 @@ const SummaryView = ({
       summaryRows.forEach(row => {
         const cat = getRowCategory(row);
         let applies = promo.cashbackScopes?.includes("all_project") || promo.cashbackScopes?.includes(cat);
-        if (promo.cashbackScopes?.includes("specific_products") && row.type === 'product' && row.productId) {
-           const cleanRowProdId = String(row.productId).split('_var_')[0];
-           if (promo.targetProductIds?.includes(cleanRowProdId)) {
+        const rowProdId = row.productId || row.id || row.key || row.rawProduct?.id;
+        if (promo.cashbackScopes?.includes("specific_products") && (row.type === 'product' || row.isProductPricingRow) && !row.isCustomOrderItem && rowProdId) {
+           const rawIdStr = String(rowProdId);
+           const cleanRowProdId = rawIdStr.split('_var_')[0];
+           const targetIdsStr = (promo.targetProductIds || []).map((id: any) => String(id));
+           if (targetIdsStr.some((tid: string) => tid === rawIdStr || tid === cleanRowProdId || tid.split('_var_')[0] === cleanRowProdId)) {
               applies = true;
            }
         }
@@ -16131,7 +16337,7 @@ const SummaryView = ({
     }
   }, [finalTotal, stringifiedRows]);
 
-  if (!results && addedProducts.length === 0 && addedServices.length === 0) {
+  if (!results && addedProducts.length === 0 && addedServices.length === 0 && customOrderItems.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center h-64 text-gray-400 gap-3">
         <Calculator className="w-12 h-12 mb-1" />
@@ -17533,7 +17739,7 @@ const SummaryView = ({
                             </span>
                           )}
                         </div>
-                      ) : row.type === "material" ? (
+                      ) : row.type === "material" && !row.isCustomOrderItem ? (
                         <div className="flex flex-col items-end gap-1">
                           <div className="flex items-center justify-end gap-2 group/price-warn relative">
                             <input
@@ -17615,48 +17821,50 @@ const SummaryView = ({
                         <span className="text-[11px] font-bold text-indigo-600">
                           Учтено в ЛДСП
                         </span>
-                      ) : Math.round(row.displayTotal ?? row.total) !== Math.round(row.netPaid ?? row.total) ? (
-                        <div className="flex flex-col items-end">
-                          <span className="text-xs line-through text-gray-400 font-normal">{Math.round(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
-                          <span className="text-sm font-extrabold text-indigo-600">{Math.round(row.netPaid ?? row.total).toLocaleString()} ₽</span>
-                          {row.promoApplied && (
-                            <span className="text-[9px] text-white bg-indigo-600 px-1.5 py-0.5 rounded font-black uppercase tracking-wider mt-1">{row.promoApplied}</span>
-                          )}
-                        </div>
                       ) : (
-                        <span
-                          className={cn(
-                            row.type === "edge" && "text-sm font-medium text-gray-600",
-                          )}
-                        >
-                          {row.isStandardEquipment ? (
-                            <span className="text-xs text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded font-extrabold uppercase tracking-wide">Входит</span>
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {Math.round(row.displayTotal ?? row.total) !== Math.round(row.netPaid ?? row.total) ? (
+                            <div className="flex flex-col items-end">
+                              <span className="text-xs line-through text-gray-400 font-normal">{Math.round(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
+                              <span className="text-sm font-extrabold text-indigo-600">{Math.round(row.netPaid ?? row.total).toLocaleString()} ₽</span>
+                              {row.promoApplied && (
+                                <span className="text-[9px] text-white bg-indigo-600 px-1.5 py-0.5 rounded font-black uppercase tracking-wider mt-1">{row.promoApplied}</span>
+                              )}
+                            </div>
                           ) : (
-                            <span className="inline-flex items-center justify-end gap-1.5">
-                              <span>{`${(row.total ?? 0).toLocaleString()} ₽`}</span>
-                              {row.isCustomOrderItem && row.customOrderItemRaw && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditCustomOrderModal(row.customOrderItemRaw)}
-                                    className="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer"
-                                    title="Редактировать заказную позицию (в т.ч. закупочную цену)"
-                                  >
-                                    <Edit2 className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteCustomOrderItem(row.customOrderItemId)}
-                                    className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
-                                    title="Удалить заказную позицию"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </>
+                            <span
+                              className={cn(
+                                row.type === "edge" && "text-sm font-medium text-gray-600",
+                              )}
+                            >
+                              {row.isStandardEquipment ? (
+                                <span className="text-xs text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded font-extrabold uppercase tracking-wide">Входит</span>
+                              ) : (
+                                `${(row.total ?? 0).toLocaleString()} ₽`
                               )}
                             </span>
                           )}
-                        </span>
+                          {row.isCustomOrderItem && row.customOrderItemRaw && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditCustomOrderModal(row.customOrderItemRaw)}
+                                className="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer"
+                                title="Редактировать заказную позицию (в т.ч. закупочную цену)"
+                              >
+                                <Edit2 className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCustomOrderItem(row.customOrderItemId)}
+                                className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                title="Удалить заказную позицию"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       )}
                     </td>
                   </tr>
@@ -17925,39 +18133,39 @@ const SummaryView = ({
                           {(row.price ?? 0).toLocaleString()} ₽
                         </td>
                         <td className="px-3 sm:px-4 py-2 text-right font-bold text-gray-900 whitespace-nowrap">
-                          {Math.round(row.displayTotal ?? row.total) !== Math.round(row.netPaid ?? row.total) ? (
-                            <div className="flex flex-col items-end">
-                              <span className="text-xs line-through text-gray-400 font-normal">{Math.round(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
-                              <span className="text-sm font-extrabold text-indigo-600">{Math.round(row.netPaid ?? row.total).toLocaleString()} ₽</span>
-                              {row.promoApplied && (
-                                <span className="text-[9px] text-white bg-indigo-600 px-1.5 py-0.5 rounded font-black uppercase tracking-wider mt-1">{row.promoApplied}</span>
-                              )}
-                            </div>
-                          ) : (
-                            <span className="inline-flex items-center justify-end gap-1.5">
+                          <div className="inline-flex items-center justify-end gap-1.5">
+                            {Math.round(row.displayTotal ?? row.total) !== Math.round(row.netPaid ?? row.total) ? (
+                              <div className="flex flex-col items-end">
+                                <span className="text-xs line-through text-gray-400 font-normal">{Math.round(row.displayTotal ?? row.total).toLocaleString()} ₽</span>
+                                <span className="text-sm font-extrabold text-indigo-600">{Math.round(row.netPaid ?? row.total).toLocaleString()} ₽</span>
+                                {row.promoApplied && (
+                                  <span className="text-[9px] text-white bg-indigo-600 px-1.5 py-0.5 rounded font-black uppercase tracking-wider mt-1">{row.promoApplied}</span>
+                                )}
+                              </div>
+                            ) : (
                               <span>{`${(row.total ?? 0).toLocaleString()} ₽`}</span>
-                              {row.isCustomOrderItem && row.customOrderItemRaw && (
-                                <>
-                                  <button
-                                    type="button"
-                                    onClick={() => openEditCustomOrderModal(row.customOrderItemRaw)}
-                                    className="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer"
-                                    title="Редактировать заказную позицию (в т.ч. закупочную цену)"
-                                  >
-                                    <Edit2 className="w-3.5 h-3.5" />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => handleDeleteCustomOrderItem(row.customOrderItemId)}
-                                    className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
-                                    title="Удалить заказную позицию"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </>
-                              )}
-                            </span>
-                          )}
+                            )}
+                            {row.isCustomOrderItem && row.customOrderItemRaw && (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => openEditCustomOrderModal(row.customOrderItemRaw)}
+                                  className="p-1 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded transition-colors cursor-pointer"
+                                  title="Редактировать заказную позицию (в т.ч. закупочную цену)"
+                                >
+                                  <Edit2 className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteCustomOrderItem(row.customOrderItemId)}
+                                  className="p-1 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded transition-colors cursor-pointer"
+                                  title="Удалить заказную позицию"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </>
+                            )}
+                          </div>
                         </td>
                       </tr>
                       {row.rawProduct?.category === "Кухонные гарнитуры" && expandedKitchens[row.key || String(row.id)] && (
@@ -18312,38 +18520,105 @@ const SummaryView = ({
       </div>
 
       {/* Заказные позиции (сторонние поставщики) */}
-      <div className="bg-white rounded-2xl border border-indigo-100 shadow-sm p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="space-y-0.5">
-          <div className="flex items-center gap-2 font-bold text-gray-900 text-sm">
-            <Layers className="w-4 h-4 text-indigo-600" />
-            <span>Заказные позиции</span>
-            {customOrderItems.length > 0 && (
-              <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
-                {customOrderItems.length}
-              </span>
-            )}
+      <div className="bg-white rounded-2xl border border-indigo-100 shadow-sm p-4 sm:p-5 space-y-3">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="flex items-center gap-2 font-bold text-gray-900 text-sm">
+              <Layers className="w-4 h-4 text-indigo-600" />
+              <span>Заказные позиции</span>
+              {customOrderItems.length > 0 && (
+                <span className="text-[10px] font-extrabold px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700">
+                  {customOrderItems.length}
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-gray-500">
+              {customOrderCategories.length > 0
+                ? "Добавляйте позиции от сторонних поставщиков (закупочная цена видна только в окне редактирования)."
+                : "Сначала создайте категории заказных позиций в разделе «Настройки» → «Товары»."}
+            </p>
           </div>
-          <p className="text-xs text-gray-500">
-            {customOrderCategories.length > 0
-              ? "Добавляйте позиции от сторонних поставщиков (закупочная цена видна только в окне редактирования)."
-              : "Сначала создайте категории заказных позиций в разделе «Настройки» → «Товары»."}
-          </p>
+          {setCustomOrderItems && (
+            <button
+              type="button"
+              disabled={customOrderCategories.length === 0}
+              onClick={openAddCustomOrderModal}
+              className={cn(
+                "inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all shrink-0",
+                customOrderCategories.length > 0
+                  ? "bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm cursor-pointer"
+                  : "bg-gray-100 text-gray-400 cursor-not-allowed",
+              )}
+            >
+              <Plus className="w-4 h-4" />
+              Добавить заказную позицию
+            </button>
+          )}
         </div>
-        {setCustomOrderItems && (
-          <button
-            type="button"
-            disabled={customOrderCategories.length === 0}
-            onClick={openAddCustomOrderModal}
-            className={cn(
-              "inline-flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all shrink-0",
-              customOrderCategories.length > 0
-                ? "bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm cursor-pointer"
-                : "bg-gray-100 text-gray-400 cursor-not-allowed",
-            )}
-          >
-            <Plus className="w-4 h-4" />
-            Добавить заказную позицию
-          </button>
+
+        {customOrderItems.length > 0 && (
+          <div className="pt-2 border-t border-indigo-50 divide-y divide-gray-100">
+            {customOrderItems.map((coi) => {
+              const catName =
+                customOrderCategories.find((c) => c.id === coi.categoryId)?.name ||
+                coi.categoryName ||
+                "Заказная позиция";
+              const coeff = resolveCustomCategoryCoeff(coi.categoryId, catName);
+              const saleUnit = Math.round((coi.purchasePrice || 0) * coeff);
+              const lineTotal = Math.round(saleUnit * (Number(coi.quantity) || 1));
+              return (
+                <div
+                  key={coi.id}
+                  className="py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0 flex-1 flex items-center gap-2 flex-wrap">
+                    <span className="font-bold text-gray-900 truncate">{coi.name}</span>
+                    <span className="px-2 py-0.5 rounded-md bg-gray-100 text-gray-600 text-[10px] font-semibold">
+                      {catName}
+                    </span>
+                    <span
+                      className={cn(
+                        "px-2 py-0.5 rounded-md text-[10px] font-bold",
+                        coi.includeInProduct
+                          ? "bg-blue-50 text-blue-700 border border-blue-100"
+                          : "bg-emerald-50 text-emerald-700 border border-emerald-100",
+                      )}
+                    >
+                      {coi.includeInProduct ? "Входит в состав изделия" : "В списке товаров"}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-gray-500 font-medium">
+                      {coi.quantity || 1} {coi.unit || "шт"}
+                    </span>
+                    <span className="font-bold text-gray-900 min-w-[70px] text-right">
+                      {lineTotal.toLocaleString("ru-RU")} ₽
+                    </span>
+                    {setCustomOrderItems && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => openEditCustomOrderModal(coi)}
+                          className="p-1.5 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors cursor-pointer"
+                          title="Редактировать заказную позицию"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteCustomOrderItem(coi.id)}
+                          className="p-1.5 text-gray-400 hover:text-red-600 hover:bg-red-50 rounded-lg transition-colors cursor-pointer"
+                          title="Удалить заказную позицию"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         )}
       </div>
 
@@ -18715,24 +18990,42 @@ const SummaryView = ({
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-3 border-t border-gray-100">
-              <button
-                type="button"
-                onClick={() => {
-                  setCustomOrderModalOpen(false);
-                  setEditingCustomOrderItem(null);
-                }}
-                className="px-4 py-2 rounded-xl border border-gray-200 text-gray-600 hover:bg-gray-50 text-xs font-bold cursor-pointer"
-              >
-                Отмена
-              </button>
-              <button
-                type="button"
-                onClick={handleSaveCustomOrderItemModal}
-                className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer shadow-sm"
-              >
-                {editingCustomOrderItem.id ? "Сохранить изменения" : "Добавить в расчёт"}
-              </button>
+            <div className="flex items-center justify-between gap-2 pt-3 border-t border-gray-100">
+              <div>
+                {editingCustomOrderItem.id && setCustomOrderItems && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      handleDeleteCustomOrderItem(editingCustomOrderItem.id!);
+                      setCustomOrderModalOpen(false);
+                      setEditingCustomOrderItem(null);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-rose-200 bg-rose-50 text-rose-600 hover:bg-rose-100 text-xs font-bold cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Удалить
+                  </button>
+                )}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCustomOrderModalOpen(false);
+                    setEditingCustomOrderItem(null);
+                  }}
+                  className="px-4 py-2 rounded-xl border border-gray-200 text-gray-600 hover:bg-gray-50 text-xs font-bold cursor-pointer"
+                >
+                  Отмена
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveCustomOrderItemModal}
+                  className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold cursor-pointer shadow-sm"
+                >
+                  {editingCustomOrderItem.id ? "Сохранить изменения" : "Добавить в расчёт"}
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -27550,20 +27843,20 @@ const ServiceSectionView = ({
                       <h5 className="text-xs font-black uppercase tracking-wider text-indigo-900/80 bg-indigo-50/60 px-3 py-1.5 rounded-lg inline-block">
                         {cat.name}
                       </h5>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="space-y-2">
                         {cat.services.map((svc: any) => {
                           const currentQty = data.extraAssemblyQuantities?.[svc.id] || 0;
                           return (
                             <div
                               key={svc.id}
                               className={cn(
-                                "p-3.5 rounded-2xl border transition-all flex items-center justify-between gap-3",
+                                "px-4 py-2.5 rounded-2xl border transition-all flex items-center justify-between gap-3",
                                 currentQty > 0 ? "bg-indigo-50/40 border-indigo-200 shadow-xs" : "bg-gray-50/40 border-gray-100 hover:border-gray-200"
                               )}
                             >
-                              <div className="min-w-0 flex-1">
-                                <span className="text-xs font-bold text-gray-800 block truncate">{svc.name}</span>
-                                <span className="text-[11px] text-gray-400 font-medium">
+                              <div className="min-w-0 flex-1 flex items-center gap-3">
+                                <span className="text-xs font-bold text-gray-800 truncate">{svc.name}</span>
+                                <span className="text-[11px] text-gray-400 font-medium whitespace-nowrap shrink-0">
                                   {(svc.price || 0).toLocaleString()} ₽ / {svc.unit || 'шт'}
                                 </span>
                               </div>
@@ -27624,7 +27917,7 @@ const ServiceSectionView = ({
                                     +
                                   </button>
                                 </div>
-                                <span className="text-xs font-bold text-gray-700 min-w-[55px] text-right font-sans">
+                                <span className="text-xs font-bold text-gray-700 min-w-[65px] text-right font-sans whitespace-nowrap">
                                   {(currentQty * (svc.price || 0)).toLocaleString()} ₽
                                 </span>
                               </div>
@@ -28508,15 +28801,10 @@ const ReadyMadeProductsView = ({
       if (catLower.includes("модул") || catLower.includes("фурнитур") || catLower.includes("столешниц") || catLower.includes("освещен") || catLower.includes("кромоч")) {
         return false;
       }
-      let isPromoProduct = false;
-      if (promotions && Array.isArray(promotions)) {
-        const cleanPId = String(p.id || p.parentProductId).split('_var_')[0];
-        for (const promo of promotions) {
-          if (promo.isActive === false) continue;
-          if (promo.promoType === 'discount' && promo.discountScopes?.includes('specific_products') && promo.targetProductIds?.includes(cleanPId)) isPromoProduct = true;
-          if (promo.promoType === 'cashback' && promo.cashbackScopes?.includes('specific_products') && promo.targetProductIds?.includes(cleanPId)) isPromoProduct = true;
-        }
-      }
+      const isPromoProduct = Array.isArray(promotions) && promotions.some((promo: any) =>
+        isPromoMatchingProduct(promo, p, customerType, "discountScopes") ||
+        isPromoMatchingProduct(promo, p, customerType, "cashbackScopes")
+      );
 
       const matchesCategory = readyMadeCats.some((c: string) => catLower.includes(c.toLowerCase()) || c.toLowerCase().includes(catLower)) || (catLower.includes("кух") && !catLower.includes("модул")) || catLower.includes("кухон");
       if (!matchesCategory) return false;
@@ -28561,7 +28849,7 @@ const ReadyMadeProductsView = ({
 
       return true;
     });
-  }, [catalogProducts, readyMadeCats, selectedCategory, searchQuery, kitchenTypeFilter, kitchenStyleFilter, kitchenMinPriceFilter, kitchenMaxPriceFilter, hiddenProductIds, showHiddenOnly, filterOwnCatalog, filterProductionCatalog]);
+  }, [catalogProducts, readyMadeCats, selectedCategory, searchQuery, kitchenTypeFilter, kitchenStyleFilter, kitchenMinPriceFilter, kitchenMaxPriceFilter, hiddenProductIds, showHiddenOnly, filterOwnCatalog, filterProductionCatalog, promotions, customerType]);
 
   return (
     <>
@@ -28729,23 +29017,13 @@ const ReadyMadeProductsView = ({
             const basePrice = product.purchasePrice || product.price || 0;
             const originalFinalPrice = Math.round(basePrice * coeff);
 
-            let activePromos: any[] = [];
-            let maxDiscount = 0;
-            if (promotions && Array.isArray(promotions)) {
-              const cleanProdId = String(product.id || product.parentProductId).split('_var_')[0];
-              for (const promo of promotions) {
-                if (promo.isActive === false) continue;
-                if (promo.promoType === 'discount' && promo.discountScopes?.includes('specific_products') && promo.targetProductIds?.includes(cleanProdId)) {
-                  activePromos.push(promo);
-                  maxDiscount = Math.max(maxDiscount, promo.discountPercent || 0);
-                }
-                if (promo.promoType === 'cashback' && promo.cashbackScopes?.includes('specific_products') && promo.targetProductIds?.includes(cleanProdId)) {
-                  activePromos.push(promo);
-                }
-              }
-            }
-
-            const finalPrice = maxDiscount > 0 ? Math.round(originalFinalPrice * (1 - maxDiscount / 100)) : originalFinalPrice;
+            const { activePromos, maxDiscount, directDiscount, markupDiscount } = computeCatalogPromoState(
+              product,
+              promotions,
+              customerType,
+            );
+            const strikeOriginalPrice = markupDiscount > 0 ? Math.round(originalFinalPrice * (1 + markupDiscount / 100)) : originalFinalPrice;
+            const finalPrice = directDiscount > 0 ? Math.round(originalFinalPrice * (1 - directDiscount / 100)) : originalFinalPrice;
             const qty = quantities[product.id] || 1;
 
             return (
@@ -28973,7 +29251,7 @@ const ReadyMadeProductsView = ({
                       <span className="text-xs text-gray-400 font-semibold uppercase tracking-wider">Цена</span>
                       {(() => {
                         const vatDetails = calculateVatDetails(finalPrice, product.vatRate ?? product.vat, product.includeVat);
-                        const origVatDetails = calculateVatDetails(originalFinalPrice, product.vatRate ?? product.vat, product.includeVat);
+                        const origVatDetails = calculateVatDetails(strikeOriginalPrice, product.vatRate ?? product.vat, product.includeVat);
                         return (
                           <div className="text-right flex flex-col items-end">
                             {maxDiscount > 0 && (
@@ -32095,15 +32373,10 @@ const ProductsView = ({
         (p.variations && Array.isArray(p.variations) && p.variations.some((v: any) => checkMatch(v.name) || checkMatch(v.article))) ||
         (p.customParams && typeof p.customParams === "object" && Object.values(p.customParams).some((val: any) => checkMatch(String(val || ""))));
       
-      let isPromo = false;
-      if (promotions && Array.isArray(promotions)) {
-        const cleanPId = String(p.id || p.parentProductId).split('_var_')[0];
-        for (const promo of promotions) {
-          if (promo.isActive === false) continue;
-          if (promo.promoType === 'discount' && promo.discountScopes?.includes('specific_products') && promo.targetProductIds?.includes(cleanPId)) isPromo = true;
-          if (promo.promoType === 'cashback' && promo.cashbackScopes?.includes('specific_products') && promo.targetProductIds?.includes(cleanPId)) isPromo = true;
-        }
-      }
+      const isPromo = Array.isArray(promotions) && promotions.some((promo: any) =>
+        isPromoMatchingProduct(promo, p, customerType, "discountScopes") ||
+        isPromoMatchingProduct(promo, p, customerType, "cashbackScopes")
+      );
 
       const matchesCategory =
         !selectedCategory || 
@@ -32644,6 +32917,8 @@ const ProductsView = ({
     filterProductionCatalog,
     customParamFilters,
     categorySchemas,
+    promotions,
+    customerType,
   ]);
 
   const handleProductsInCatalog = useMemo(() => {
@@ -33024,14 +33299,18 @@ const ProductsView = ({
           Все категории
         </button>
         {(() => {
-          let hasPromos = false;
-          if (promotions && Array.isArray(promotions)) {
-            for (const promo of promotions) {
-              if (promo.isActive === false) continue;
-              if (promo.promoType === 'discount' && promo.discountScopes?.includes('specific_products') && promo.targetProductIds?.length > 0) hasPromos = true;
-              if (promo.promoType === 'cashback' && promo.cashbackScopes?.includes('specific_products') && promo.targetProductIds?.length > 0) hasPromos = true;
+          const today = getLocalIsoDateStr();
+          const hasPromos = Array.isArray(promotions) && promotions.some((promo: any) => {
+            if (!promo || promo.isActive === false) return false;
+            if (promo.startDate && today < promo.startDate) return false;
+            if (promo.endDate && today > promo.endDate) return false;
+            if (Array.isArray(promo.buyerTypes) && promo.buyerTypes.length > 0 && customerType && !promo.buyerTypes.includes(customerType)) {
+              return false;
             }
-          }
+            const hasDisc = promo.promoType === 'discount' && promo.discountScopes?.includes('specific_products') && promo.targetProductIds?.length > 0;
+            const hasCash = promo.promoType === 'cashback' && promo.cashbackScopes?.includes('specific_products') && promo.targetProductIds?.length > 0;
+            return hasDisc || hasCash;
+          });
           if (!hasPromos) return null;
           return (
             <button
@@ -40368,21 +40647,11 @@ const ProductsView = ({
               imagesList.push(product.image);
             }
             
-            let activePromos: any[] = [];
-            let maxDiscount = 0;
-            if (promotions && Array.isArray(promotions)) {
-              const cleanProdId = String(product.id || product.parentProductId).split('_var_')[0];
-              for (const promo of promotions) {
-                if (promo.isActive === false) continue;
-                if (promo.promoType === 'discount' && promo.discountScopes?.includes('specific_products') && promo.targetProductIds?.includes(cleanProdId)) {
-                  activePromos.push(promo);
-                  maxDiscount = Math.max(maxDiscount, promo.discountPercent || 0);
-                }
-                if (promo.promoType === 'cashback' && promo.cashbackScopes?.includes('specific_products') && promo.targetProductIds?.includes(cleanProdId)) {
-                  activePromos.push(promo);
-                }
-              }
-            }
+            const { activePromos, maxDiscount, directDiscount, markupDiscount } = computeCatalogPromoState(
+              product,
+              promotions,
+              customerType,
+            );
 
             const activeIdx = (activeHoverImage && activeHoverImage.productId === product.id && activeHoverImage.index < imagesList.length) 
               ? activeHoverImage.index 
@@ -40979,9 +41248,10 @@ const ProductsView = ({
                             }
                           }
                           const originalDisplayPrice = minPurchasePrice * coeff;
-                          const baseFinalPrice = maxDiscount > 0 ? originalDisplayPrice * (1 - maxDiscount / 100) : originalDisplayPrice;
+                          const strikeDisplayPrice = markupDiscount > 0 ? originalDisplayPrice * (1 + markupDiscount / 100) : originalDisplayPrice;
+                          const baseFinalPrice = directDiscount > 0 ? originalDisplayPrice * (1 - directDiscount / 100) : originalDisplayPrice;
                           const vatDetails = calculateVatDetails(baseFinalPrice, product.vatRate ?? product.vat, product.includeVat);
-                          const origVatDetails = calculateVatDetails(originalDisplayPrice, product.vatRate ?? product.vat, product.includeVat);
+                          const origVatDetails = calculateVatDetails(strikeDisplayPrice, product.vatRate ?? product.vat, product.includeVat);
 
                           return (
                             <div className="flex flex-col items-start">
@@ -41175,6 +41445,37 @@ const ProductsView = ({
             ? categorySchemas?.[categorySchemaModalState.editCategoryName] || []
             : []
         }
+        builtInParams={
+          categorySchemaModalState.editCategoryName
+            ? getBuiltInCategoryFields(categorySchemaModalState.editCategoryName)
+            : COMMON_PRODUCT_CARD_FIELDS
+        }
+        discoveredParamNames={(() => {
+          const catName = categorySchemaModalState.editCategoryName;
+          if (!catName) return [];
+          const schemaParams = categorySchemas?.[catName] || [];
+          const schemaKeys = new Set<string>();
+          schemaParams.forEach((sp) => {
+            if (sp.id) schemaKeys.add(sp.id.toLowerCase());
+            if (sp.label) schemaKeys.add(sp.label.trim().toLowerCase());
+          });
+          const builtInLabels = new Set(
+            getBuiltInCategoryFields(catName).map((bp) => bp.label.trim().toLowerCase()),
+          );
+          const found = new Set<string>();
+          catalogProducts.forEach((p: any) => {
+            if (p?.category === catName && p?.customParams && typeof p.customParams === "object") {
+              Object.entries(p.customParams).forEach(([k, v]) => {
+                if (v === undefined || v === null || String(v).trim() === "") return;
+                const lowerK = k.trim().toLowerCase();
+                if (!schemaKeys.has(lowerK) && !builtInLabels.has(lowerK)) {
+                  found.add(k.trim());
+                }
+              });
+            }
+          });
+          return Array.from(found);
+        })()}
         isBuiltInCategory={
           !!categorySchemaModalState.editCategoryName &&
           INITIAL_PRODUCT_CATEGORIES.includes(categorySchemaModalState.editCategoryName)
@@ -44927,8 +45228,11 @@ export default function App() {
     });
   };
 
-  const toggleEdgeToEdge = (key: string) => {
-    setEdgeToEdge((prev) => ({ ...prev, [key]: !prev[key] }));
+  const toggleEdgeToEdge = (key: string, defaultOn: boolean = false) => {
+    setEdgeToEdge((prev) => {
+      const current = prev[key] === undefined ? defaultOn : Boolean(prev[key]);
+      return { ...prev, [key]: !current };
+    });
   };
 
   const toggleExpanded = (key: string) => {
@@ -51359,7 +51663,7 @@ export default function App() {
       } else {
         cItem.details.forEach((d: any) => {
           let partLen = 0;
-          if (edgeToEdge[ck] || isFacade) {
+          if (isFacade ? edgeToEdge[ck] !== false : Boolean(edgeToEdge[ck])) {
             partLen = ((d.width + d.height) * 2) / 1000;
           } else {
             const s = d.edgeSides || { top: false, bottom: false, left: false, right: false };
@@ -52305,10 +52609,10 @@ export default function App() {
               )}
               
               {/* Main navigation area */}
-              <div className="flex">
+              <div className="flex items-stretch">
                 {/* Project Name Section Sidebar */}
                 {!(userData?.isProcurementManager) && isSidebarOpen && (
-                  <div className="w-8 flex-shrink-0 flex pr-2 pb-1">
+                  <div className="w-8 flex-shrink-0 flex items-stretch pr-2">
                     <div
                       title={
                         !currentProjectName
@@ -52328,13 +52632,8 @@ export default function App() {
                           },
                         );
                       }}
-                      style={{
-                        height: isReadyMadeExpanded
-                          ? `${220 + ((companyData?.readyMadeConfig?.categories || ["Кухни", "Шкафы", "Прихожие", "Столы", "Комоды"]).filter((cat: string) => !(companyData?.readyMadeConfig?.disabledCategories || []).includes(cat)).length * 28)}px`
-                          : "220px"
-                      }}
                       className={cn(
-                        "w-6 shrink-0 rounded-full flex flex-col items-center justify-center py-2 cursor-pointer select-none transition-all duration-300 ease-in-out border overflow-hidden relative shadow-xs",
+                        "w-6 h-full shrink-0 rounded-full flex flex-col items-center justify-center py-2 cursor-pointer select-none transition-all duration-300 ease-in-out border overflow-hidden relative shadow-xs",
                         !currentProjectName
                           ? "bg-amber-100 text-amber-800 border-amber-200 animate-[pulse_2s_ease-in-out_infinite] hover:bg-amber-200"
                           : "bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100"
@@ -54262,6 +54561,7 @@ export default function App() {
             onRestoreProduct={handleRestoreProduct}
             categorySchemas={effectiveCategorySchemas}
             onSaveCategoryWithSchema={handleSaveCategoryWithSchema}
+            promotions={promotions}
           />
 
           {activeTab === "services" ? (
@@ -54798,11 +55098,29 @@ export default function App() {
                               : (selectedProductForDetail.purchasePrice
                                 ? selectedProductForDetail.purchasePrice * coeff
                                 : selectedProductForDetail.price || 0);
-                            const vatDetails = calculateVatDetails(baseSellingPrice, selectedProductForDetail.vatRate ?? selectedProductForDetail.vat, selectedProductForDetail.includeVat);
+                            const { maxDiscount, directDiscount, markupDiscount } = computeCatalogPromoState(
+                              selectedProductForDetail,
+                              promotions,
+                              customerType,
+                            );
+                            const strikeSellingPrice = markupDiscount > 0 ? baseSellingPrice * (1 + markupDiscount / 100) : baseSellingPrice;
+                            const discountedSellingPrice = directDiscount > 0 ? baseSellingPrice * (1 - directDiscount / 100) : baseSellingPrice;
+                            const vatDetails = calculateVatDetails(discountedSellingPrice, selectedProductForDetail.vatRate ?? selectedProductForDetail.vat, selectedProductForDetail.includeVat);
+                            const origVatDetails = calculateVatDetails(strikeSellingPrice, selectedProductForDetail.vatRate ?? selectedProductForDetail.vat, selectedProductForDetail.includeVat);
                             return (
                               <div>
-                                <div className="text-2xl font-black text-gray-900">
-                                  {vatDetails.finalPrice.toLocaleString("ru-RU")} ₽
+                                {maxDiscount > 0 && (
+                                  <div className="text-xs text-gray-400 line-through font-semibold">
+                                    {origVatDetails.finalPrice.toLocaleString("ru-RU")} ₽
+                                  </div>
+                                )}
+                                <div className="text-2xl font-black text-gray-900 flex items-center gap-2">
+                                  {maxDiscount > 0 && (
+                                    <span className="text-xs px-2 py-0.5 rounded-lg bg-rose-500 text-white font-bold">
+                                      -{maxDiscount}%
+                                    </span>
+                                  )}
+                                  <span>{vatDetails.finalPrice.toLocaleString("ru-RU")} ₽</span>
                                 </div>
                                 <div className="text-[11px] font-medium text-gray-500 mt-0.5">
                                   {vatDetails.vatText}

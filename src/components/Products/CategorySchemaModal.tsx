@@ -14,6 +14,13 @@ export interface CategoryFilterParam {
 
 export type CategorySchemasMap = Record<string, CategoryFilterParam[]>;
 
+export interface BuiltInCategoryFieldInfo {
+  label: string;
+  typeLabel?: string;
+  optionsHint?: string;
+  isFilter?: boolean;
+}
+
 export const resolveProductCustomParamValue = (
   product: any,
   param: Pick<CategoryFilterParam, "id" | "label">,
@@ -78,6 +85,8 @@ interface CategorySchemaModalProps {
   onClose: () => void;
   initialCategoryName?: string | null;
   initialParams?: CategoryFilterParam[];
+  builtInParams?: BuiltInCategoryFieldInfo[];
+  discoveredParamNames?: string[];
   isBuiltInCategory?: boolean;
   existingCategoryNames: string[];
   validateCategoryName?: (name: string) => string | null;
@@ -93,6 +102,8 @@ export const CategorySchemaModal: React.FC<CategorySchemaModalProps> = ({
   onClose,
   initialCategoryName = null,
   initialParams = [],
+  builtInParams = [],
+  discoveredParamNames = [],
   isBuiltInCategory = false,
   existingCategoryNames,
   validateCategoryName,
@@ -314,14 +325,71 @@ export const CategorySchemaModal: React.FC<CategorySchemaModalProps> = ({
             )}
           </div>
 
+          {(isEditMode || builtInParams.length > 0 || discoveredParamNames.length > 0) && (
+            <div className="p-4 bg-blue-50/50 border border-blue-100 rounded-2xl space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h4 className="text-xs font-black uppercase tracking-wider text-blue-900">
+                    Уже существуют в категории ({builtInParams.length + discoveredParamNames.length})
+                  </h4>
+                  <p className="text-[11px] text-blue-800/75 mt-0.5">
+                    Системные поля, встроенные фильтры и параметры, уже заданные у товаров этой категории
+                  </p>
+                </div>
+              </div>
+
+              {builtInParams.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {builtInParams.map((bp, idx) => (
+                    <div
+                      key={`${bp.label}-${idx}`}
+                      title={bp.optionsHint ? `Варианты: ${bp.optionsHint}` : undefined}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-white border border-blue-200/80 text-[11px] text-gray-800 shadow-2xs"
+                    >
+                      <span className="font-bold text-gray-900">{bp.label}</span>
+                      {bp.typeLabel && (
+                        <span className="text-[10px] text-gray-400 font-medium">
+                          · {bp.typeLabel}
+                        </span>
+                      )}
+                      {bp.isFilter && (
+                        <span className="px-1.5 py-0.5 rounded-md bg-blue-100 text-blue-700 text-[9px] font-black uppercase">
+                          Фильтр
+                        </span>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {discoveredParamNames.length > 0 && (
+                <div className="pt-2 border-t border-blue-200/60">
+                  <div className="text-[10px] font-bold text-blue-900/70 uppercase tracking-wider mb-1.5">
+                    Найдено в карточках товаров (вне текущей схемы):
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {discoveredParamNames.map((name) => (
+                      <span
+                        key={name}
+                        className="px-2 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[11px] font-semibold"
+                      >
+                        {name}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           <div className="space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h4 className="text-sm font-bold text-gray-900">
-                  Параметры и фильтры категории ({rows.length})
+                  Дополнительные параметры и фильтры ({rows.length})
                 </h4>
                 <p className="text-xs text-gray-500">
-                  Добавьте характеристики (высота, ширина, нагрузка, материал и т.д.)
+                  Добавьте свои характеристики (высота, ширина, нагрузка, материал и т.д.)
                 </p>
               </div>
               <button
