@@ -66,21 +66,25 @@ model VerificationToken {
 }
 
 model VkBotIntegration {
-  id                  String   @id @default(uuid())
-  companyId           String   @unique
-  vkGroupId           String   @unique
-  vkAccessToken       String
-  vkConfirmationToken String
-  vkSecretKey         String?
-  defaultPriceProfile String   @default("retail") // "retail" | "wholesale" | "designer" | salonId
-  defaultCalcMethod   String   @default("auto")   // "auto" | "area" | "sheet" | "coefficients"
-  isActive            Boolean  @default(false)
-  sendToBitrix24      Boolean  @default(false)
-  aiBalanceRub        Decimal  @default(0) @db.Decimal(12, 4)
-  totalTokensUsed     BigInt   @default(0)
-  customPromptNote    String?
-  createdAt           DateTime @default(now())
-  updatedAt           DateTime @updatedAt
+  id                    String    @id @default(uuid())
+  companyId             String    @unique
+  vkGroupId             String    @unique
+  vkAccessToken         String
+  vkConfirmationToken   String
+  vkSecretKey           String?
+  defaultPriceProfile   String    @default("retail") // "retail" | "wholesale" | "designer" | salonId
+  defaultCalcMethod     String    @default("auto")   // "auto" | "area" | "sheet" | "coefficients"
+  isActive              Boolean   @default(false)
+  sendToBitrix24        Boolean   @default(false)
+  followUpEnabled       Boolean   @default(false)
+  leadMagnetText        String?
+  aiBalanceRub          Decimal   @default(0) @db.Decimal(12, 4)
+  totalTokensUsed       BigInt    @default(0)
+  customPromptNote      String?
+  lowBalanceNotifiedAt  DateTime?
+  zeroBalanceNotifiedAt DateTime?
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
 
   @@index([companyId])
   @@index([vkGroupId])
@@ -116,5 +120,50 @@ model VkBotConversationMessage {
   @@index([companyId, vkPeerId, createdAt])
   @@index([vkGroupId, vkPeerId, createdAt])
 }
+
+model VkBotDialogSession {
+  id                    String    @id @default(uuid())
+  companyId             String
+  vkGroupId             String
+  vkPeerId              String
+  isPaused              Boolean   @default(false)
+  pausedReason          String?
+  pausedAt              DateTime?
+  activeBitrixDealId    String?
+  activeBitrixContactId String?
+  activeProjectId       String?
+  initialDealStageId    String?
+  clientName            String?
+  clientPhone           String?
+  leadTemperature       String?   // "hot" | "warm" | "browsing"
+  preferredCallTime     String?
+  clientComment         String?
+  dailyReplyDate        String?   // YYYY-MM-DD (MSK)
+  dailyReplyCount       Int       @default(0)
+  lastCalculatedAt      DateTime?
+  lastEstimateSummary   String?
+  lastUserMessageAt     DateTime?
+  lastBotMessageAt      DateTime?
+  followUpStage         Int       @default(0) // 0=none, 1=2h sent, 2=24h sent
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+
+  @@unique([companyId, vkPeerId])
+  @@index([companyId, isPaused])
+  @@index([vkGroupId, vkPeerId])
+}
+
+model VkBotSentMessage {
+  id          String   @id @default(uuid())
+  companyId   String
+  vkGroupId   String
+  vkPeerId    String
+  vkMessageId String
+  createdAt   DateTime @default(now())
+
+  @@unique([vkGroupId, vkMessageId])
+  @@index([companyId, createdAt])
+}
+
 
 

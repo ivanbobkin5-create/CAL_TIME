@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback } from "react";
+import React, { useState, useEffect, useCallback, useRef } from "react";
 import {
   Bot,
   Copy,
@@ -8,6 +8,7 @@ import {
   Save,
   ShieldCheck,
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   Link2,
   Sliders,
@@ -16,6 +17,21 @@ import {
   Send,
   KeyRound,
   ExternalLink,
+  BookOpen,
+  ChevronDown,
+  ChevronUp,
+  MessageSquare,
+  PauseCircle,
+  PlayCircle,
+  FlaskConical,
+  ImagePlus,
+  X,
+  Trash2,
+  Phone,
+  Briefcase,
+  FolderKanban,
+  Clock,
+  Sparkles,
 } from "lucide-react";
 
 interface VkAiBotSettingsTabProps {
@@ -40,6 +56,38 @@ interface UsageLogRow {
   costRub: number;
   model: string | null;
   createdAt: string;
+}
+
+interface DialogSessionRow {
+  vkPeerId: string;
+  vkGroupId: string;
+  vkDialogUrl: string;
+  isPaused: boolean;
+  pausedReason: string | null;
+  pausedAt: string | null;
+  clientName: string | null;
+  clientPhone: string | null;
+  leadTemperature: string | null;
+  preferredCallTime: string | null;
+  activeBitrixDealId: string | null;
+  activeProjectId: string | null;
+  lastEstimateSummary: string | null;
+  dailyReplyCount: number;
+  followUpStage: number;
+  lastUserMessageAt: string | null;
+  lastBotMessageAt: string | null;
+  updatedAt: string;
+}
+
+interface SandboxMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+  imageDataUrl?: string;
+  meta?: {
+    totalTokens: number;
+    estimatedCostRub: number;
+  };
 }
 
 function getAuthHeaders(): Record<string, string> {
@@ -72,6 +120,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   const [saving, setSaving] = useState(false);
   const [testingVk, setTestingVk] = useState(false);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [guideOpen, setGuideOpen] = useState(false);
 
   const [isSuperAdmin, setIsSuperAdmin] = useState(false);
   const [webhookUrl, setWebhookUrl] = useState("https://mebel-plan.ru/api/vk/webhook");
@@ -96,6 +145,8 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   const [defaultCalcMethod, setDefaultCalcMethod] = useState("auto");
   const [isActive, setIsActive] = useState(false);
   const [sendToBitrix24, setSendToBitrix24] = useState(false);
+  const [followUpEnabled, setFollowUpEnabled] = useState(false);
+  const [leadMagnetText, setLeadMagnetText] = useState("");
   const [customPromptNote, setCustomPromptNote] = useState("");
   const [aiBalanceRub, setAiBalanceRub] = useState(0);
   const [totalTokensUsed, setTotalTokensUsed] = useState(0);
@@ -112,6 +163,21 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   const [topupContact, setTopupContact] = useState("");
   const [topupNote, setTopupNote] = useState("");
   const [topupBusy, setTopupBusy] = useState(false);
+  const balanceSectionRef = useRef<HTMLElement | null>(null);
+
+  // Dialogs & Auto-pause state (Task 5)
+  const [dialogs, setDialogs] = useState<DialogSessionRow[]>([]);
+  const [dialogsLoading, setDialogsLoading] = useState(false);
+  const [togglingPeerId, setTogglingPeerId] = useState<string | null>(null);
+
+  // Sandbox Chat state (Task 12)
+  const [sandboxMessages, setSandboxMessages] = useState<SandboxMessage[]>([]);
+  const [sandboxInput, setSandboxInput] = useState("");
+  const [sandboxImage, setSandboxImage] = useState<string | null>(null);
+  const [sandboxBusy, setSandboxBusy] = useState(false);
+  const [sandboxError, setSandboxError] = useState<string | null>(null);
+  const sandboxFileInputRef = useRef<HTMLInputElement | null>(null);
+  const sandboxScrollRef = useRef<HTMLDivElement | null>(null);
 
   // Usage log state
   const [selectedMonth, setSelectedMonth] = useState(getCurrentMonthStr());
@@ -152,7 +218,8 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
       }
 
       const cfg = data.config || {};
-      setVkGroupId(cfg.vkGroupId || "");
+      const loadedGroupId = cfg.vkGroupId || "";
+      setVkGroupId(loadedGroupId);
       setHasAccessToken(Boolean(cfg.hasAccessToken));
       setVkAccessTokenMasked(cfg.vkAccessTokenMasked || "");
       setVkAccessToken("");
@@ -164,13 +231,38 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
       setDefaultCalcMethod(cfg.defaultCalcMethod || "auto");
       setIsActive(Boolean(cfg.isActive));
       setSendToBitrix24(Boolean(cfg.sendToBitrix24));
+      setFollowUpEnabled(Boolean(cfg.followUpEnabled));
+      setLeadMagnetText(cfg.leadMagnetText || "");
       setCustomPromptNote(cfg.customPromptNote || "");
       setAiBalanceRub(Number(cfg.aiBalanceRub ?? 0));
       setTotalTokensUsed(Number(cfg.totalTokensUsed ?? 0));
+
+      // Auto-expand the 3-minute onboarding guide if group is not connected yet
+      if (!loadedGroupId && !cfg.hasAccessToken) {
+        setGuideOpen(true);
+      }
     } catch (e: any) {
       setStatusBanner({ type: "error", text: e?.message || "Ошибка сети при загрузке настроек." });
     } finally {
       setLoading(false);
+    }
+  }, [effectiveCompanyId]);
+
+  const loadDialogs = useCallback(async () => {
+    setDialogsLoading(true);
+    try {
+      const qs = effectiveCompanyId ? `?companyId=${encodeURIComponent(effectiveCompanyId)}` : "";
+      const res = await fetch(`/api/vk-bot/dialogs${qs}`, {
+        headers: getAuthHeaders(),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.dialogs)) {
+        setDialogs(data.dialogs);
+      }
+    } catch {
+      // Keep previous dialogs on transient error
+    } finally {
+      setDialogsLoading(false);
     }
   }, [effectiveCompanyId]);
 
@@ -190,7 +282,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
             data.summary || { totalRequests: 0, totalTokens: 0, totalCostRub: 0 },
           );
         }
-      } catch (_) {
+      } catch {
         // Keep previous state on transient network error
       } finally {
         setUsageLoading(false);
@@ -201,11 +293,18 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
 
   useEffect(() => {
     loadConfig();
-  }, [loadConfig]);
+    loadDialogs();
+  }, [loadConfig, loadDialogs]);
 
   useEffect(() => {
     loadUsage(selectedMonth);
   }, [selectedMonth, loadUsage]);
+
+  useEffect(() => {
+    if (sandboxScrollRef.current) {
+      sandboxScrollRef.current.scrollTop = sandboxScrollRef.current.scrollHeight;
+    }
+  }, [sandboxMessages, sandboxBusy]);
 
   const handleCopyWebhook = async () => {
     try {
@@ -215,6 +314,11 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
     } catch {
       notify("info", "URL вебхука", webhookUrl);
     }
+  };
+
+  const openTopupFromAlert = () => {
+    setShowTopupPanel(true);
+    balanceSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
   };
 
   const handleSave = async () => {
@@ -234,6 +338,8 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
           defaultCalcMethod,
           isActive,
           sendToBitrix24,
+          followUpEnabled,
+          leadMagnetText,
           customPromptNote,
         }),
       });
@@ -249,6 +355,8 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
       setHasSecretKey(Boolean(cfg.hasSecretKey));
       setVkSecretKeyMasked(cfg.vkSecretKeyMasked || "");
       setVkSecretKey("");
+      setFollowUpEnabled(Boolean(cfg.followUpEnabled));
+      setLeadMagnetText(cfg.leadMagnetText || "");
       setAiBalanceRub(Number(cfg.aiBalanceRub ?? aiBalanceRub));
       notify("success", "Сохранено", "Настройки ИИ-менеджера ВКонтакте успешно сохранены.");
     } catch (e: any) {
@@ -285,6 +393,132 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
       notify("error", "Ошибка проверки", e?.message || "Ошибка соединения с сервером.");
     } finally {
       setTestingVk(false);
+    }
+  };
+
+  const handleToggleDialogPause = async (dialog: DialogSessionRow) => {
+    setTogglingPeerId(dialog.vkPeerId);
+    try {
+      const nextPaused = !dialog.isPaused;
+      const res = await fetch(`/api/vk-bot/dialogs/${encodeURIComponent(dialog.vkPeerId)}/toggle-pause`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          companyId: effectiveCompanyId || undefined,
+          isPaused: nextPaused,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify("error", "Ошибка", data.error || "Не удалось изменить статус паузы.");
+        return;
+      }
+      setDialogs((prev) =>
+        prev.map((d) =>
+          d.vkPeerId === dialog.vkPeerId
+            ? {
+                ...d,
+                isPaused: Boolean(data.isPaused),
+                pausedReason: data.pausedReason || null,
+                pausedAt: data.isPaused ? new Date().toISOString() : null,
+              }
+            : d,
+        ),
+      );
+      notify(
+        "success",
+        data.isPaused ? "Бот на паузе" : "Бот возвращен в диалог",
+        data.isPaused
+          ? `Диалог #${dialog.vkPeerId} поставлен на паузу — отвечает только менеджер.`
+          : `Пауза снята для диалога #${dialog.vkPeerId} — ИИ-менеджер снова отвечает клиенту.`,
+      );
+    } catch (e: any) {
+      notify("error", "Ошибка сети", e?.message || "Не удалось обновить статус диалога.");
+    } finally {
+      setTogglingPeerId(null);
+    }
+  };
+
+  const handleSandboxImageSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    if (!/^image\/(png|jpeg|jpg|webp)$/i.test(file.type)) {
+      setSandboxError("Поддерживаются только изображения PNG, JPG или WEBP.");
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      setSandboxError("Размер фотографии не должен превышать 5 МБ.");
+      return;
+    }
+    setSandboxError(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setSandboxImage(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleSendSandbox = async (overrideText?: string) => {
+    const textToSend = (overrideText !== undefined ? overrideText : sandboxInput).trim();
+    const imgToSend = overrideText !== undefined ? null : sandboxImage;
+    if ((!textToSend && !imgToSend) || sandboxBusy) return;
+
+    setSandboxError(null);
+    const userMsg: SandboxMessage = {
+      id: `u_${Date.now()}`,
+      role: "user",
+      content: textToSend || "[Прикреплено фото мебели]",
+      imageDataUrl: imgToSend || undefined,
+    };
+
+    const historyPayload = sandboxMessages.slice(-10).map((m) => ({
+      role: m.role,
+      content: m.content,
+    }));
+
+    setSandboxMessages((prev) => [...prev, userMsg]);
+    if (overrideText === undefined) {
+      setSandboxInput("");
+      setSandboxImage(null);
+    }
+    setSandboxBusy(true);
+
+    try {
+      const res = await fetch("/api/vk-bot/sandbox-chat", {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          companyId: effectiveCompanyId || undefined,
+          message: textToSend,
+          imageDataUrl: imgToSend || undefined,
+          history: historyPayload,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setSandboxError(data.error || "Не удалось получить ответ от ИИ-менеджера.");
+        return;
+      }
+      const botMsg: SandboxMessage = {
+        id: `a_${Date.now()}`,
+        role: "assistant",
+        content: String(data.reply || "Ответ пуст."),
+        meta:
+          data.usage && typeof data.usage.totalTokens === "number"
+            ? {
+                totalTokens: data.usage.totalTokens,
+                estimatedCostRub: Number(data.estimatedCostRub || 0),
+              }
+            : undefined,
+      };
+      setSandboxMessages((prev) => [...prev, botMsg]);
+    } catch (e: any) {
+      setSandboxError(e?.message || "Ошибка сети при обращении к песочнице.");
+    } finally {
+      setSandboxBusy(false);
     }
   };
 
@@ -350,6 +584,16 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
     }
   };
 
+  const cleanGroupId = vkGroupId.replace(/\D+/g, "");
+  const vkMessagesLink = cleanGroupId ? `https://vk.com/club${cleanGroupId}?act=messages` : null;
+  const vkTokensLink = cleanGroupId ? `https://vk.com/club${cleanGroupId}?act=tokens` : null;
+  const vkApiLink = cleanGroupId ? `https://vk.com/club${cleanGroupId}?act=api` : null;
+
+  const balanceState: "zero" | "low" | "ok" =
+    aiBalanceRub <= 0 ? "zero" : aiBalanceRub < 50 ? "low" : "ok";
+
+  const pausedCount = dialogs.filter((d) => d.isPaused).length;
+
   const botStatusLabel = !isActive
     ? "Приостановлен"
     : aiBalanceRub <= 0
@@ -359,7 +603,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   const botStatusColor = !isActive
     ? "bg-gray-100 text-gray-600 border-gray-200"
     : aiBalanceRub <= 0
-      ? "bg-amber-50 text-amber-700 border-amber-200"
+      ? "bg-red-50 text-red-700 border-red-200"
       : "bg-emerald-50 text-emerald-700 border-emerald-200";
 
   if (loading) {
@@ -372,7 +616,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   }
 
   return (
-    <div className="space-y-8 animate-in fade-in duration-300">
+    <div className="space-y-7 animate-in fade-in duration-300">
       {/* Header */}
       <div className="border-b border-gray-200 pb-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div className="flex items-center gap-3.5">
@@ -384,19 +628,62 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
               Бот ВКонтакте (ИИ-менеджер)
             </h3>
             <p className="text-xs sm:text-sm text-gray-500">
-              Принимает сообщения и фото в группе ВК, уточняет размеры и считает точную смету по вашим прайсам.
+              Считает мебель в 3 комплектациях, создает черновик проекта и сделку в Битрикс24, перехватывает комментарии и сам ставится на паузу при ответе менеджера.
             </p>
           </div>
         </div>
-        <div className={`px-3.5 py-1.5 rounded-xl border text-xs font-bold self-start sm:self-center ${botStatusColor}`}>
+        <div className={`px-3.5 py-1.5 rounded-xl border text-xs font-bold self-start sm:self-center shrink-0 ${botStatusColor}`}>
           {botStatusLabel}
         </div>
       </div>
 
+      {/* Task 12: Prominent Low / Zero Balance Alert Banner */}
+      {balanceState === "zero" && (
+        <div className="p-4 rounded-2xl border border-red-300 bg-red-50 text-red-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+            <div className="text-xs sm:text-sm leading-relaxed">
+              <strong className="font-extrabold block text-red-800">
+                Баланс ИИ-менеджера исчерпан (0 ₽) — бот остановлен
+              </strong>
+              Ответы покупателям в сообщениях и комментариях ВКонтакте временно приостановлены. Пополните баланс, чтобы возобновить обработку заявок.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={openTopupFromAlert}
+            className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 transition-all shrink-0 self-start sm:self-center"
+          >
+            Пополнить баланс
+          </button>
+        </div>
+      )}
+
+      {balanceState === "low" && (
+        <div className="p-4 rounded-2xl border border-amber-300 bg-amber-50 text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+            <div className="text-xs sm:text-sm leading-relaxed">
+              <strong className="font-extrabold block text-amber-900">
+                Низкий баланс ИИ-менеджера — осталось {aiBalanceRub.toFixed(2)} ₽ (меньше 50 ₽)
+              </strong>
+              Рекомендуем пополнить баланс заранее, чтобы бот не остановился в разгар диалога с покупателем.
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={openTopupFromAlert}
+            className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 transition-all shrink-0 self-start sm:self-center"
+          >
+            Пополнить баланс
+          </button>
+        </div>
+      )}
+
       {/* Feedback Banner */}
       {statusBanner && (
         <div
-          className={`p-4 rounded-2xl border flex items-start gap-3 text-sm ${
+          className={`p-4 rounded-2xl border flex items-start justify-between gap-3 text-sm ${
             statusBanner.type === "success"
               ? "bg-emerald-50 border-emerald-200 text-emerald-800"
               : statusBanner.type === "error"
@@ -404,17 +691,30 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
                 : "bg-blue-50 border-blue-200 text-blue-800"
           }`}
         >
-          {statusBanner.type === "success" ? (
-            <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
-          ) : (
-            <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
-          )}
-          <span className="font-medium leading-relaxed">{statusBanner.text}</span>
+          <div className="flex items-start gap-3">
+            {statusBanner.type === "success" ? (
+              <CheckCircle2 className="w-5 h-5 shrink-0 mt-0.5" />
+            ) : (
+              <AlertCircle className="w-5 h-5 shrink-0 mt-0.5" />
+            )}
+            <span className="font-medium leading-relaxed">{statusBanner.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setStatusBanner(null)}
+            className="text-current opacity-60 hover:opacity-100 shrink-0"
+            aria-label="Закрыть уведомление"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
       )}
 
       {/* 1. AI Balance & Activity Status */}
-      <section className="rounded-2xl border border-gray-200 bg-gradient-to-br from-slate-50 to-white p-6 space-y-5">
+      <section
+        ref={balanceSectionRef}
+        className="rounded-2xl border border-gray-200 bg-gradient-to-br from-slate-50 to-white p-6 space-y-5"
+      >
         <div className="flex flex-col md:flex-row md:items-center justify-between gap-5">
           <div className="flex items-center gap-4">
             <div className="w-12 h-12 rounded-2xl bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
@@ -424,7 +724,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
               <span className="text-xs font-bold uppercase tracking-wider text-gray-400 block">
                 Баланс ИИ-менеджера
               </span>
-              <div className="flex items-baseline gap-3">
+              <div className="flex items-baseline gap-3 flex-wrap">
                 <span className="text-3xl font-black text-gray-900">
                   {aiBalanceRub.toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽
                 </span>
@@ -433,7 +733,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
                 </span>
               </div>
               <p className="text-[11px] text-gray-500 mt-0.5">
-                Тариф: {tariffs.inputRubPer1k} ₽ / 1K вх. токенов · {tariffs.outputRubPer1k} ₽ / 1K вых. токенов. При балансе 0 ₽ бот автоматически останавливается.
+                Тариф: {tariffs.inputRubPer1k} ₽ / 1K вх. токенов · {tariffs.outputRubPer1k} ₽ / 1K вых. токенов. Уведомление на email владельца при остатке &lt; 50 ₽ и 0 ₽.
               </p>
             </div>
           </div>
@@ -546,7 +846,202 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
         )}
       </section>
 
-      {/* 2. VK Group Connection */}
+      {/* 2. Task 13: Interactive Collapsible 3-Minute VK Setup Guide */}
+      <section className="rounded-2xl border border-blue-200 bg-blue-50/40 overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setGuideOpen((v) => !v)}
+          className="w-full px-6 py-4 flex items-center justify-between gap-4 text-left hover:bg-blue-50/80 transition-colors"
+        >
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-blue-600 text-white flex items-center justify-center shrink-0">
+              <BookOpen className="w-4 h-4" />
+            </div>
+            <div>
+              <h4 className="text-sm sm:text-base font-bold text-gray-900">
+                Пошаговая инструкция: как подключить группу ВК за 3 минуты
+              </h4>
+              <p className="text-xs text-gray-600">
+                4 простых шага с прямыми ссылками в нужные разделы вашей группы ВКонтакте.
+              </p>
+            </div>
+          </div>
+          <span className="text-blue-700 shrink-0">
+            {guideOpen ? <ChevronUp className="w-5 h-5" /> : <ChevronDown className="w-5 h-5" />}
+          </span>
+        </button>
+
+        {guideOpen && (
+          <div className="px-6 pb-6 pt-2 space-y-4 border-t border-blue-100 bg-white">
+            {/* Quick Group ID hint if empty */}
+            {!cleanGroupId ? (
+              <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 flex flex-col sm:flex-row sm:items-center gap-3 justify-between">
+                <span>
+                  Введите <strong>ID вашей группы ВК</strong> (только цифры, например из ссылки <code>vk.com/club224567890</code>), и все ссылки ниже станут кликабельными:
+                </span>
+                <input
+                  type="text"
+                  value={vkGroupId}
+                  onChange={(e) => setVkGroupId(e.target.value.replace(/\D+/g, ""))}
+                  placeholder="ID группы, напр. 224567890"
+                  className="px-3 py-1.5 rounded-lg border border-amber-300 bg-white text-xs font-mono text-gray-900 focus:outline-none focus:ring-2 focus:ring-blue-500 sm:w-52 shrink-0"
+                />
+              </div>
+            ) : (
+              <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-xs text-emerald-900 flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <span>
+                  Прямые ссылки сформированы для вашего сообщества <strong>club{cleanGroupId}</strong> — просто кликайте по шагам!
+                </span>
+              </div>
+            )}
+
+            <ol className="space-y-3 text-xs sm:text-sm text-gray-700">
+              {/* Step 1 */}
+              <li className="p-4 rounded-xl bg-gray-50 border border-gray-200 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-gray-900">
+                    Шаг 1. Включите сообщения сообщества
+                  </span>
+                  {vkMessagesLink ? (
+                    <a
+                      href={vkMessagesLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-600 text-white text-xs font-bold hover:bg-blue-700"
+                    >
+                      Открыть раздел «Сообщения» в ВК
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  ) : (
+                    <span className="text-[11px] text-gray-400 font-medium">
+                      Управление → Сообщения
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-gray-600 leading-relaxed">
+                  Переключите пункт «Сообщения сообщества» в положение <strong>Включены</strong> и нажмите «Сохранить».
+                </p>
+              </li>
+
+              {/* Step 2 */}
+              <li className="p-4 rounded-xl bg-gray-50 border border-gray-200 space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-gray-900">
+                    Шаг 2. Создайте ключ доступа сообщества (Access Token)
+                  </span>
+                  {vkTokensLink ? (
+                    <a
+                      href={vkTokensLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-600 text-white text-xs font-bold hover:bg-blue-700"
+                    >
+                      Открыть «Ключи доступа» в ВК
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  ) : (
+                    <span className="text-[11px] text-gray-400 font-medium">
+                      Управление → Работа с API → Ключи доступа
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-gray-600 leading-relaxed">
+                  Нажмите «Создать ключ» и отметьте <strong>ТОЛЬКО два права</strong>:{" "}
+                  <strong className="text-gray-900 underline decoration-blue-400">
+                    «Доступ к сообщениям сообщества»
+                  </strong>{" "}
+                  и{" "}
+                  <strong className="text-gray-900 underline decoration-blue-400">
+                    «Доступ к управлению сообществом»
+                  </strong>{" "}
+                  (нужно, чтобы бот мог перехватывать комментарии под постами). Скопируйте созданный ключ и вставьте его в поле «Токен доступа сообщества» ниже.
+                </p>
+              </li>
+
+              {/* Step 3 */}
+              <li className="p-4 rounded-xl bg-gray-50 border border-gray-200 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-bold text-gray-900">
+                    Шаг 3. Настройте Callback API и подтвердите сервер
+                  </span>
+                  {vkApiLink ? (
+                    <a
+                      href={vkApiLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-blue-600 text-white text-xs font-bold hover:bg-blue-700"
+                    >
+                      Открыть «Callback API» в ВК
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </a>
+                  ) : (
+                    <span className="text-[11px] text-gray-400 font-medium">
+                      Управление → Работа с API → Callback API
+                    </span>
+                  )}
+                </div>
+                <div className="text-xs text-gray-600 leading-relaxed space-y-1.5">
+                  <p>
+                    1) Выберите версию API: <strong className="text-gray-900">5.199</strong>.
+                  </p>
+                  <p>
+                    2) Скопируйте в ВК значение из поля <em>«Строка, которую должен вернуть сервер»</em> → вставьте на нашем сайте в поле <strong>Confirmation Token</strong> ниже → нажмите синюю кнопку <strong>«Сохранить настройки ИИ-бота»</strong>.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <span>
+                      3) Вставьте наш адрес сервера в поле <em>«Адрес»</em> в ВК и нажмите <strong>«Подтвердить»</strong>:
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleCopyWebhook}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-blue-300 text-blue-700 font-mono text-[11px] font-bold hover:bg-blue-50"
+                    >
+                      {webhookUrl}
+                      {copiedWebhook ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
+                    </button>
+                  </div>
+                </div>
+              </li>
+
+              {/* Step 4 */}
+              <li className="p-4 rounded-xl bg-gray-50 border border-gray-200 space-y-2">
+                <span className="font-bold text-gray-900 block">
+                  Шаг 4. Вкладка «Типы событий» — поставьте ровно 3 галочки
+                </span>
+                <p className="text-xs text-gray-600">
+                  В том же разделе Callback API перейдите на вкладку «Типы событий» и отметьте:
+                </p>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                  <div className="p-2.5 rounded-lg bg-white border border-gray-200 text-xs">
+                    <div className="font-bold text-gray-900 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      Входящие сообщения
+                    </div>
+                    <span className="text-[11px] text-gray-500">Чтобы бот отвечал клиентам в личке</span>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-white border border-gray-200 text-xs">
+                    <div className="font-bold text-gray-900 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      Исходящие сообщения
+                    </div>
+                    <span className="text-[11px] text-gray-500">Для автопаузы при ответе менеджера из Битрикс24</span>
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-white border border-gray-200 text-xs">
+                    <div className="font-bold text-gray-900 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                      Комментарии на стене
+                    </div>
+                    <span className="text-[11px] text-gray-500">«Добавление комментариев» — расчет по фото поста в личку</span>
+                  </div>
+                </div>
+              </li>
+            </ol>
+          </div>
+        )}
+      </section>
+
+      {/* 3. VK Group Connection */}
       <section className="rounded-2xl border border-gray-200 bg-white p-6 space-y-5">
         <div className="flex items-center gap-3 border-b border-gray-100 pb-4">
           <div className="w-9 h-9 rounded-xl bg-blue-50 text-blue-600 flex items-center justify-center shrink-0">
@@ -584,7 +1079,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
             </button>
           </div>
           <p className="text-[11px] text-blue-800/80 leading-relaxed">
-            В настройках Callback API ВКонтакте выберите версию API <strong>5.199</strong>, вставьте строку подтверждения ниже и включите тип события <strong>«Входящее сообщение (message_new)»</strong>.
+            Версия Callback API: <strong>5.199</strong> · Типы событий: <strong>message_new</strong>, <strong>message_reply</strong>, <strong>wall_reply_new</strong>.
           </p>
         </div>
 
@@ -626,7 +1121,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
               className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
             <p className="text-[11px] text-gray-400 mt-1">
-              Создайте ключ в «Управление → Работа с API → Ключи доступа» с правами на сообщения сообщества и фотографии.
+              Необходимые права ключа: <strong>Доступ к сообщениям сообщества</strong> и <strong>Доступ к управлению сообществом</strong>.
             </p>
           </div>
 
@@ -681,7 +1176,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
         </div>
       </section>
 
-      {/* 3. Calculation Parameters & Bitrix24 */}
+      {/* 4. Calculation Parameters, Bitrix24, Follow-up & Lead Magnet */}
       <section className="rounded-2xl border border-gray-200 bg-white p-6 space-y-5">
         <div className="flex items-center gap-3 border-b border-gray-100 pb-4">
           <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
@@ -689,10 +1184,10 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
           </div>
           <div>
             <h4 className="text-base font-bold text-gray-900">
-              Прайс, метод расчета и интеграция с Битрикс24
+              Прайс, Битрикс24, автодожим и условия компании
             </h4>
             <p className="text-xs text-gray-500">
-              ИИ-менеджер использует исключительно прайс-листы и формулы вашей компании без раскрытия закупочных цен.
+              ИИ-менеджер считает сразу в 3 комплектациях (Базовый / Оптима / Премиум) строго по вашим прайсам и создает черновик Проекта в Мебель План без дублей.
             </p>
           </div>
         </div>
@@ -731,11 +1226,12 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
             </select>
           </div>
 
+          {/* Bitrix24 toggle */}
           <div className="p-4 rounded-xl bg-gray-50 border border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="space-y-1">
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-2 flex-wrap">
                 <span className="text-sm font-bold text-gray-800">
-                  Отправлять лиды и сметы в Битрикс24
+                  Интеграция с Битрикс24 (1 диалог = 1 сделка + переписка в таймлайн)
                 </span>
                 <span
                   className={`px-2 py-0.5 rounded-md text-[10px] font-bold ${
@@ -748,7 +1244,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
                 </span>
               </div>
               <p className="text-xs text-gray-500">
-                После расчета мебели бот создаст Контакт и Сделку в вашем Битрикс24 с подробной сметой и прямой ссылкой на диалог ВКонтакте.
+                Создает/обновляет Контакт и Сделку без дублей, записывает историю чата ВК в таймлайн сделки и автоматически ставит бота на паузу, когда менеджер берет сделку в работу.
               </p>
             </div>
             <label className="relative inline-flex items-center cursor-pointer shrink-0">
@@ -760,6 +1256,47 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
               />
               <div className="w-11 h-6 bg-gray-300 rounded-full peer peer-checked:bg-blue-600 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full" />
             </label>
+          </div>
+
+          {/* Task 11: Follow-up toggle */}
+          <div className="p-4 rounded-xl bg-gray-50 border border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Clock className="w-4 h-4 text-blue-600 shrink-0" />
+                <span className="text-sm font-bold text-gray-800">
+                  Автоматический дожим «молчунов» (через 2 ч и 24 ч)
+                </span>
+              </div>
+              <p className="text-xs text-gray-500">
+                Если клиент получил расчет, но не оставил телефон — бот мягко напомнит через 2 часа (09:00–21:00 МСК) и повторно через 24 часа строго в 10:00–20:00 МСК с предложением бесплатного замера. Не беспокоит диалоги на паузе.
+              </p>
+            </div>
+            <label className="relative inline-flex items-center cursor-pointer shrink-0">
+              <input
+                type="checkbox"
+                checked={followUpEnabled}
+                onChange={(e) => setFollowUpEnabled(e.target.checked)}
+                className="sr-only peer"
+              />
+              <div className="w-11 h-6 bg-gray-300 rounded-full peer peer-checked:bg-blue-600 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full" />
+            </label>
+          </div>
+
+          {/* Task 11: Lead Magnet */}
+          <div>
+            <label className="block text-xs font-bold text-gray-700 mb-1.5">
+              Лид-магнит для клиентов (необязательно)
+            </label>
+            <textarea
+              rows={2}
+              value={leadMagnetText}
+              onChange={(e) => setLeadMagnetText(e.target.value)}
+              placeholder="Например: Бесплатный гайд «7 ошибок при заказе кухни» + каталог выполненных работ: https://vk.com/albums-..."
+              className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+            <p className="text-[11px] text-gray-400 mt-1">
+              Бот предложит этот материал, если покупатель пока не готов оставить телефон, а также во втором сообщении автодожима.
+            </p>
           </div>
 
           <div>
@@ -792,7 +1329,338 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
         </div>
       </section>
 
-      {/* 4. Monthly Token & Cost Usage Log */}
+      {/* 5. Task 12: Built-in Sandbox Mini-Chat */}
+      <section className="rounded-2xl border border-gray-200 bg-white p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-violet-50 text-violet-600 flex items-center justify-center shrink-0">
+              <FlaskConical className="w-5 h-5" />
+            </div>
+            <div>
+              <h4 className="text-base font-bold text-gray-900">
+                Песочница: протестировать бота прямо здесь
+              </h4>
+              <p className="text-xs text-gray-500">
+                Работает по вашим реальным прайсам даже до подключения группы ВК. Тестовые расчеты не создают сделки в Битрикс24 и черновики проектов.
+              </p>
+            </div>
+          </div>
+          {sandboxMessages.length > 0 && (
+            <button
+              type="button"
+              onClick={() => {
+                setSandboxMessages([]);
+                setSandboxError(null);
+              }}
+              className="px-3 py-1.5 rounded-xl border border-gray-200 text-xs font-bold text-gray-600 hover:bg-gray-100 flex items-center gap-1.5 self-start sm:self-center shrink-0"
+            >
+              <Trash2 className="w-3.5 h-3.5" />
+              Очистить чат
+            </button>
+          )}
+        </div>
+
+        {/* Quick test prompts */}
+        {sandboxMessages.length === 0 && (
+          <div className="flex flex-wrap gap-2">
+            {[
+              "Посчитайте прямую кухню 3 метра, высота 2400, фасады МДФ пленка",
+              "Нужен шкаф-купе в прихожую 2400х2500х600, ЛДСП Egger",
+              "Угловая кухня 3000 на 1800 с антресолями, фасады эмаль",
+            ].map((sample) => (
+              <button
+                key={sample}
+                type="button"
+                disabled={sandboxBusy}
+                onClick={() => handleSendSandbox(sample)}
+                className="px-3 py-1.5 rounded-xl bg-violet-50 border border-violet-200 text-violet-800 text-xs font-semibold hover:bg-violet-100 transition-colors flex items-center gap-1.5 text-left"
+              >
+                <Sparkles className="w-3.5 h-3.5 shrink-0 text-violet-500" />
+                {sample}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {/* Chat History Box */}
+        <div
+          ref={sandboxScrollRef}
+          className="h-80 overflow-y-auto rounded-xl border border-gray-200 bg-slate-50/70 p-4 space-y-3"
+        >
+          {sandboxMessages.length === 0 ? (
+            <div className="h-full flex flex-col items-center justify-center text-center text-gray-400 px-4 space-y-2">
+              <Bot className="w-8 h-8 text-gray-300" />
+              <p className="text-xs font-medium max-w-md">
+                Напишите запрос как покупатель или прикрепите фото кухни/шкафа — ИИ-менеджер проанализирует запрос и посчитает смету в 3 комплектациях по вашим прайсам.
+              </p>
+            </div>
+          ) : (
+            sandboxMessages.map((m) => (
+              <div
+                key={m.id}
+                className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
+              >
+                <div
+                  className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-xs sm:text-sm leading-relaxed whitespace-pre-wrap ${
+                    m.role === "user"
+                      ? "bg-blue-600 text-white rounded-br-md"
+                      : "bg-white border border-gray-200 text-gray-800 rounded-bl-md shadow-xs"
+                  }`}
+                >
+                  {m.imageDataUrl && (
+                    <img
+                      src={m.imageDataUrl}
+                      alt="Прикрепленное фото мебели"
+                      className="max-h-44 rounded-lg mb-2 object-cover border border-white/20"
+                    />
+                  )}
+                  <div>{m.content}</div>
+                  {m.meta && (
+                    <div className="mt-2 pt-1.5 border-t border-gray-100 text-[10px] text-gray-400 font-mono">
+                      Токены: {m.meta.totalTokens.toLocaleString("ru-RU")} · Оценка стоимости ответа: ~{m.meta.estimatedCostRub.toFixed(2)} ₽
+                    </div>
+                  )}
+                </div>
+              </div>
+            ))
+          )}
+
+          {sandboxBusy && (
+            <div className="flex justify-start">
+              <div className="bg-white border border-gray-200 rounded-2xl rounded-bl-md px-4 py-2.5 text-xs text-gray-500 flex items-center gap-2 shadow-xs">
+                <span className="w-2 h-2 rounded-full bg-violet-500 animate-pulse" />
+                ИИ-менеджер изучает запрос и считает смету...
+              </div>
+            </div>
+          )}
+        </div>
+
+        {sandboxError && (
+          <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-700 font-medium flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>{sandboxError}</span>
+          </div>
+        )}
+
+        {/* Attached Image Preview */}
+        {sandboxImage && (
+          <div className="flex items-center gap-3 p-2.5 rounded-xl bg-violet-50 border border-violet-200">
+            <img
+              src={sandboxImage}
+              alt="Предпросмотр"
+              className="w-12 h-12 rounded-lg object-cover border border-violet-200 shrink-0"
+            />
+            <span className="text-xs font-semibold text-violet-900 flex-1">
+              Фотография прикреплена и будет отправлена на анализ боту
+            </span>
+            <button
+              type="button"
+              onClick={() => setSandboxImage(null)}
+              className="p-1.5 rounded-lg text-violet-700 hover:bg-violet-100"
+              title="Убрать фото"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        )}
+
+        {/* Input Row */}
+        <div className="flex items-center gap-2">
+          <input
+            ref={sandboxFileInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp"
+            onChange={handleSandboxImageSelect}
+            className="hidden"
+          />
+          <button
+            type="button"
+            disabled={sandboxBusy}
+            onClick={() => sandboxFileInputRef.current?.click()}
+            className="p-2.5 rounded-xl border border-gray-300 bg-gray-50 text-gray-700 hover:bg-gray-100 disabled:opacity-50 shrink-0"
+            title="Прикрепить фото кухни или шкафа (PNG/JPG/WEBP до 5 МБ)"
+          >
+            <ImagePlus className="w-5 h-5" />
+          </button>
+          <input
+            type="text"
+            value={sandboxInput}
+            onChange={(e) => setSandboxInput(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.shiftKey) {
+                e.preventDefault();
+                handleSendSandbox();
+              }
+            }}
+            placeholder="Напишите сообщение от лица покупателя (Enter — отправить)..."
+            className="flex-1 px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500"
+          />
+          <button
+            type="button"
+            disabled={sandboxBusy || (!sandboxInput.trim() && !sandboxImage)}
+            onClick={() => handleSendSandbox()}
+            className="px-4 py-2.5 rounded-xl bg-violet-600 text-white text-xs font-bold hover:bg-violet-700 disabled:opacity-50 flex items-center gap-1.5 shrink-0"
+          >
+            <Send className="w-4 h-4" />
+            Отправить
+          </button>
+        </div>
+      </section>
+
+      {/* 6. Task 5: Active Dialogs & Smart Auto-Pause Management */}
+      <section className="rounded-2xl border border-gray-200 bg-white p-6 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+              <MessageSquare className="w-5 h-5" />
+            </div>
+            <div>
+              <h4 className="text-base font-bold text-gray-900">
+                Диалоги ВКонтакте и управление автопаузой
+              </h4>
+              <p className="text-xs text-gray-500">
+                Бот автоматически замолкает, если в чат ответил живой менеджер (в ВК или через Битрикс24) или сделка перешла на следующую стадию. Здесь можно вернуть бота в любой диалог.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 self-start sm:self-center shrink-0">
+            {dialogs.length > 0 && (
+              <span className="text-xs font-semibold text-gray-500 mr-1">
+                Всего: {dialogs.length} · На паузе: {pausedCount}
+              </span>
+            )}
+            <button
+              type="button"
+              onClick={loadDialogs}
+              className="px-3 py-2 rounded-xl border border-gray-200 text-xs font-bold text-gray-600 hover:bg-gray-100 flex items-center gap-1.5"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${dialogsLoading ? "animate-spin" : ""}`} />
+              Обновить
+            </button>
+          </div>
+        </div>
+
+        {dialogs.length === 0 ? (
+          <div className="py-10 text-center text-gray-400 text-xs font-medium rounded-xl border border-dashed border-gray-200">
+            Активных диалогов ВКонтакте пока нет. Как только покупатель напишет в подключенную группу, диалог появится здесь.
+          </div>
+        ) : (
+          <div className="space-y-3">
+            {dialogs.map((d) => {
+              const busy = togglingPeerId === d.vkPeerId;
+              return (
+                <div
+                  key={d.vkPeerId}
+                  className={`p-4 rounded-xl border transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4 ${
+                    d.isPaused
+                      ? "bg-amber-50/40 border-amber-200"
+                      : "bg-gray-50/60 border-gray-200"
+                  }`}
+                >
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {d.vkDialogUrl ? (
+                        <a
+                          href={d.vkDialogUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-sm font-bold text-blue-600 hover:underline"
+                        >
+                          {d.clientName || `Покупатель ВК #${d.vkPeerId}`}
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      ) : (
+                        <span className="text-sm font-bold text-gray-900">
+                          {d.clientName || `Покупатель ВК #${d.vkPeerId}`}
+                        </span>
+                      )}
+
+                      <span
+                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                          d.isPaused
+                            ? "bg-amber-100 text-amber-800"
+                            : "bg-emerald-100 text-emerald-700"
+                        }`}
+                      >
+                        {d.isPaused ? "На паузе (менеджер)" : "Бот активен"}
+                      </span>
+
+                      {d.leadTemperature && (
+                        <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 text-[11px] font-bold">
+                          {d.leadTemperature}
+                        </span>
+                      )}
+                    </div>
+
+                    {d.isPaused && d.pausedReason && (
+                      <p className="text-xs text-amber-800 font-medium">
+                        Причина паузы: {d.pausedReason}
+                      </p>
+                    )}
+
+                    {d.lastEstimateSummary && (
+                      <p className="text-xs text-gray-700 font-medium truncate">
+                        Расчет: {d.lastEstimateSummary}
+                      </p>
+                    )}
+
+                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-gray-500">
+                      {d.clientPhone && (
+                        <span className="inline-flex items-center gap-1 font-semibold text-gray-700">
+                          <Phone className="w-3 h-3 text-emerald-600" />
+                          {d.clientPhone}
+                        </span>
+                      )}
+                      {d.activeBitrixDealId && (
+                        <span className="inline-flex items-center gap-1">
+                          <Briefcase className="w-3 h-3 text-blue-600" />
+                          Сделка Б24 #{d.activeBitrixDealId}
+                        </span>
+                      )}
+                      {d.activeProjectId && (
+                        <span className="inline-flex items-center gap-1">
+                          <FolderKanban className="w-3 h-3 text-indigo-600" />
+                          Черновик проекта создан
+                        </span>
+                      )}
+                      <span>Сообщений сегодня: {d.dailyReplyCount} / 20</span>
+                      {d.followUpStage > 0 && <span>Дожим: касание {d.followUpStage}/2</span>}
+                    </div>
+                  </div>
+
+                  <div className="shrink-0 flex items-center">
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => handleToggleDialogPause(d)}
+                      className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 disabled:opacity-50 ${
+                        d.isPaused
+                          ? "bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs"
+                          : "border border-gray-300 bg-white text-gray-700 hover:bg-gray-100"
+                      }`}
+                    >
+                      {d.isPaused ? (
+                        <>
+                          <PlayCircle className="w-4 h-4" />
+                          {busy ? "Обновление..." : "Снять паузу / Вернуть бота"}
+                        </>
+                      ) : (
+                        <>
+                          <PauseCircle className="w-4 h-4" />
+                          {busy ? "Обновление..." : "Поставить на паузу"}
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      {/* 7. Monthly Token & Cost Usage Log */}
       <section className="rounded-2xl border border-gray-200 bg-white p-6 space-y-5">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-gray-100 pb-4">
           <div className="flex items-center gap-3">

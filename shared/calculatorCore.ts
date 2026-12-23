@@ -1742,3 +1742,456 @@ export function calculateParametricFurniture(
     assumptions,
   };
 }
+
+// ---------------------------------------------------------------------------
+// 4. THREE-TIER ESTIMATOR («Базовый / Оптима / Премиум»)
+// ---------------------------------------------------------------------------
+
+export interface FurnitureTierSummary {
+  tierKey: "basic" | "optimal" | "premium";
+  tierName: string;
+  tagline: string;
+  facadeLabel: string;
+  hardwareLabel: string;
+  countertopLabel?: string;
+  totalClientPriceRub: number;
+  priceRangeMinRub: number;
+  priceRangeMaxRub: number;
+}
+
+export interface FurnitureThreeTierEstimateResult extends FurnitureEstimateResult {
+  tiers: FurnitureTierSummary[];
+}
+
+export function calculateFurnitureWithTiers(
+  ctx: CompanyPricingContext,
+  req: ParametricFurnitureRequest,
+  defaultProfile = "retail",
+  defaultCalcOverride = "auto",
+): FurnitureThreeTierEstimateResult {
+  const baseEstimate = calculateParametricFurniture(ctx, req, defaultProfile, defaultCalcOverride);
+  const isKitchen = req.furniture_type === "kitchen";
+
+  const basicReq: ParametricFurnitureRequest = {
+    ...req,
+    facade_type: "ЛДСП",
+    hardware_tier: "standard",
+    countertop_type: isKitchen ? "laminated" : req.countertop_type,
+  };
+
+  const optimalFacade =
+    req.facade_type && !req.facade_type.toLowerCase().includes("лдсп") && !req.facade_type.toLowerCase().includes("эмал")
+      ? req.facade_type
+      : "Пленка";
+  const optimalReq: ParametricFurnitureRequest = {
+    ...req,
+    facade_type: optimalFacade,
+    hardware_tier: "comfort",
+    countertop_type: isKitchen ? "laminated" : req.countertop_type,
+  };
+
+  const premiumReq: ParametricFurnitureRequest = {
+    ...req,
+    facade_type: "Эмаль",
+    hardware_tier: "premium",
+    countertop_type: isKitchen ? "compact" : req.countertop_type,
+  };
+
+  const basicEst = calculateParametricFurniture(ctx, basicReq, defaultProfile, defaultCalcOverride);
+  const optimalEst = calculateParametricFurniture(ctx, optimalReq, defaultProfile, defaultCalcOverride);
+  const premiumEst = calculateParametricFurniture(ctx, premiumReq, defaultProfile, defaultCalcOverride);
+
+  // Guarantee monotonic logical progression basic <= optimal <= premium even if custom grids overlap
+  const basicTotal = basicEst.totalClientPriceRub;
+  const optimalTotal = Math.max(optimalEst.totalClientPriceRub, Math.round(basicTotal * 1.15));
+  const premiumTotal = Math.max(premiumEst.totalClientPriceRub, Math.round(optimalTotal * 1.25));
+
+  const tiers: FurnitureTierSummary[] = [
+    {
+      tierKey: "basic",
+      tierName: "Базовый (Эконом)",
+      tagline: "Практичное решение для ограниченного бюджета",
+      facadeLabel: "ЛДСП (листовые фасады)",
+      hardwareLabel: "Стандарт (надежная базовая фурнитура)",
+      ...(isKitchen ? { countertopLabel: "Влагостойкая пластиковая 38 мм" } : {}),
+      totalClientPriceRub: basicTotal,
+      priceRangeMinRub: Math.round((basicTotal * 0.94) / 100) * 100,
+      priceRangeMaxRub: Math.round((basicTotal * 1.06) / 100) * 100,
+    },
+    {
+      tierKey: "optimal",
+      tierName: "Оптима (Стандарт)",
+      tagline: "Лучший баланс цены, внешнего вида и комфорта",
+      facadeLabel: optimalFacade === "Пленка" ? "МДФ в пленке ПВХ" : optimalFacade,
+      hardwareLabel: "Комфорт (плавное закрывание с доводчиками)",
+      ...(isKitchen ? { countertopLabel: "Влагостойкая пластиковая 38 мм (премиум декор)" } : {}),
+      totalClientPriceRub: optimalTotal,
+      priceRangeMinRub: Math.round((optimalTotal * 0.94) / 100) * 100,
+      priceRangeMaxRub: Math.round((optimalTotal * 1.06) / 100) * 100,
+    },
+    {
+      tierKey: "premium",
+      tierName: "Премиум",
+      tagline: "Максимум долговечности, плавности и дизайнерского вида",
+      facadeLabel: "МДФ в эмали",
+      hardwareLabel: "Премиум (Blum / Hettich с доводчиками)",
+      ...(isKitchen ? { countertopLabel: "Компакт-плита / искусственный камень" } : {}),
+      totalClientPriceRub: premiumTotal,
+      priceRangeMinRub: Math.round((premiumTotal * 0.94) / 100) * 100,
+      priceRangeMaxRub: Math.round((premiumTotal * 1.06) / 100) * 100,
+    },
+  ];
+
+  return {
+    ...baseEstimate,
+    tiers,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 5. DRAFT PROJECT BUILDER FOR MEBEL-PLAN (OPENS IN CALCULATOR & 3D)
+// ---------------------------------------------------------------------------
+
+export function buildDraftProjectFromEstimate(params: {
+  projectId: string;
+  companyId: string;
+  req: ParametricFurnitureRequest;
+  estimate: FurnitureThreeTierEstimateResult;
+  vkGroupId: string;
+  vkPeerId?: string;
+  clientName?: string;
+  clientPhone?: string;
+  clientComment?: string;
+  leadTemperature?: string;
+  preferredCallTime?: string;
+  bitrixDealId?: string;
+  existingProject?: any;
+}): Record<string, any> {
+  const {
+    projectId,
+    companyId,
+    req,
+    estimate,
+    vkGroupId,
+    vkPeerId,
+    clientName,
+    clientPhone,
+    clientComment,
+    leadTemperature,
+    preferredCallTime,
+    bitrixDealId,
+    existingProject,
+  } = params;
+
+  const nowIso = new Date().toISOString();
+  const vkDialogUrl = vkPeerId
+    ? `https://vk.com/gim${vkGroupId}?sel=${vkPeerId}`
+    : `https://vk.com/club${vkGroupId}`;
+  const displayName = (clientName || existingProject?.clientInfo?.name || `Клиент ВК #${vkPeerId || "чат"}`).trim();
+  const projectName = `ВК (ИИ): ${displayName} — ${estimate.furnitureLabel} (${estimate.dimensionsSummary})`;
+
+  const widthMm = Math.max(400, Math.min(12000, Math.round(Number(req.width_mm) || 2000)));
+  const isKitchen = req.furniture_type === "kitchen";
+  const isSliding = req.furniture_type === "wardrobe_sliding";
+  const heightMm = Math.max(
+    400,
+    Math.min(3400, Math.round(Number(req.height_mm) || (isKitchen ? (req.anthresole ? 2500 : 2160) : 2400))),
+  );
+  const depthMm = Math.max(250, Math.min(900, Math.round(Number(req.depth_mm) || 600)));
+  const thickness = Number(req.carcass_thickness_mm) || 16;
+  const facadeThickness = Number(req.facade_thickness_mm) || 18;
+  const carcassBrand = (req.carcass_brand || "ЛДСП").trim();
+  const facadeLabel = (req.facade_type || "МДФ Пленка").trim();
+
+  // Build real panel details so the Cutting / Summary tab renders immediately
+  const carcassDetails: SharedDetail[] = [];
+  const hdfDetails: SharedDetail[] = [];
+  const facadeDetails: SharedDetail[] = [];
+  let seq = 1;
+  const addC = (name: string, w: number, h: number) =>
+    carcassDetails.push(makeDetail(`ai_c_${seq++}`, "ЛДСП", name, w, h, thickness, 2));
+  const addH = (name: string, w: number, h: number) =>
+    hdfDetails.push(makeDetail(`ai_h_${seq++}`, "ХДФ", name, w, h, 3, 0));
+  const addF = (name: string, w: number, h: number) =>
+    facadeDetails.push(makeDetail(`ai_f_${seq++}`, "Фасад", name, w, h, facadeThickness, 4));
+
+  const kitchenModules: any[] = [];
+  if (isKitchen) {
+    const wall2 =
+      req.layout_shape === "l_shaped" || req.layout_shape === "u_shaped"
+        ? Math.max(0, Number(req.second_wall_mm) || 1400)
+        : 0;
+    const totalLen = widthMm + Math.max(0, wall2 - 600);
+    const modCount = Math.max(2, Math.round(totalLen / 600));
+    const modW = Math.round(totalLen / modCount);
+    let cursorX = 0;
+
+    for (let i = 0; i < modCount; i++) {
+      addC(`Боковина нижн. #${i + 1}`, 520, 720);
+      addC(`Боковина нижн. #${i + 1}`, 520, 720);
+      addC(`Дно нижн. #${i + 1}`, modW - thickness * 2, 520);
+      addC(`Полка нижн. #${i + 1}`, modW - thickness * 2, 490);
+      addH(`Задняя стенка нижн. #${i + 1}`, modW - 4, 716);
+      addF(`Фасад нижн. #${i + 1}`, modW - 4, 716);
+
+      kitchenModules.push({
+        id: `ai_lower_${i + 1}`,
+        name: i === 0 ? "Тумба под мойку" : i === 1 ? "Тумба с ящиками" : `Нижний шкаф ${modW}`,
+        category: "lower",
+        filling: i === 0 ? "sink" : i === 1 ? "drawers_3" : modW > 650 ? "doors_2" : "doors_1",
+        width: modW,
+        height: 720,
+        depth: 520,
+        x: cursorX,
+        y: 100,
+        z: 0,
+        wall: "back",
+        rotationY: 0,
+      });
+
+      if (req.upper_cabinets !== false) {
+        const upH = req.anthresole ? 920 : 720;
+        addC(`Боковина верх. #${i + 1}`, 300, upH);
+        addC(`Боковина верх. #${i + 1}`, 300, upH);
+        addC(`Дно/Крыша верх. #${i + 1}`, modW - thickness * 2, 300);
+        addC(`Дно/Крыша верх. #${i + 1}`, modW - thickness * 2, 300);
+        addH(`Задняя стенка верх. #${i + 1}`, modW - 4, upH - 4);
+        addF(`Фасад верх. #${i + 1}`, modW - 4, upH - 4);
+
+        kitchenModules.push({
+          id: `ai_upper_${i + 1}`,
+          name: i === 0 ? "Шкаф-сушка" : `Верхний шкаф ${modW}`,
+          category: "upper",
+          filling: i === 0 ? "upper_dryer" : modW > 650 ? "upper_doors_2" : "upper_doors_1",
+          width: modW,
+          height: upH,
+          depth: 300,
+          x: cursorX,
+          y: 1460,
+          z: 0,
+          wall: "back",
+          rotationY: 0,
+        });
+      }
+      cursorX += modW;
+    }
+  } else {
+    const sections = Math.max(2, Math.min(6, Math.round(Number(req.sections_count) || Math.round(widthMm / 650))));
+    const secW = Math.round((widthMm - thickness * (sections + 1)) / sections);
+    addC("Боковина левая", depthMm, heightMm);
+    addC("Боковина правая", depthMm, heightMm);
+    addC("Крыша", widthMm - thickness * 2, depthMm);
+    addC("Дно", widthMm - thickness * 2, depthMm);
+    addH("Задняя стенка", widthMm - 6, heightMm - 86);
+    for (let s = 1; s < sections; s++) addC(`Перегородка #${s}`, depthMm - 30, heightMm - 80);
+    for (let s = 0; s < sections; s++) {
+      for (let p = 0; p < 4; p++) addC(`Полка С${s + 1}.${p + 1}`, secW, depthMm - 40);
+    }
+    const doors = isSliding ? Math.max(2, Math.round(widthMm / 850)) : Math.max(2, Math.round(widthMm / 480));
+    const doorW = Math.round(widthMm / doors) - 4;
+    for (let d = 0; d < doors; d++) addF(`Фасад #${d + 1}`, doorW, heightMm - 80);
+  }
+
+  const carcassKey = `ЛДСП|${thickness}|${carcassBrand}`;
+  const hdfKey = `ХДФ|3|Белый`;
+  const facadeKey = `Фасад|${facadeThickness}|${facadeLabel}`;
+
+  const sumArea = (arr: SharedDetail[]) => Number(arr.reduce((s, d) => s + d.area, 0).toFixed(2));
+  const sumEdge = (arr: SharedDetail[]) => Number(arr.reduce((s, d) => s + d.edgeLength, 0).toFixed(2));
+
+  const results: Record<string, any> = {
+    [carcassKey]: {
+      type: "ЛДСП",
+      name: `Корпус ${carcassBrand}`,
+      color: carcassBrand,
+      thickness,
+      area: sumArea(carcassDetails),
+      edgeLength: sumEdge(carcassDetails),
+      details: carcassDetails,
+    },
+    [hdfKey]: {
+      type: "ХДФ",
+      name: "ХДФ 3 мм",
+      color: "Белый",
+      thickness: 3,
+      area: sumArea(hdfDetails),
+      edgeLength: 0,
+      details: hdfDetails,
+    },
+    [facadeKey]: {
+      type: "Фасад",
+      name: `Фасад (${facadeLabel})`,
+      color: facadeLabel,
+      thickness: facadeThickness,
+      area: sumArea(facadeDetails),
+      edgeLength: sumEdge(facadeDetails),
+      details: facadeDetails,
+    },
+  };
+
+  const sectionsCount = Math.max(2, Math.min(6, Math.round(Number(req.sections_count) || Math.round(widthMm / 650))));
+  const sectionW = Math.round((widthMm - thickness * (sectionsCount + 1)) / sectionsCount);
+  const constructorScene = {
+    version: 1,
+    projectName,
+    mode: isKitchen ? "kitchen" : "wardrobe",
+    room: {
+      width: Math.max(3000, widthMm + 800),
+      height: Math.max(2700, heightMm + 200),
+      depth: Math.max(2400, (req.second_wall_mm || 1600) + 800),
+    },
+    wardrobe: {
+      width: widthMm,
+      height: heightMm,
+      depth: depthMm,
+      plinthHeight: 80,
+      thickness,
+      hasRoof: true,
+      hasBottom: true,
+      hasLeftSide: true,
+      hasRightSide: true,
+      hasBackHDF: true,
+      doorType: isSliding ? "sliding" : "swing",
+      slidingDoorsCount: Math.max(2, Math.min(5, Math.round(widthMm / 850))),
+      mirrorDoors: [],
+      sections: Array.from({ length: sectionsCount }).map((_, idx) => ({
+        id: `sec_${idx + 1}`,
+        name: `Секция ${idx + 1}`,
+        width: sectionW,
+        shelvesCount: idx % 2 === 0 ? 5 : 2,
+        drawersCount: idx === 0 ? Math.min(5, Number(req.drawers_count ?? 2)) : 0,
+        drawerHeight: 180,
+        hasRodTop: idx % 2 === 1,
+        hasRodMid: false,
+        hasPantograph: false,
+        hasShoeRack: false,
+      })),
+    },
+    kitchenModules,
+    materials: {
+      carcassDecor: carcassBrand,
+      facadeDecor: facadeLabel,
+      worktopThickness: 38,
+    },
+  };
+
+  const b24DealStr = bitrixDealId ? String(bitrixDealId) : existingProject?.bitrix24DealId || "";
+  const b24DealNum = b24DealStr && /^\d+$/.test(b24DealStr) ? Number(b24DealStr) : null;
+
+  const summaryRows = estimate.breakdown.map((b, idx) => ({
+    id: `ai_row_${idx + 1}`,
+    type: "material",
+    name: b.title,
+    sub: b.spec,
+    decor: "-",
+    qty: "1 компл.",
+    price: b.clientPriceRub,
+    total: b.clientPriceRub,
+    coef: 1,
+  }));
+
+  const mergedClientInfo = {
+    name: displayName,
+    phone: clientPhone || existingProject?.clientInfo?.phone || "",
+    comment: clientComment || existingProject?.clientInfo?.comment || "",
+    leadTemperature: leadTemperature || existingProject?.clientInfo?.leadTemperature || "",
+    preferredCallTime: preferredCallTime || existingProject?.clientInfo?.preferredCallTime || "",
+    vkDialogUrl,
+  };
+
+  return {
+    ...(existingProject || {}),
+    id: projectId,
+    name: projectName,
+    createdAt: existingProject?.createdAt || nowIso,
+    updatedAt: nowIso,
+    createdBy: "vk_ai_bot",
+    createdByName: "ИИ-менеджер ВКонтакте",
+    status: existingProject?.status || "draft",
+    source: "ВК (ИИ-менеджер)",
+    type: isKitchen ? "Кухня" : isSliding ? "Шкаф-купе" : "Шкаф",
+    companyId,
+    totalPrice: estimate.totalClientPriceRub,
+    vkDialogUrl,
+    bitrix24DealId: b24DealStr || undefined,
+    b24DealId: b24DealNum,
+    clientInfo: mergedClientInfo,
+    constructorScene,
+    summary: {
+      totalPrice: estimate.totalClientPriceRub,
+      furnitureLabel: estimate.furnitureLabel,
+      dimensionsSummary: estimate.dimensionsSummary,
+      tiers: estimate.tiers,
+      vkDialogUrl,
+    },
+    data: {
+      ...(existingProject?.data || {}),
+      companyId,
+      projectName,
+      clientName: mergedClientInfo.name,
+      clientPhone: mergedClientInfo.phone,
+      comment: mergedClientInfo.comment,
+      vkDialogUrl,
+      bitrix24DealId: b24DealStr || undefined,
+      b24DealId: b24DealNum,
+      furnitureType: isKitchen ? "Кухня" : isSliding ? "Шкаф-купе" : "Шкаф",
+      calcMode: estimate.calcMethodUsed,
+      results,
+      summaryRows,
+      constructorScene,
+      aiEstimate: estimate,
+      aiRequestParams: req,
+      selectedDecor: {
+        [carcassKey]: carcassBrand,
+        [hdfKey]: "ХДФ|Белый",
+        [facadeKey]: facadeLabel,
+      },
+      facadeType: {
+        [facadeKey]: facadeLabel.toLowerCase().includes("лдсп") ? "sheet" : "custom",
+      },
+      sheetConfigs: {
+        [carcassKey]: { width: 2800, height: 2070, name: carcassBrand },
+        [hdfKey]: { width: 2440, height: 1830, name: "ХДФ" },
+        [facadeKey]: { width: 2800, height: 2070, name: facadeLabel },
+      },
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 6. VK MESSAGE SANITIZER & RUSSIAN PHONE PARSER
+// ---------------------------------------------------------------------------
+
+export function stripMarkdownForVk(input: string): string {
+  if (!input) return "";
+  let text = String(input);
+  // Remove fenced code blocks markers while preserving inner text
+  text = text.replace(/```[a-zA-Z0-9_-]*\n?/g, "").replace(/```/g, "");
+  // Convert markdown links [label](url) -> label (url)
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, "$1 ($2)");
+  // Remove ATX headings (#, ##, ###, etc.) at line start
+  text = text.replace(/^\s*#{1,6}\s+/gm, "");
+  // Convert leading bullet asterisks "* item" to clean bullet "• item"
+  text = text.replace(/^\s*\*\s+/gm, "• ");
+  // Remove bold/italic/code symbols (** __ * ` #)
+  text = text.replace(/\*\*/g, "");
+  text = text.replace(/__/g, "");
+  text = text.replace(/`+/g, "");
+  text = text.replace(/\*/g, "");
+  text = text.replace(/#{2,}/g, "");
+  // Collapse excessive blank lines
+  text = text.replace(/\n{3,}/g, "\n\n").trim();
+  return text;
+}
+
+export function extractRussianPhone(text: string): string | null {
+  if (!text) return null;
+  const match = text.match(/(?:\+7|8|7)[\s\-().]*\d{3}[\s\-().]*\d{3}[\s\-().]*\d{2}[\s\-().]*\d{2}/);
+  if (!match) return null;
+  const digits = match[0].replace(/\D+/g, "");
+  if (digits.length !== 11) return null;
+  const normalized10 = digits.startsWith("8") || digits.startsWith("7") ? digits.slice(1) : digits;
+  if (normalized10.length !== 10) return null;
+  return `+7 (${normalized10.slice(0, 3)}) ${normalized10.slice(3, 6)}-${normalized10.slice(6, 8)}-${normalized10.slice(8, 10)}`;
+}
+
