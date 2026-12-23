@@ -41,7 +41,9 @@ import {
   Warehouse,
   Truck,
   DollarSign,
-  History
+  History,
+  Bot,
+  Wallet
 } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { SystemNewsItem } from "../Notifications/NotificationCenterModal";
@@ -275,6 +277,142 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
   });
   const [savingSettings, setSavingSettings] = useState(false);
   const [toggling3DForAll, setToggling3DForAll] = useState(false);
+
+  // SuperAdmin VK AI Manager Tariffs & Company Balances
+  const [aiSystemSettings, setAiSystemSettings] = useState({
+    aiTariffInputRubPer1k: 0.4,
+    aiTariffOutputRubPer1k: 1.2,
+    welcomeAiBonusRub: 100,
+  });
+  const [savingAiSettings, setSavingAiSettings] = useState(false);
+  const [aiBalances, setAiBalances] = useState<
+    Record<string, { aiBalanceRub: number; totalTokensUsed: number; isActive: boolean; vkGroupId: string }>
+  >({});
+  const [aiTopUpModal, setAiTopUpModal] = useState<{
+    companyId: string;
+    companyName: string;
+    currentBalance: number;
+  } | null>(null);
+  const [aiTopUpAmount, setAiTopUpAmount] = useState("500");
+  const [aiTopUpNote, setAiTopUpNote] = useState("Пополнение ИИ-баланса суперадминистратором");
+  const [submittingAiTopUp, setSubmittingAiTopUp] = useState(false);
+
+  const getSuperAdminAuthHeaders = (): Record<string, string> => {
+    const token =
+      localStorage.getItem("auth_token") ||
+      localStorage.getItem("token") ||
+      localStorage.getItem("meb_auth_token") ||
+      "";
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    return headers;
+  };
+
+  const loadAiAdminData = async () => {
+    const headers = getSuperAdminAuthHeaders();
+    try {
+      const [settingsRes, balancesRes] = await Promise.all([
+        fetch("/api/admin/vk-bot/settings", { headers }),
+        fetch("/api/admin/vk-bot/balances", { headers }),
+      ]);
+      if (settingsRes.ok) {
+        const sJson = await settingsRes.json();
+        if (sJson?.settings) {
+          setAiSystemSettings({
+            aiTariffInputRubPer1k: Number(sJson.settings.aiTariffInputRubPer1k ?? 0.4),
+            aiTariffOutputRubPer1k: Number(sJson.settings.aiTariffOutputRubPer1k ?? 1.2),
+            welcomeAiBonusRub: Number(sJson.settings.welcomeAiBonusRub ?? 100),
+          });
+        }
+      }
+      if (balancesRes.ok) {
+        const bJson = await balancesRes.json();
+        if (bJson?.balances && typeof bJson.balances === "object") {
+          setAiBalances(bJson.balances);
+        }
+      }
+    } catch (e) {
+      console.warn("Failed to load SuperAdmin AI settings/balances:", e);
+    }
+  };
+
+  useEffect(() => {
+    loadAiAdminData();
+  }, []);
+
+  const handleSaveAiSystemSettings = async () => {
+    setSavingAiSettings(true);
+    try {
+      const res = await fetch("/api/admin/vk-bot/settings", {
+        method: "PUT",
+        headers: getSuperAdminAuthHeaders(),
+        body: JSON.stringify({
+          aiTariffInputRubPer1k: Number(aiSystemSettings.aiTariffInputRubPer1k),
+          aiTariffOutputRubPer1k: Number(aiSystemSettings.aiTariffOutputRubPer1k),
+          welcomeAiBonusRub: Number(aiSystemSettings.welcomeAiBonusRub),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error || "Ошибка сохранения тарифов ИИ");
+      }
+      if (json?.settings) {
+        setAiSystemSettings({
+          aiTariffInputRubPer1k: Number(json.settings.aiTariffInputRubPer1k),
+          aiTariffOutputRubPer1k: Number(json.settings.aiTariffOutputRubPer1k),
+          welcomeAiBonusRub: Number(json.settings.welcomeAiBonusRub),
+        });
+      }
+      showToast("Тарифы ИИ-менеджера и приветственный бонус сохранены!");
+    } catch (e: any) {
+      showToast(e?.message || "Ошибка сохранения тарифов ИИ", "error");
+    } finally {
+      setSavingAiSettings(false);
+    }
+  };
+
+  const handleSubmitAiTopUp = async () => {
+    if (!aiTopUpModal) return;
+    const amountNum = Number(aiTopUpAmount);
+    if (!Number.isFinite(amountNum) || amountNum <= 0 || amountNum > 1000000) {
+      showToast("Укажите корректную сумму от 1 до 1 000 000 ₽", "error");
+      return;
+    }
+    setSubmittingAiTopUp(true);
+    try {
+      const res = await fetch("/api/vk-bot/topup", {
+        method: "POST",
+        headers: getSuperAdminAuthHeaders(),
+        body: JSON.stringify({
+          companyId: aiTopUpModal.companyId,
+          amountRub: amountNum,
+          note: aiTopUpNote.trim(),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error || "Не удалось пополнить ИИ-баланс");
+      }
+      const nextBalance = Number(json.aiBalanceRub ?? aiTopUpModal.currentBalance + amountNum);
+      setAiBalances((prev) => ({
+        ...prev,
+        [aiTopUpModal.companyId]: {
+          aiBalanceRub: nextBalance,
+          totalTokensUsed: prev[aiTopUpModal.companyId]?.totalTokensUsed ?? 0,
+          isActive: prev[aiTopUpModal.companyId]?.isActive ?? false,
+          vkGroupId: prev[aiTopUpModal.companyId]?.vkGroupId ?? "",
+        },
+      }));
+      showToast(
+        `ИИ-баланс компании «${aiTopUpModal.companyName}» пополнен на ${amountNum.toLocaleString("ru-RU")} ₽ (итого ${nextBalance.toLocaleString("ru-RU")} ₽)`,
+      );
+      setAiTopUpModal(null);
+    } catch (e: any) {
+      showToast(e?.message || "Ошибка пополнения ИИ-баланса", "error");
+    } finally {
+      setSubmittingAiTopUp(false);
+    }
+  };
 
   // Social Cross-Posting (Telegram + VK) State
   const [socialConfig, setSocialConfig] = useState({
@@ -2046,6 +2184,46 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
                                 ? "ВКЛЮЧЕН"
                                 : "СКРЫТ"}
                           </button>
+                        </div>
+
+                        {/* VK AI Manager Balance Row */}
+                        <div className="flex items-center justify-between text-xs font-bold pt-1.5 border-t border-gray-200/70 gap-2">
+                          <span className="flex items-center gap-1.5 text-gray-700 min-w-0">
+                            <Bot className="w-3.5 h-3.5 text-violet-600 shrink-0" />
+                            <span className="truncate">ИИ-баланс ВК:</span>
+                          </span>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <span
+                              className={cn(
+                                "px-2 py-0.5 rounded-lg text-[11px] font-extrabold",
+                                (aiBalances[comp.id]?.aiBalanceRub ?? 0) > 0
+                                  ? "bg-violet-100 text-violet-800"
+                                  : "bg-gray-200 text-gray-600"
+                              )}
+                            >
+                              {(aiBalances[comp.id]?.aiBalanceRub ?? 0).toLocaleString("ru-RU", {
+                                minimumFractionDigits: 2,
+                                maximumFractionDigits: 2,
+                              })} ₽
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setAiTopUpAmount("500");
+                                setAiTopUpNote("Пополнение ИИ-баланса суперадминистратором");
+                                setAiTopUpModal({
+                                  companyId: comp.id,
+                                  companyName: comp.name || comp.id,
+                                  currentBalance: aiBalances[comp.id]?.aiBalanceRub ?? 0,
+                                });
+                              }}
+                              className="px-2 py-1 rounded-lg text-[10px] font-extrabold bg-violet-600 hover:bg-violet-700 text-white transition-all cursor-pointer flex items-center gap-1 shadow-2xs"
+                              title="Пополнить ИИ-баланс компании"
+                            >
+                              <Wallet className="w-3 h-3" />
+                              <span>Пополнить</span>
+                            </button>
+                          </div>
                         </div>
                       </div>
                     </div>
@@ -4038,6 +4216,120 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
               </button>
             </div>
 
+            {/* VK AI Manager Tariffs & Welcome Bonus */}
+            <div className="space-y-4 p-6 rounded-2xl bg-violet-50/50 border border-violet-200/80">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-extrabold text-gray-900 flex items-center gap-2">
+                    <Bot className="w-4 h-4 text-violet-600" />
+                    <span>ИИ-менеджер ВКонтакте: тарифы и приветственный бонус</span>
+                  </h3>
+                  <p className="text-xs text-gray-600 mt-0.5">
+                    Списание с баланса компаний идет по этим тарифам сразу после сохранения (без перезапуска сервера).
+                  </p>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="text-xs font-bold text-gray-700 block mb-1.5">
+                    Входные токены (input), ₽ / 1 000:
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={aiSystemSettings.aiTariffInputRubPer1k}
+                    onChange={(e) =>
+                      setAiSystemSettings({
+                        ...aiSystemSettings,
+                        aiTariffInputRubPer1k: Number(e.target.value),
+                      })
+                    }
+                    className="w-full px-3.5 py-2.5 bg-white border border-violet-200 rounded-xl text-sm font-mono font-bold focus:outline-hidden focus:border-violet-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-gray-700 block mb-1.5">
+                    Выходные токены (output), ₽ / 1 000:
+                  </label>
+                  <input
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={aiSystemSettings.aiTariffOutputRubPer1k}
+                    onChange={(e) =>
+                      setAiSystemSettings({
+                        ...aiSystemSettings,
+                        aiTariffOutputRubPer1k: Number(e.target.value),
+                      })
+                    }
+                    className="w-full px-3.5 py-2.5 bg-white border border-violet-200 rounded-xl text-sm font-mono font-bold focus:outline-hidden focus:border-violet-600"
+                  />
+                </div>
+
+                <div>
+                  <label className="text-xs font-bold text-gray-700 block mb-1.5">
+                    Приветственный бонус новым компаниям, ₽:
+                  </label>
+                  <input
+                    type="number"
+                    step="10"
+                    min="0"
+                    value={aiSystemSettings.welcomeAiBonusRub}
+                    onChange={(e) =>
+                      setAiSystemSettings({
+                        ...aiSystemSettings,
+                        welcomeAiBonusRub: Number(e.target.value),
+                      })
+                    }
+                    className="w-full px-3.5 py-2.5 bg-white border border-violet-200 rounded-xl text-sm font-mono font-bold focus:outline-hidden focus:border-violet-600"
+                  />
+                </div>
+              </div>
+
+              {(() => {
+                const avgInputK = 6; // ~6 000 input tokens per full multi-turn dialog with photo
+                const avgOutputK = 1.2; // ~1 200 output tokens per full dialog
+                const estDialogRub =
+                  avgInputK * Math.max(0, Number(aiSystemSettings.aiTariffInputRubPer1k) || 0) +
+                  avgOutputK * Math.max(0, Number(aiSystemSettings.aiTariffOutputRubPer1k) || 0);
+                const estDialogsOnBonus =
+                  estDialogRub > 0
+                    ? Math.floor((Math.max(0, Number(aiSystemSettings.welcomeAiBonusRub) || 0)) / estDialogRub)
+                    : 0;
+                return (
+                  <div className="p-3.5 rounded-xl bg-white border border-violet-200/70 text-xs text-gray-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <span className="font-bold text-violet-900">Ориентир стоимости 1 среднего диалога</span>{" "}
+                      <span className="text-gray-500">(~6 000 входных + 1 200 выходных токенов):</span>{" "}
+                      <strong className="text-violet-700 font-mono">
+                        ~{estDialogRub.toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽
+                      </strong>
+                    </div>
+                    {estDialogRub > 0 && aiSystemSettings.welcomeAiBonusRub > 0 && (
+                      <span className="text-[11px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg shrink-0">
+                        Бонуса хватит ≈ на {estDialogsOnBonus} диалогов
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
+
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={handleSaveAiSystemSettings}
+                  disabled={savingAiSettings}
+                  className="px-6 py-2.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-extrabold shadow-md shadow-violet-200 transition-all cursor-pointer flex items-center gap-2 disabled:opacity-60"
+                >
+                  <Save className="w-4 h-4" />
+                  <span>{savingAiSettings ? "Сохранение..." : "Сохранить тарифы ИИ"}</span>
+                </button>
+              </div>
+            </div>
+
             {/* Email Notification Address */}
             <div className="space-y-4 p-6 rounded-2xl bg-gray-50 border border-gray-200/80">
               <h3 className="text-sm font-extrabold text-gray-900 flex items-center gap-2">
@@ -4601,6 +4893,112 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
                 className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-extrabold shadow-md shadow-indigo-200 transition-all cursor-pointer disabled:opacity-50"
               >
                 {isSubmittingProposal ? "Отправка..." : "Отправить предложение"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: SuperAdmin Top-Up Company AI Balance */}
+      {aiTopUpModal && (
+        <div
+          className="fixed inset-0 z-[1200] flex items-center justify-center p-4 bg-black/50 backdrop-blur-xs animate-in fade-in duration-200"
+          onClick={() => !submittingAiTopUp && setAiTopUpModal(null)}
+        >
+          <div
+            className="bg-white rounded-3xl p-6 max-w-md w-full shadow-2xl border border-gray-100 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-violet-100 text-violet-700 flex items-center justify-center shrink-0">
+                  <Wallet className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-base font-black text-gray-900">Пополнить ИИ-баланс</h3>
+                  <p className="text-xs text-gray-500 font-semibold truncate max-w-[260px]">
+                    {aiTopUpModal.companyName}
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={submittingAiTopUp}
+                onClick={() => setAiTopUpModal(null)}
+                className="p-1.5 hover:bg-gray-100 rounded-full text-gray-400 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-2xl bg-violet-50 border border-violet-200/70 flex items-center justify-between text-xs">
+              <span className="font-bold text-violet-900">Текущий ИИ-баланс:</span>
+              <span className="font-mono font-black text-violet-700 text-sm">
+                {aiTopUpModal.currentBalance.toLocaleString("ru-RU", {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })} ₽
+              </span>
+            </div>
+
+            <div className="space-y-2">
+              <label className="text-xs font-bold text-gray-700 block">Сумма пополнения (₽):</label>
+              <div className="flex flex-wrap gap-1.5 mb-2">
+                {[300, 500, 1000, 3000].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => setAiTopUpAmount(String(preset))}
+                    className={cn(
+                      "px-3 py-1.5 rounded-xl text-xs font-bold border transition-all cursor-pointer",
+                      Number(aiTopUpAmount) === preset
+                        ? "bg-violet-600 text-white border-violet-600"
+                        : "bg-gray-50 text-gray-700 border-gray-200 hover:bg-violet-50 hover:border-violet-200"
+                    )}
+                  >
+                    +{preset.toLocaleString("ru-RU")} ₽
+                  </button>
+                ))}
+              </div>
+              <input
+                type="number"
+                min="1"
+                max="1000000"
+                step="1"
+                value={aiTopUpAmount}
+                onChange={(e) => setAiTopUpAmount(e.target.value)}
+                className="w-full px-4 py-2.5 bg-gray-50 border border-gray-300 rounded-xl text-sm font-mono font-bold focus:outline-hidden focus:border-violet-600"
+                placeholder="500"
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-bold text-gray-700 block">Комментарий (для журнала):</label>
+              <input
+                type="text"
+                value={aiTopUpNote}
+                onChange={(e) => setAiTopUpNote(e.target.value)}
+                className="w-full px-3.5 py-2 bg-gray-50 border border-gray-300 rounded-xl text-xs font-medium focus:outline-hidden focus:border-violet-600"
+                placeholder="Оплата по счету / бонус"
+              />
+            </div>
+
+            <div className="pt-3 border-t border-gray-100 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={submittingAiTopUp}
+                onClick={() => setAiTopUpModal(null)}
+                className="px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs font-bold transition-all cursor-pointer"
+              >
+                Отмена
+              </button>
+              <button
+                type="button"
+                disabled={submittingAiTopUp || !Number(aiTopUpAmount) || Number(aiTopUpAmount) <= 0}
+                onClick={handleSubmitAiTopUp}
+                className="px-5 py-2.5 bg-violet-600 hover:bg-violet-700 text-white rounded-xl text-xs font-extrabold shadow-md shadow-violet-200 transition-all cursor-pointer disabled:opacity-50"
+              >
+                {submittingAiTopUp ? "Начисление..." : `Начислить ${Number(aiTopUpAmount || 0).toLocaleString("ru-RU")} ₽`}
               </button>
             </div>
           </div>

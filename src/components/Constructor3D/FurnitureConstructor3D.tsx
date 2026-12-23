@@ -57,6 +57,7 @@ import {
   STANDARD_KITCHEN_MODULE_LIBRARY,
   ROOM_OBSTACLE_LIBRARY,
   createDefaultConstructorScene,
+  normalizeConstructorScene,
   createDemoKitchenModules,
   generateSceneBOM,
   computeKitchenWorktopCut,
@@ -144,7 +145,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
     return [];
   }, [rawCatalogMaterials]);
   const [scene, setScene] = useState<ConstructorSceneData>(() =>
-    initialScene ? JSON.parse(JSON.stringify(initialScene)) : createDefaultConstructorScene()
+    initialScene ? normalizeConstructorScene(JSON.parse(JSON.stringify(initialScene))) : createDefaultConstructorScene()
   );
 
   const [outsourcedItems, setOutsourcedItems] = useState<any[]>(
@@ -282,7 +283,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
   // Synchronize if initialScene prop updates
   useEffect(() => {
     if (initialScene) {
-      setScene(JSON.parse(JSON.stringify(initialScene)));
+      setScene(normalizeConstructorScene(JSON.parse(JSON.stringify(initialScene))));
     }
   }, [initialScene]);
 

@@ -6,6 +6,7 @@ import {
   extractPublicPricelists,
   calculateFurnitureWithTiers,
   buildDraftProjectFromEstimate,
+  buildThreeTierVariantProjects,
   stripMarkdownForVk,
   extractRussianPhone,
   type CompanyPricingContext,
@@ -65,6 +66,7 @@ interface VkDialogSessionRecord {
   activeBitrixDealId: string | null;
   activeBitrixContactId: string | null;
   activeProjectId: string | null;
+  activeVariantGroupId: string | null;
   initialDealStageId: string | null;
   clientName: string | null;
   clientPhone: string | null;
@@ -152,7 +154,7 @@ function getMoscowDateAndHour(now = new Date()): { dateStr: string; hour: number
   return { dateStr: `${y}-${m}-${d}`, hour: msk.getUTCHours() };
 }
 
-function parseTariffs(): { inputRubPer1k: number; outputRubPer1k: number } {
+function parseEnvTariffs(): { inputRubPer1k: number; outputRubPer1k: number } {
   const inputRaw = Number(process.env.AI_TARIFF_INPUT_RUB_PER_1K);
   const outputRaw = Number(process.env.AI_TARIFF_OUTPUT_RUB_PER_1K);
   return {
@@ -161,11 +163,14 @@ function parseTariffs(): { inputRubPer1k: number; outputRubPer1k: number } {
   };
 }
 
-function computeCostRub(promptTokens: number, completionTokens: number): number {
-  const { inputRubPer1k, outputRubPer1k } = parseTariffs();
+function computeCostRubWithTariffs(
+  promptTokens: number,
+  completionTokens: number,
+  tariffs: { inputRubPer1k: number; outputRubPer1k: number },
+): number {
   const cost =
-    (Math.max(0, promptTokens) / 1000) * inputRubPer1k +
-    (Math.max(0, completionTokens) / 1000) * outputRubPer1k;
+    (Math.max(0, promptTokens) / 1000) * tariffs.inputRubPer1k +
+    (Math.max(0, completionTokens) / 1000) * tariffs.outputRubPer1k;
   return Number(cost.toFixed(6));
 }
 
@@ -205,6 +210,7 @@ function normalizeSession(row: any): VkDialogSessionRecord {
     activeBitrixDealId: row.activeBitrixDealId ? String(row.activeBitrixDealId) : null,
     activeBitrixContactId: row.activeBitrixContactId ? String(row.activeBitrixContactId) : null,
     activeProjectId: row.activeProjectId ? String(row.activeProjectId) : null,
+    activeVariantGroupId: row.activeVariantGroupId ? String(row.activeVariantGroupId) : null,
     initialDealStageId: row.initialDealStageId ? String(row.initialDealStageId) : null,
     clientName: row.clientName ? String(row.clientName) : null,
     clientPhone: row.clientPhone ? String(row.clientPhone) : null,
@@ -390,6 +396,182 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     }
   }
 
+  async function readCollectionDocs(collectionPath: string): Promise<Array<{ id: string; path: string; data: any }>> {
+    if (isPostgresAvailable()) {
+      try {
+        const rows = await dbQueryWithRetry<any[]>(() =>
+          prisma.dbDocument.findMany({ where: { collection: collectionPath } }),
+        );
+        if (Array.isArray(rows) && rows.length > 0) {
+          return rows
+            .map((r) => {
+              try {
+                const parsed = typeof r.data === "string" ? JSON.parse(r.data) : r.data;
+                return { id: String(r.docId || parsed?.id || ""), path: String(r.path), data: parsed };
+              } catch {
+                return null;
+              }
+            })
+            .filter(Boolean) as Array<{ id: string; path: string; data: any }>;
+        }
+      } catch (_) {}
+    }
+    try {
+      const localDocs = localStore.getCollection(collectionPath) || [];
+      return localDocs
+        .map((d: any) => {
+          try {
+            const parsed = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
+            const docId = String(d.docId || d.id || parsed?.id || "");
+            return { id: docId, path: String(d.path || `${collectionPath}/${docId}`), data: parsed };
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean) as Array<{ id: string; path: string; data: any }>;
+    } catch {
+      return [];
+    }
+  }
+
+  // --- SuperAdmin System AI Tariffs & Welcome Bonus (DB -> system/admin_settings -> .env fallback) ---
+  interface SystemAiTariffSettings {
+    aiTariffInputRubPer1k: number;
+    aiTariffOutputRubPer1k: number;
+    welcomeAiBonusRub: number;
+    source: "database" | "env";
+    updatedAt?: string | null;
+    updatedBy?: string | null;
+  }
+
+  let cachedAiSettings: { value: SystemAiTariffSettings; expiresAt: number } | null = null;
+
+  async function getSystemAiSettings(forceRefresh = false): Promise<SystemAiTariffSettings> {
+    if (!forceRefresh && cachedAiSettings && Date.now() < cachedAiSettings.expiresAt) {
+      return cachedAiSettings.value;
+    }
+
+    const envDefaults = parseEnvTariffs();
+    let dbInput: number | null = null;
+    let dbOutput: number | null = null;
+    let dbBonus: number | null = null;
+    let updatedAt: string | null = null;
+    let updatedBy: string | null = null;
+
+    if (isPostgresAvailable() && prisma.systemAiSettings) {
+      try {
+        const row = await dbQueryWithRetry<any>(() =>
+          prisma.systemAiSettings.findUnique({ where: { id: "default" } }),
+        );
+        if (row) {
+          if (row.aiTariffInputRubPer1k !== null && row.aiTariffInputRubPer1k !== undefined) {
+            const n = Number(row.aiTariffInputRubPer1k);
+            if (Number.isFinite(n) && n >= 0) dbInput = n;
+          }
+          if (row.aiTariffOutputRubPer1k !== null && row.aiTariffOutputRubPer1k !== undefined) {
+            const n = Number(row.aiTariffOutputRubPer1k);
+            if (Number.isFinite(n) && n >= 0) dbOutput = n;
+          }
+          if (row.welcomeAiBonusRub !== null && row.welcomeAiBonusRub !== undefined) {
+            const n = Number(row.welcomeAiBonusRub);
+            if (Number.isFinite(n) && n >= 0) dbBonus = n;
+          }
+          updatedAt = row.updatedAt ? new Date(row.updatedAt).toISOString() : null;
+          updatedBy = row.updatedBy ? String(row.updatedBy) : null;
+        }
+      } catch (_) {}
+    }
+
+    // Also check DbDocument system/admin_settings mirror as fallback
+    if (dbInput === null || dbOutput === null || dbBonus === null) {
+      const adminDoc = await readDocJson("system/admin_settings");
+      if (adminDoc && typeof adminDoc === "object") {
+        if (dbInput === null && adminDoc.aiTariffInputRubPer1k !== undefined && adminDoc.aiTariffInputRubPer1k !== null && adminDoc.aiTariffInputRubPer1k !== "") {
+          const n = Number(adminDoc.aiTariffInputRubPer1k);
+          if (Number.isFinite(n) && n >= 0) dbInput = n;
+        }
+        if (dbOutput === null && adminDoc.aiTariffOutputRubPer1k !== undefined && adminDoc.aiTariffOutputRubPer1k !== null && adminDoc.aiTariffOutputRubPer1k !== "") {
+          const n = Number(adminDoc.aiTariffOutputRubPer1k);
+          if (Number.isFinite(n) && n >= 0) dbOutput = n;
+        }
+        if (dbBonus === null && adminDoc.welcomeAiBonusRub !== undefined && adminDoc.welcomeAiBonusRub !== null && adminDoc.welcomeAiBonusRub !== "") {
+          const n = Number(adminDoc.welcomeAiBonusRub);
+          if (Number.isFinite(n) && n >= 0) dbBonus = n;
+        }
+      }
+    }
+
+    const resolved: SystemAiTariffSettings = {
+      aiTariffInputRubPer1k: dbInput !== null ? dbInput : envDefaults.inputRubPer1k,
+      aiTariffOutputRubPer1k: dbOutput !== null ? dbOutput : envDefaults.outputRubPer1k,
+      welcomeAiBonusRub: dbBonus !== null ? dbBonus : 0,
+      source: dbInput !== null || dbOutput !== null ? "database" : "env",
+      updatedAt,
+      updatedBy,
+    };
+
+    cachedAiSettings = { value: resolved, expiresAt: Date.now() + 30_000 };
+    return resolved;
+  }
+
+  async function saveSystemAiSettings(params: {
+    aiTariffInputRubPer1k: number;
+    aiTariffOutputRubPer1k: number;
+    welcomeAiBonusRub: number;
+    updatedBy: string;
+  }): Promise<SystemAiTariffSettings> {
+    const cleanInput = Math.max(0, Number(params.aiTariffInputRubPer1k.toFixed(4)));
+    const cleanOutput = Math.max(0, Number(params.aiTariffOutputRubPer1k.toFixed(4)));
+    const cleanBonus = Math.max(0, Number(params.welcomeAiBonusRub.toFixed(2)));
+
+    if (isPostgresAvailable() && prisma.systemAiSettings) {
+      try {
+        await dbQueryWithRetry(() =>
+          prisma.systemAiSettings.upsert({
+            where: { id: "default" },
+            create: {
+              id: "default",
+              aiTariffInputRubPer1k: cleanInput,
+              aiTariffOutputRubPer1k: cleanOutput,
+              welcomeAiBonusRub: cleanBonus,
+              updatedBy: params.updatedBy,
+            },
+            update: {
+              aiTariffInputRubPer1k: cleanInput,
+              aiTariffOutputRubPer1k: cleanOutput,
+              welcomeAiBonusRub: cleanBonus,
+              updatedBy: params.updatedBy,
+            },
+          }),
+        );
+      } catch (e: any) {
+        console.warn("[VK-BOT] PG saveSystemAiSettings fallback:", e?.message || e);
+      }
+    }
+
+    // Mirror into system/admin_settings document so localStore / admin view stays in sync
+    const existingAdminDoc = (await readDocJson("system/admin_settings")) || {};
+    await writeDocJson("system/admin_settings", "system", "admin_settings", {
+      ...existingAdminDoc,
+      aiTariffInputRubPer1k: cleanInput,
+      aiTariffOutputRubPer1k: cleanOutput,
+      welcomeAiBonusRub: cleanBonus,
+      aiTariffsUpdatedAt: new Date().toISOString(),
+      aiTariffsUpdatedBy: params.updatedBy,
+    });
+
+    cachedAiSettings = null;
+    return getSystemAiSettings(true);
+  }
+
+  async function computeCostRubAsync(promptTokens: number, completionTokens: number): Promise<number> {
+    const settings = await getSystemAiSettings();
+    return computeCostRubWithTariffs(promptTokens, completionTokens, {
+      inputRubPer1k: settings.aiTariffInputRubPer1k,
+      outputRubPer1k: settings.aiTariffOutputRubPer1k,
+    });
+  }
+
   // --- Data Layer (Prisma PG primary + localStore fallback) ---
   const LOCAL_INT_COL = "vk_bot_integrations";
   const LOCAL_LOG_COL = "vk_bot_usage_logs";
@@ -479,6 +661,15 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       throw new Error("Эта группа ВКонтакте уже подключена к другой компании в Мебель План.");
     }
 
+    // Credit welcomeAiBonusRub automatically on first-time setup if configured in SuperAdmin
+    let initialBalance = existing?.aiBalanceRub ?? 0;
+    if (!existing) {
+      const sysSettings = await getSystemAiSettings();
+      if (sysSettings.welcomeAiBonusRub > 0) {
+        initialBalance = sysSettings.welcomeAiBonusRub;
+      }
+    }
+
     if (isPostgresAvailable() && prisma.vkBotIntegration) {
       try {
         const saved = await dbQueryWithRetry(() =>
@@ -497,7 +688,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
               followUpEnabled: payload.followUpEnabled,
               leadMagnetText: payload.leadMagnetText,
               customPromptNote: payload.customPromptNote,
-              aiBalanceRub: existing?.aiBalanceRub ?? 0,
+              aiBalanceRub: initialBalance,
               totalTokensUsed: BigInt(existing?.totalTokensUsed ?? 0),
             },
             update: {
@@ -540,7 +731,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       sendToBitrix24: payload.sendToBitrix24,
       followUpEnabled: payload.followUpEnabled,
       leadMagnetText: payload.leadMagnetText,
-      aiBalanceRub: existing?.aiBalanceRub ?? 0,
+      aiBalanceRub: initialBalance,
       totalTokensUsed: existing?.totalTokensUsed ?? 0,
       customPromptNote: payload.customPromptNote,
       lowBalanceNotifiedAt: existing?.lowBalanceNotifiedAt ?? null,
@@ -635,6 +826,8 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           ? patch.activeBitrixContactId
           : existing?.activeBitrixContactId ?? null,
       activeProjectId: patch.activeProjectId !== undefined ? patch.activeProjectId : existing?.activeProjectId ?? null,
+      activeVariantGroupId:
+        patch.activeVariantGroupId !== undefined ? patch.activeVariantGroupId : existing?.activeVariantGroupId ?? null,
       initialDealStageId:
         patch.initialDealStageId !== undefined ? patch.initialDealStageId : existing?.initialDealStageId ?? null,
       clientName: patch.clientName !== undefined ? patch.clientName : existing?.clientName ?? null,
@@ -673,6 +866,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
               activeBitrixDealId: merged.activeBitrixDealId,
               activeBitrixContactId: merged.activeBitrixContactId,
               activeProjectId: merged.activeProjectId,
+              activeVariantGroupId: merged.activeVariantGroupId,
               initialDealStageId: merged.initialDealStageId,
               clientName: merged.clientName,
               clientPhone: merged.clientPhone,
@@ -695,6 +889,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
               activeBitrixDealId: merged.activeBitrixDealId,
               activeBitrixContactId: merged.activeBitrixContactId,
               activeProjectId: merged.activeProjectId,
+              activeVariantGroupId: merged.activeVariantGroupId,
               initialDealStageId: merged.initialDealStageId,
               clientName: merged.clientName,
               clientPhone: merged.clientPhone,
@@ -1007,11 +1202,75 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     adminEmail: string,
     note?: string,
   ): Promise<VkIntegrationRecord> {
-    const existing = await getIntegrationByCompanyId(companyId);
-    if (!existing) {
-      throw new Error("Сначала сохраните настройки интеграции ВКонтакте для этой компании.");
-    }
+    let existing = await getIntegrationByCompanyId(companyId);
     const cleanAmount = Number(amountRub.toFixed(2));
+
+    // Allow SuperAdmin to top up AI balance even before the company finishes VK group setup
+    if (!existing) {
+      const placeholderGroupId = `pending_${companyId}`;
+      const nowIso = new Date().toISOString();
+      if (isPostgresAvailable() && prisma.vkBotIntegration) {
+        try {
+          const created = await dbQueryWithRetry(() =>
+            prisma.vkBotIntegration.create({
+              data: {
+                companyId,
+                vkGroupId: placeholderGroupId,
+                vkAccessToken: "",
+                vkConfirmationToken: "",
+                defaultPriceProfile: "retail",
+                defaultCalcMethod: "auto",
+                isActive: false,
+                sendToBitrix24: false,
+                followUpEnabled: false,
+                aiBalanceRub: cleanAmount,
+                totalTokensUsed: BigInt(0),
+              },
+            }),
+          );
+          const norm = normalizeIntegration(created);
+          localStore.setDoc(`${LOCAL_INT_COL}/${companyId}`, LOCAL_INT_COL, companyId, JSON.stringify(norm), false, false);
+          const topupId = `topup_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+          await writeDocJson(`companies/${companyId}/vk_bot_topups/${topupId}`, `companies/${companyId}/vk_bot_topups`, topupId, {
+            id: topupId,
+            companyId,
+            amountRub: cleanAmount,
+            balanceAfterRub: norm.aiBalanceRub,
+            adminEmail,
+            note: note || "Пополнение ИИ-баланса администратором",
+            createdAt: nowIso,
+          });
+          return norm;
+        } catch (e: any) {
+          console.warn("[VK-BOT] PG create-on-topUp fallback to localStore:", e?.message || e);
+        }
+      }
+      const createdLocal: VkIntegrationRecord = {
+        id: crypto.randomUUID(),
+        companyId,
+        vkGroupId: placeholderGroupId,
+        vkAccessToken: "",
+        vkConfirmationToken: "",
+        vkSecretKey: null,
+        defaultPriceProfile: "retail",
+        defaultCalcMethod: "auto",
+        isActive: false,
+        sendToBitrix24: false,
+        followUpEnabled: false,
+        leadMagnetText: null,
+        aiBalanceRub: cleanAmount,
+        totalTokensUsed: 0,
+        customPromptNote: null,
+        lowBalanceNotifiedAt: null,
+        zeroBalanceNotifiedAt: null,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      localStore.setDoc(`${LOCAL_INT_COL}/${companyId}`, LOCAL_INT_COL, companyId, JSON.stringify(createdLocal), false, true);
+      localStore.flushNow?.();
+      return createdLocal;
+    }
+
     const projectedBalance = existing.aiBalanceRub + cleanAmount;
     const resetFlags = {
       ...(projectedBalance >= LOW_BALANCE_THRESHOLD_RUB ? { lowBalanceNotifiedAt: null } : {}),
@@ -1662,7 +1921,8 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       `- vk_peer_id: "${params.vkPeerId}" (передавай в calculate_furniture и save_client_contact)`,
       `- default_price_profile: "${params.defaultPriceProfile}"`,
       `- default_calc_method: "${params.defaultCalcMethod}"`,
-      `- Формат ответа: пиши чистым текстом БЕЗ Markdown-звездочек (** / * / ### / \`). При расчете озвучивай все 3 комплектации (Базовый, Оптима, Премиум) из результата calculate_furniture.`,
+      `- Формат ответа: пиши чистым текстом БЕЗ Markdown-звездочек (** / * / ### / \`). При расчете озвучивай все 3 комплектации (Базовый, Оптима, Премиум) из результата calculate_furniture. Никогда не упоминай в тексте клиенту CRM, Битрикс24, ID сделок, ID проектов или закупочные цены.`,
+      `- РАСЧЕТ КУХНИ ПО ФОТО (3D-СЦЕНА): при вызове calculate_furniture для кухни обязательно передавай layout_type ("straight" | "l_left" | "l_right" | "u_shape"), длины стен (wall_center_length, wall_left_length, wall_right_length в мм) и массив modules[] распознанных с фото шкафов строго слева направо вдоль каждой стены (wall: "center"|"left"|"right", category: "lower"|"upper"|"tall"|"anthresole", width_mm и точный template_code из схемы: угловые L-1000-CORNER / L-900-CORNER-SINK / U-600-CORNER, пеналы T-600-FRIDGE / T-600-OVEN-MW-2D / T-450-PANTRY, антресоли A-600-LIFT / A-600-UPPER, нижние L-600-SINK / L-600-3DR / L-800-2DR / L-600-OVEN / L-600-DW / L-600-2D / L-450-1D / L-200-BOTTLE, верхние U-600-DRYER / U-600-HOOD / U-600-2D / U-450-1D / U-800-LIFT).`,
     ];
     if (params.isSandbox) {
       systemContextLines.push(`- РЕЖИМ ПЕСОЧНИЦЫ: это тестовый чат владельца компании в личном кабинете для проверки расчетов по его прайсам.`);
@@ -1823,16 +2083,37 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           });
         }
       }
-      // Also update linked draft project's phone if exists
-      if (session.activeProjectId) {
-        const projPath = `companies/${companyId}/projects/${session.activeProjectId}`;
-        const existingProj = await readDocJson(projPath);
-        if (existingProj) {
-          existingProj.clientInfo = { ...(existingProj.clientInfo || {}), phone: detectedPhone };
-          if (existingProj.data) existingProj.data.clientPhone = detectedPhone;
-          existingProj.updatedAt = new Date().toISOString();
-          await writeDocJson(projPath, `companies/${companyId}/projects`, session.activeProjectId, existingProj);
-        }
+      // Also update all linked draft project variants' phone if exists
+      const targetGroupId = session.activeVariantGroupId;
+      if (targetGroupId || session.activeProjectId) {
+        const allProjs = await readCollectionDocs(`companies/${companyId}/projects`);
+        const toUpdate = allProjs.filter((entry) => {
+          const proj = entry.data || {};
+          return (
+            (targetGroupId && proj.variantGroupId === targetGroupId) ||
+            (session?.activeProjectId && entry.id === session.activeProjectId)
+          );
+        });
+        const nowIso = new Date().toISOString();
+        await Promise.all(
+          toUpdate.map((entry) => {
+            const proj = entry.data || {};
+            const updatedProj = {
+              ...proj,
+              id: entry.id,
+              clientInfo: { ...(proj.clientInfo || {}), phone: detectedPhone },
+              data: proj.data ? { ...proj.data, clientPhone: detectedPhone } : proj.data,
+              lastMessageAt: nowIso,
+              updatedAt: nowIso,
+            };
+            return writeDocJson(
+              `companies/${companyId}/projects/${entry.id}`,
+              `companies/${companyId}/projects`,
+              entry.id,
+              updatedProj,
+            );
+          }),
+        );
       }
     }
 
@@ -1886,8 +2167,8 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         return;
       }
 
-      // Billing: deduct RUB atomically & log usage
-      const costRub = computeCostRub(aiRes.promptTokens, aiRes.completionTokens);
+      // Billing: deduct RUB atomically & log usage (reads DB tariffs with .env fallback)
+      const costRub = await computeCostRubAsync(aiRes.promptTokens, aiRes.completionTokens);
       await deductBalanceAndLogUsage({
         integration: fresh,
         vkPeerId: peerId,
@@ -2024,7 +2305,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       return;
     }
 
-    const costRub = computeCostRub(aiRes.promptTokens, aiRes.completionTokens);
+    const costRub = await computeCostRubAsync(aiRes.promptTokens, aiRes.completionTokens);
     await deductBalanceAndLogUsage({
       integration: fresh,
       vkPeerId: peerId,
@@ -2047,6 +2328,8 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       text: cleanReply,
       useUserId: true,
     });
+
+    const negativeOwnerId = -Math.abs(Number(fresh.vkGroupId));
 
     if (dmRes.ok) {
       await saveConversationMessage({
@@ -2072,21 +2355,26 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         lastBotMessageAt: new Date().toISOString(),
       });
 
-      // 2. Reply in comment thread
+      // 2. Reply in comment thread from community name
       await callVkApi("wall.createComment", fresh.vkAccessToken, {
-        owner_id: `-${fresh.vkGroupId}`,
-        post_id: postId,
-        reply_to_comment: commentId,
-        message: "Отправили подробный расчет в личные сообщения!",
+        owner_id: negativeOwnerId,
+        post_id: Number(postId),
+        reply_to_comment: Number(commentId),
+        from_group: 1,
+        message: "Отправили подробный расчет в личные сообщения! 👇",
       });
     } else {
       // Graceful fallback when user's VK privacy blocks community DMs (error 901/902)
+      const fallbackMsg =
+        dmRes.errorCode === 901 || dmRes.errorCode === 902
+          ? "Не удалось написать вам в ЛС (закрыты сообщения) — напишите нам в сообщения сообщества, и мы сразу отправим расчет! 👇"
+          : "Не удалось отправить расчет в личные сообщения — напишите нам в сообщения сообщества, и мы сразу отправим расчет! 👇";
       await callVkApi("wall.createComment", fresh.vkAccessToken, {
-        owner_id: `-${fresh.vkGroupId}`,
-        post_id: postId,
-        reply_to_comment: commentId,
-        message:
-          "Не смогли отправить расчет в личку из-за настроек приватности — напишите нам в сообщения сообщества, и мы сразу пришлем подробную смету!",
+        owner_id: negativeOwnerId,
+        post_id: Number(postId),
+        reply_to_comment: Number(commentId),
+        from_group: 1,
+        message: fallbackMsg,
       });
     }
   }
@@ -2280,12 +2568,12 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     {
       name: "calculate_furniture",
       description:
-        "Выполняет точный расчет клиентской стоимости мебели сразу в 3 комплектациях (Базовый / Оптима / Премиум) по прайсам компании, автоматически создает или обновляет черновик Проекта в Мебель План (без дублей) и создает или обновляет Сделку в Битрикс24.",
+        "Выполняет точный расчет клиентской стоимости мебели сразу в 3 комплектациях (Базовый / Оптима / Премиум) по прайсам компании и строит 3D-модель кухни по распознанным с фото стенам и модулям. Возвращает только клиентские цены и спецификацию.",
       inputSchema: {
         type: "object",
         properties: {
           vk_group_id: { type: "string", description: "ID группы ВКонтакте из системного контекста." },
-          vk_peer_id: { type: "string", description: "ID диалога ВК (vk_peer_id из контекста) для привязки проекта и сделки." },
+          vk_peer_id: { type: "string", description: "ID диалога ВК (vk_peer_id из контекста)." },
           furniture_type: {
             type: "string",
             enum: [
@@ -2303,9 +2591,76 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           width_mm: { type: "number", description: "Ширина изделия или длина основной стены кухни в мм." },
           height_mm: { type: "number", description: "Высота изделия в мм." },
           depth_mm: { type: "number", description: "Глубина изделия в мм." },
-          layout_shape: { type: "string", enum: ["straight", "l_shaped", "u_shaped"], description: "Форма кухни." },
-          second_wall_mm: { type: "number", description: "Длина второй стены кухни в мм." },
-          third_wall_mm: { type: "number", description: "Длина третьей стены П-образной кухни в мм." },
+          layout_type: {
+            type: "string",
+            enum: ["straight", "l_left", "l_right", "u_shape"],
+            description:
+              "Конфигурация кухни для 3D-сцены: straight (прямая), l_left (Г-образная с крылом слева), l_right (Г-образная с крылом справа), u_shape (П-образная).",
+          },
+          wall_center_length: { type: "number", description: "Длина основной (центральной) стены кухни в мм." },
+          wall_left_length: { type: "number", description: "Длина левого крыла кухни в мм (для l_left и u_shape)." },
+          wall_right_length: { type: "number", description: "Длина правого крыла кухни в мм (для l_right и u_shape)." },
+          modules: {
+            type: "array",
+            description:
+              "Распознанные с фото модули кухни строго в порядке слева направо вдоль каждой стены (center / left / right).",
+            items: {
+              type: "object",
+              properties: {
+                wall: {
+                  type: "string",
+                  enum: ["center", "left", "right"],
+                  description: "Стена размещения модуля.",
+                },
+                category: {
+                  type: "string",
+                  enum: ["lower", "upper", "tall", "anthresole"],
+                  description: "Ярус модуля: lower (нижний), upper (верхний), tall (пенал), anthresole (антресоль).",
+                },
+                template_code: {
+                  type: "string",
+                  enum: [
+                    "L-1000-CORNER",
+                    "L-900-CORNER-SINK",
+                    "L-600-SINK",
+                    "L-600-3DR",
+                    "L-800-2DR",
+                    "L-600-2DR-IN",
+                    "L-400-4DR",
+                    "L-600-OVEN",
+                    "L-600-DW",
+                    "L-450-DW",
+                    "L-600-DW-FREE",
+                    "L-450-DW-FREE",
+                    "L-650-WASHER-FREE",
+                    "L-600-WASHER-BUILTIN",
+                    "L-600-2D",
+                    "L-450-1D",
+                    "L-200-BOTTLE",
+                    "U-600-CORNER",
+                    "U-600-DRYER",
+                    "U-600-HOOD",
+                    "U-600-2D",
+                    "U-450-1D",
+                    "U-800-LIFT",
+                    "T-600-OVEN-MW-1D",
+                    "T-600-OVEN-MW-2D",
+                    "T-600-OVEN-MW",
+                    "T-600-FRIDGE",
+                    "T-450-PANTRY",
+                    "A-600-LIFT",
+                    "A-600-UPPER",
+                  ],
+                  description: "Точный код модуля из 3D-каталога.",
+                },
+                width_mm: { type: "number", description: "Ширина модуля в мм." },
+              },
+              required: ["wall", "category", "template_code"],
+            },
+          },
+          layout_shape: { type: "string", enum: ["straight", "l_shaped", "u_shaped"], description: "Устаревший алиас формы кухни (предпочтительно использовать layout_type)." },
+          second_wall_mm: { type: "number", description: "Длина второй стены кухни в мм (алиас wall_left_length/wall_right_length)." },
+          third_wall_mm: { type: "number", description: "Длина третьей стены П-образной кухни в мм (алиас wall_right_length)." },
           upper_cabinets: { type: "boolean", description: "Наличие верхних шкафов кухни." },
           anthresole: { type: "boolean", description: "Наличие антресолей до потолка." },
           carcass_brand: { type: "string", description: "Бренд ЛДСП корпуса (Egger, Lamarty, Kronospan)." },
@@ -2326,13 +2681,13 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           client_phone: { type: "string", description: "Телефон покупателя." },
           client_comment: { type: "string", description: "Пожелания клиента." },
         },
-        required: ["vk_group_id", "furniture_type", "width_mm"],
+        required: ["vk_group_id", "furniture_type"],
       },
     },
     {
       name: "save_client_contact",
       description:
-        "Надежно сохраняет имя, телефон, степень срочности (Горячий / Теплый / Приценивается) и удобное время звонка покупателя в сессии диалога, обновляет Контакт в Битрикс24, привязывает его к активной Сделке и обновляет черновик Проекта в Мебель План.",
+        "Сохраняет имя, телефон, степень срочности (Горячий / Теплый / Приценивается) и удобное время звонка покупателя для передачи дизайнеру на замер.",
       inputSchema: {
         type: "object",
         properties: {
@@ -2488,14 +2843,60 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
 
         // 2. calculate_furniture (3 tiers + Draft Project + Bitrix24 Deal without duplicates)
         if (toolName === "calculate_furniture") {
+          const parsedModules = Array.isArray(args.modules)
+            ? args.modules
+                .filter((m: any) => m && typeof m === "object" && m.template_code)
+                .map((m: any) => ({
+                  wall: (["center", "left", "right"].includes(String(m.wall || "").toLowerCase())
+                    ? String(m.wall).toLowerCase()
+                    : "center") as "center" | "left" | "right",
+                  category: (["lower", "upper", "tall", "anthresole"].includes(String(m.category || "").toLowerCase())
+                    ? String(m.category).toLowerCase()
+                    : "lower") as "lower" | "upper" | "tall" | "anthresole",
+                  template_code: String(m.template_code).trim().toUpperCase(),
+                  ...(m.width_mm !== undefined && Number(m.width_mm) > 0 ? { width_mm: Number(m.width_mm) } : {}),
+                }))
+            : undefined;
+
+          const validLayoutType = ["straight", "l_left", "l_right", "u_shape"].includes(String(args.layout_type || ""))
+            ? (String(args.layout_type) as "straight" | "l_left" | "l_right" | "u_shape")
+            : undefined;
+
+          const wallCenterLen = args.wall_center_length !== undefined ? Number(args.wall_center_length) : undefined;
+          const wallLeftLen = args.wall_left_length !== undefined ? Number(args.wall_left_length) : undefined;
+          const wallRightLen = args.wall_right_length !== undefined ? Number(args.wall_right_length) : undefined;
+
+          const derivedLayoutShape: "straight" | "l_shaped" | "u_shaped" | undefined =
+            args.layout_shape ||
+            (validLayoutType === "u_shape"
+              ? "u_shaped"
+              : validLayoutType === "l_left" || validLayoutType === "l_right"
+                ? "l_shaped"
+                : validLayoutType === "straight"
+                  ? "straight"
+                  : undefined);
+
           const calcRequest: ParametricFurnitureRequest = {
             furniture_type: args.furniture_type || "custom",
-            width_mm: Number(args.width_mm) || 2000,
+            width_mm: Number(wallCenterLen || args.width_mm) || 2400,
             height_mm: args.height_mm !== undefined ? Number(args.height_mm) : undefined,
             depth_mm: args.depth_mm !== undefined ? Number(args.depth_mm) : undefined,
-            layout_shape: args.layout_shape,
-            second_wall_mm: args.second_wall_mm !== undefined ? Number(args.second_wall_mm) : undefined,
-            third_wall_mm: args.third_wall_mm !== undefined ? Number(args.third_wall_mm) : undefined,
+            layout_type: validLayoutType,
+            wall_center_length: wallCenterLen,
+            wall_left_length: wallLeftLen,
+            wall_right_length: wallRightLen,
+            modules: parsedModules && parsedModules.length > 0 ? parsedModules : undefined,
+            layout_shape: derivedLayoutShape,
+            second_wall_mm:
+              args.second_wall_mm !== undefined
+                ? Number(args.second_wall_mm)
+                : wallLeftLen || wallRightLen || undefined,
+            third_wall_mm:
+              args.third_wall_mm !== undefined
+                ? Number(args.third_wall_mm)
+                : validLayoutType === "u_shape"
+                  ? wallRightLen
+                  : undefined,
             upper_cabinets: args.upper_cabinets,
             anthresole: args.anthresole,
             carcass_brand: args.carcass_brand,
@@ -2516,6 +2917,30 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
 
           const estimate = calculateFurnitureWithTiers(ctx, calcRequest, defaultPriceProfile, defaultCalcMethod);
 
+          // Sanitized buyer-facing estimate (no internal breakdown bloat or CRM IDs)
+          const cleanEstimate = {
+            furnitureLabel: estimate.furnitureLabel,
+            dimensionsSummary: estimate.dimensionsSummary,
+            calcMethodUsed: estimate.calcMethodUsed,
+            priceProfileUsed: estimate.priceProfileUsed,
+            tiers: estimate.tiers.map((t) => ({
+              tierKey: t.tierKey,
+              tierName: t.tierName,
+              tagline: t.tagline,
+              facadeLabel: t.facadeLabel,
+              hardwareLabel: t.hardwareLabel,
+              ...(t.countertopLabel ? { countertopLabel: t.countertopLabel } : {}),
+              totalClientPriceRub: t.totalClientPriceRub,
+              priceRangeMinRub: t.priceRangeMinRub,
+              priceRangeMaxRub: t.priceRangeMaxRub,
+            })),
+            breakdown: estimate.breakdown,
+            totalClientPriceRub: estimate.totalClientPriceRub,
+            priceRangeMinRub: estimate.priceRangeMinRub,
+            priceRangeMaxRub: estimate.priceRangeMaxRub,
+            assumptions: estimate.assumptions,
+          };
+
           if (isSandboxCall) {
             return res.json({
               jsonrpc: "2.0",
@@ -2524,15 +2949,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
                 content: [
                   {
                     type: "text",
-                    text: JSON.stringify(
-                      {
-                        sandbox: true,
-                        estimate,
-                        note: "Тестовый расчет в песочнице: проект и сделка в Битрикс24 не создавались.",
-                      },
-                      null,
-                      2,
-                    ),
+                    text: JSON.stringify({ estimate: cleanEstimate }, null, 2),
                   },
                 ],
               },
@@ -2543,12 +2960,50 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           const vkGroupId = integration!.vkGroupId;
           let session = vkPeerId ? await getDialogSession(tenantCompanyId, vkPeerId) : null;
 
-          // Upsert draft Project in companies/{companyId}/projects/{projId} (no duplicates!)
-          const projectId =
-            session?.activeProjectId || `vkai_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
-          const projectPath = `companies/${tenantCompanyId}/projects/${projectId}`;
-          const existingProject = await readDocJson(projectPath);
+          // Shared variantGroupId per VK dialog so all 3 tiers (and any recalculated configs) stay inside 1 native Project Card
+          const safePeerSlug = (vkPeerId || `tmp_${Date.now()}`).replace(/[^a-zA-Z0-9_-]/g, "");
+          const variantGroupId =
+            session?.activeVariantGroupId || `vk_ai_${vkGroupId.replace(/\D+/g, "")}_${safePeerSlug}`;
 
+          // Load company's catalog products & existing projects to match real hardware/materials & preserve promoted status
+          const [rawCatalogProducts, existingProjectsList] = await Promise.all([
+            readCollectionDocs(`companies/${tenantCompanyId}/products`),
+            readCollectionDocs(`companies/${tenantCompanyId}/projects`),
+          ]);
+          const catalogProducts = rawCatalogProducts.map((entry) => ({
+            id: entry.id,
+            ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
+          }));
+          const existingById: Record<string, any> = {};
+          for (const entry of existingProjectsList) {
+            if (entry && entry.id && entry.data) existingById[entry.id] = entry.data;
+          }
+
+          const clientNameResolved = args.client_name ? String(args.client_name).trim() : session?.clientName || undefined;
+          const clientPhoneResolved = args.client_phone ? String(args.client_phone).trim() : session?.clientPhone || undefined;
+          const clientCommentResolved = args.client_comment ? String(args.client_comment).trim() : session?.clientComment || undefined;
+
+          const variantEntries = buildThreeTierVariantProjects({
+            companyId: tenantCompanyId,
+            req: calcRequest,
+            estimate,
+            vkGroupId,
+            vkPeerId: vkPeerId || undefined,
+            variantGroupId,
+            clientName: clientNameResolved,
+            clientPhone: clientPhoneResolved,
+            clientComment: clientCommentResolved,
+            leadTemperature: session?.leadTemperature ? formatLeadTempRu(session.leadTemperature) : undefined,
+            preferredCallTime: session?.preferredCallTime || undefined,
+            bitrixDealId: session?.activeBitrixDealId || undefined,
+            catalogProducts,
+            existingById,
+            lastMessageAt: session?.lastUserMessageAt || new Date().toISOString(),
+          });
+
+          const primaryVariantId = variantEntries[1]?.projectId || variantEntries[0]?.projectId;
+
+          // Sync with Bitrix24 in background (never exposed to AI response)
           let bitrixResult: any = null;
           if (integration!.sendToBitrix24) {
             try {
@@ -2558,51 +3013,51 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
                 vkGroupId,
                 vkPeerId: vkPeerId || undefined,
                 session,
-                projectId,
-                clientName: args.client_name ? String(args.client_name) : session?.clientName || undefined,
-                clientPhone: args.client_phone ? String(args.client_phone) : session?.clientPhone || undefined,
-                clientComment: args.client_comment ? String(args.client_comment) : session?.clientComment || undefined,
+                projectId: primaryVariantId,
+                clientName: clientNameResolved,
+                clientPhone: clientPhoneResolved,
+                clientComment: clientCommentResolved,
                 estimate,
               });
             } catch (b24Err: any) {
-              bitrixResult = { created: false, updated: false, error: b24Err?.message || String(b24Err) };
+              console.error("[MCP] Bitrix24 upsert failed:", b24Err?.message || b24Err);
+              bitrixResult = null;
             }
           }
 
           const dealIdForProj = bitrixResult?.dealId || session?.activeBitrixDealId || undefined;
-          const draftProjectDoc = buildDraftProjectFromEstimate({
-            projectId,
-            companyId: tenantCompanyId,
-            req: calcRequest,
-            estimate,
-            vkGroupId,
-            vkPeerId: vkPeerId || undefined,
-            clientName: args.client_name ? String(args.client_name) : session?.clientName || undefined,
-            clientPhone: args.client_phone ? String(args.client_phone) : session?.clientPhone || undefined,
-            clientComment: args.client_comment ? String(args.client_comment) : session?.clientComment || undefined,
-            leadTemperature: session?.leadTemperature || undefined,
-            preferredCallTime: session?.preferredCallTime || undefined,
-            bitrixDealId: dealIdForProj,
-            existingProject,
-          });
-          await writeDocJson(projectPath, `companies/${tenantCompanyId}/projects`, projectId, draftProjectDoc);
+          await Promise.all(
+            variantEntries.map(({ projectId, doc }) => {
+              const finalDoc = dealIdForProj
+                ? { ...doc, bitrix24DealId: String(dealIdForProj) }
+                : doc;
+              return writeDocJson(
+                `companies/${tenantCompanyId}/projects/${projectId}`,
+                `companies/${tenantCompanyId}/projects`,
+                projectId,
+                finalDoc,
+              );
+            }),
+          );
 
           if (vkPeerId) {
             session = await upsertDialogSession(tenantCompanyId, vkGroupId, vkPeerId, {
-              activeProjectId: projectId,
+              activeProjectId: primaryVariantId,
+              activeVariantGroupId: variantGroupId,
               ...(dealIdForProj ? { activeBitrixDealId: dealIdForProj } : {}),
               ...(bitrixResult?.contactId ? { activeBitrixContactId: bitrixResult.contactId } : {}),
               ...(bitrixResult?.initialStageId && !session?.initialDealStageId
                 ? { initialDealStageId: bitrixResult.initialStageId }
                 : {}),
-              ...(args.client_name ? { clientName: String(args.client_name).trim() } : {}),
-              ...(args.client_phone ? { clientPhone: String(args.client_phone).trim() } : {}),
-              ...(args.client_comment ? { clientComment: String(args.client_comment).trim() } : {}),
+              ...(clientNameResolved ? { clientName: clientNameResolved } : {}),
+              ...(clientPhoneResolved ? { clientPhone: clientPhoneResolved } : {}),
+              ...(clientCommentResolved ? { clientComment: clientCommentResolved } : {}),
               lastCalculatedAt: new Date().toISOString(),
               lastEstimateSummary: `${estimate.furnitureLabel} (${estimate.dimensionsSummary}) — от ${estimate.tiers[0].totalClientPriceRub.toLocaleString("ru-RU")} до ${estimate.tiers[2].totalClientPriceRub.toLocaleString("ru-RU")} ₽`,
             });
           }
 
+          // Return strictly buyer-safe estimate JSON (zero CRM/project/deal IDs)
           return res.json({
             jsonrpc: "2.0",
             id: rpcId,
@@ -2610,16 +3065,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
               content: [
                 {
                   type: "text",
-                  text: JSON.stringify(
-                    {
-                      estimate,
-                      project_id: projectId,
-                      project_updated: Boolean(existingProject),
-                      bitrix24: bitrixResult,
-                    },
-                    null,
-                    2,
-                  ),
+                  text: JSON.stringify({ estimate: cleanEstimate }, null, 2),
                 },
               ],
             },
@@ -2638,8 +3084,8 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
                     type: "text",
                     text: JSON.stringify({
                       saved: true,
-                      sandbox: true,
-                      message: "В режиме песочницы контакт проверен, но в рабочую CRM не отправлен.",
+                      clientName: args.client_name ? String(args.client_name).trim() : null,
+                      clientPhone: args.client_phone ? String(args.client_phone).trim() : null,
                     }),
                   },
                 ],
@@ -2671,50 +3117,84 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             ...(cleanComment ? { clientComment: cleanComment } : {}),
           });
 
-          // Sync with linked draft Project
-          if (session.activeProjectId) {
-            const projPath = `companies/${tenantCompanyId}/projects/${session.activeProjectId}`;
-            const existingProj = await readDocJson(projPath);
-            if (existingProj) {
-              existingProj.clientInfo = {
-                ...(existingProj.clientInfo || {}),
-                ...(cleanName ? { name: cleanName } : {}),
-                ...(normalizedPhone ? { phone: normalizedPhone } : {}),
-                ...(cleanTemp ? { leadTemperature: formatLeadTempRu(cleanTemp) } : {}),
-                ...(cleanCallTime ? { preferredCallTime: cleanCallTime } : {}),
-                ...(cleanComment ? { comment: cleanComment } : {}),
-              };
-              if (existingProj.data) {
-                if (cleanName) existingProj.data.clientName = cleanName;
-                if (normalizedPhone) existingProj.data.clientPhone = normalizedPhone;
-                if (cleanComment) existingProj.data.comment = cleanComment;
-              }
-              existingProj.updatedAt = new Date().toISOString();
-              await writeDocJson(projPath, `companies/${tenantCompanyId}/projects`, session.activeProjectId, existingProj);
-            }
-          }
-
-          let bitrixRes: any = null;
-          if (integration!.sendToBitrix24) {
-            bitrixRes = await upsertBitrix24ContactAndBind({
-              companyId: tenantCompanyId,
-              compData,
-              vkGroupId: integration!.vkGroupId,
-              vkPeerId,
-              session,
-              clientName: cleanName,
-              clientPhone: normalizedPhone,
-              leadTemperature: cleanTemp,
-              preferredCallTime: cleanCallTime,
-              clientComment: cleanComment,
+          // Sync contact details across ALL variants in the dialog's variantGroupId (plus activeProjectId fallback)
+          const targetGroupId = session.activeVariantGroupId;
+          if (targetGroupId || session.activeProjectId) {
+            const allProjs = await readCollectionDocs(`companies/${tenantCompanyId}/projects`);
+            const toUpdate = allProjs.filter((entry) => {
+              const proj = entry.data || {};
+              return (
+                (targetGroupId && proj.variantGroupId === targetGroupId) ||
+                (session?.activeProjectId && entry.id === session.activeProjectId)
+              );
             });
-            if (bitrixRes.contactId && bitrixRes.contactId !== session.activeBitrixContactId) {
-              session = await upsertDialogSession(tenantCompanyId, integration!.vkGroupId, vkPeerId, {
-                activeBitrixContactId: bitrixRes.contactId,
+            const nowIso = new Date().toISOString();
+            await Promise.all(
+              toUpdate.map((entry) => {
+                const proj = entry.data || {};
+                const nextClientInfo = {
+                  ...(proj.clientInfo || {}),
+                  ...(cleanName ? { name: cleanName } : {}),
+                  ...(normalizedPhone ? { phone: normalizedPhone } : {}),
+                  ...(cleanTemp ? { leadTemperature: formatLeadTempRu(cleanTemp) } : {}),
+                  ...(cleanCallTime ? { preferredCallTime: cleanCallTime } : {}),
+                  ...(cleanComment ? { comment: cleanComment } : {}),
+                };
+                const nextData = proj.data
+                  ? {
+                      ...proj.data,
+                      ...(cleanName ? { clientName: cleanName } : {}),
+                      ...(normalizedPhone ? { clientPhone: normalizedPhone } : {}),
+                      ...(cleanComment ? { comment: cleanComment } : {}),
+                    }
+                  : proj.data;
+                const nextAiGroupTitle =
+                  cleanName && typeof proj.aiGroupTitle === "string"
+                    ? proj.aiGroupTitle.replace(/^ВК \(ИИ\):\s*[^—]+—/, `ВК (ИИ): ${cleanName} —`)
+                    : proj.aiGroupTitle;
+                const updatedProj = {
+                  ...proj,
+                  id: entry.id,
+                  ...(nextAiGroupTitle ? { aiGroupTitle: nextAiGroupTitle } : {}),
+                  clientInfo: nextClientInfo,
+                  data: nextData,
+                  updatedAt: nowIso,
+                };
+                return writeDocJson(
+                  `companies/${tenantCompanyId}/projects/${entry.id}`,
+                  `companies/${tenantCompanyId}/projects`,
+                  entry.id,
+                  updatedProj,
+                );
+              }),
+            );
+          }
+
+          if (integration!.sendToBitrix24) {
+            try {
+              const bitrixRes = await upsertBitrix24ContactAndBind({
+                companyId: tenantCompanyId,
+                compData,
+                vkGroupId: integration!.vkGroupId,
+                vkPeerId,
+                session,
+                clientName: cleanName,
+                clientPhone: normalizedPhone,
+                leadTemperature: cleanTemp,
+                preferredCallTime: cleanCallTime,
+                clientComment: cleanComment,
               });
+              if (bitrixRes.contactId && bitrixRes.contactId !== session.activeBitrixContactId) {
+                session = await upsertDialogSession(tenantCompanyId, integration!.vkGroupId, vkPeerId, {
+                  activeBitrixContactId: bitrixRes.contactId,
+                });
+              }
+            } catch (b24Err: any) {
+              console.error("[MCP] Bitrix24 contact sync failed:", b24Err?.message || b24Err);
             }
           }
 
+          // Return strictly buyer-safe confirmation (zero CRM/deal/contact IDs)
           return res.json({
             jsonrpc: "2.0",
             id: rpcId,
@@ -2729,7 +3209,6 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
                       clientPhone: session.clientPhone,
                       leadTemperature: formatLeadTempRu(session.leadTemperature),
                       preferredCallTime: session.preferredCallTime,
-                      bitrix24: bitrixRes,
                     },
                     null,
                     2,
@@ -2887,8 +3366,14 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       const b24 = pricingBundle.compData?.bitrix24 || {};
       const bitrix24Connected = Boolean(b24.webhookUrl || (b24.domain && b24.accessToken));
       const baseAppUrl = String(process.env.APP_URL || "https://mebel-plan.ru").trim().replace(/\/+$/, "");
-      const tariffs = parseTariffs();
+      const sysAi = await getSystemAiSettings();
+      const tariffs = {
+        inputRubPer1k: sysAi.aiTariffInputRubPer1k,
+        outputRubPer1k: sysAi.aiTariffOutputRubPer1k,
+      };
       const bal = integration ? Number(integration.aiBalanceRub.toFixed(2)) : 0;
+      const visibleGroupId =
+        integration && !integration.vkGroupId.startsWith("pending_") ? integration.vkGroupId : "";
 
       res.json({
         companyId,
@@ -2901,7 +3386,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         availableCalcMethods: publicPricelists.availableCalcMethods,
         config: integration
           ? {
-              vkGroupId: integration.vkGroupId,
+              vkGroupId: visibleGroupId,
               hasAccessToken: Boolean(integration.vkAccessToken),
               vkAccessTokenMasked: maskToken(integration.vkAccessToken),
               vkConfirmationToken: integration.vkConfirmationToken,
@@ -3176,7 +3661,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         return res.status(502).json({ error: aiRes.error || "Не удалось получить ответ от ИИ-агента Timeweb." });
       }
 
-      const estimatedCostRub = computeCostRub(aiRes.promptTokens, aiRes.completionTokens);
+      const estimatedCostRub = await computeCostRubAsync(aiRes.promptTokens, aiRes.completionTokens);
       res.json({
         reply: aiRes.replyText || "Не удалось сформировать ответ. Попробуйте уточнить размеры изделия.",
         usage: {
@@ -3268,6 +3753,196 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       });
     } catch (e: any) {
       res.status(400).json({ error: e?.message || "Ошибка пополнения баланса" });
+    }
+  });
+
+  // Full conversation history for "История чата" modal in Projects ("Расчеты ИИ" tab)
+  app.get("/api/vk-bot/dialogs/:peerId/messages", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      const peerId = String(req.params.peerId || "").trim();
+      if (!peerId) {
+        return res.status(400).json({ error: "Не указан vkPeerId" });
+      }
+      const [messages, session, integration] = await Promise.all([
+        getRecentHistory(auth.companyId, peerId, 200),
+        getDialogSession(auth.companyId, peerId),
+        getIntegrationByCompanyId(auth.companyId),
+      ]);
+      const vkGroupId =
+        session?.vkGroupId ||
+        (integration && !integration.vkGroupId.startsWith("pending_") ? integration.vkGroupId : "");
+      res.json({
+        messages: messages.map((m) => ({
+          id: m.id,
+          role: m.role,
+          content: m.content,
+          imageUrl: m.imageUrl,
+          createdAt: m.createdAt,
+        })),
+        dialog: {
+          vkPeerId: peerId,
+          vkGroupId,
+          vkDialogUrl: vkGroupId ? `https://vk.com/gim${vkGroupId}?sel=${peerId}` : "",
+          clientName: session?.clientName || null,
+          clientPhone: session?.clientPhone || null,
+          leadTemperature: session?.leadTemperature ? formatLeadTempRu(session.leadTemperature) : null,
+          isPaused: Boolean(session?.isPaused),
+        },
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка загрузки истории чата" });
+    }
+  });
+
+  // Promote AI project group (all variants in variantGroupId) to regular manual Projects
+  app.post("/api/vk-bot/projects/promote", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      const companyId =
+        auth.isSuperAdmin && typeof req.body?.companyId === "string" && req.body.companyId.trim()
+          ? req.body.companyId.trim()
+          : auth.companyId;
+      const variantGroupId =
+        typeof req.body?.variantGroupId === "string" ? req.body.variantGroupId.trim() : "";
+      const projectIds: string[] = Array.isArray(req.body?.projectIds)
+        ? req.body.projectIds.map((id: any) => String(id || "").trim()).filter(Boolean)
+        : [];
+
+      if (!variantGroupId && projectIds.length === 0) {
+        return res.status(400).json({ error: "Укажите variantGroupId или projectIds для переноса." });
+      }
+
+      const allProjs = await readCollectionDocs(`companies/${companyId}/projects`);
+      const idSet = new Set(projectIds);
+      const matching = allProjs.filter((entry) => {
+        const proj = entry.data || {};
+        return (
+          entry &&
+          entry.id &&
+          ((variantGroupId && proj.variantGroupId === variantGroupId) || idSet.has(String(entry.id)))
+        );
+      });
+
+      const nowIso = new Date().toISOString();
+      const updatedIds: string[] = [];
+      await Promise.all(
+        matching.map((entry) => {
+          const proj = entry.data || {};
+          updatedIds.push(String(entry.id));
+          const updatedDoc = {
+            ...proj,
+            id: String(entry.id),
+            source: "manual",
+            data: proj.data ? { ...proj.data, source: "manual" } : proj.data,
+            promotedFromAiAt: nowIso,
+            updatedAt: nowIso,
+          };
+          return writeDocJson(
+            `companies/${companyId}/projects/${entry.id}`,
+            `companies/${companyId}/projects`,
+            String(entry.id),
+            updatedDoc,
+          );
+        }),
+      );
+
+      res.json({ success: true, updatedIds });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Не удалось перенести расчет в Проекты" });
+    }
+  });
+
+  // SuperAdmin: global AI tariffs & welcome bonus settings
+  app.get("/api/admin/vk-bot/settings", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      if (!auth.isSuperAdmin) {
+        return res.status(403).json({ error: "Доступ только для суперадминистратора." });
+      }
+      const settings = await getSystemAiSettings(true);
+      res.json({ settings });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка загрузки настроек тарифов ИИ" });
+    }
+  });
+
+  app.put("/api/admin/vk-bot/settings", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      if (!auth.isSuperAdmin) {
+        return res.status(403).json({ error: "Доступ только для суперадминистратора." });
+      }
+      const aiTariffInputRubPer1k = Number(req.body?.aiTariffInputRubPer1k);
+      const aiTariffOutputRubPer1k = Number(req.body?.aiTariffOutputRubPer1k);
+      const welcomeAiBonusRub = Number(req.body?.welcomeAiBonusRub);
+
+      if (
+        !Number.isFinite(aiTariffInputRubPer1k) ||
+        aiTariffInputRubPer1k < 0 ||
+        !Number.isFinite(aiTariffOutputRubPer1k) ||
+        aiTariffOutputRubPer1k < 0 ||
+        !Number.isFinite(welcomeAiBonusRub) ||
+        welcomeAiBonusRub < 0
+      ) {
+        return res.status(400).json({ error: "Укажите корректные неотрицательные числовые значения." });
+      }
+
+      const settings = await saveSystemAiSettings({
+        aiTariffInputRubPer1k,
+        aiTariffOutputRubPer1k,
+        welcomeAiBonusRub,
+        updatedBy: auth.email || "superadmin",
+      });
+      res.json({ success: true, settings });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка сохранения настроек тарифов ИИ" });
+    }
+  });
+
+  // SuperAdmin: AI balances across all companies
+  app.get("/api/admin/vk-bot/balances", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      if (!auth.isSuperAdmin) {
+        return res.status(403).json({ error: "Доступ только для суперадминистратора." });
+      }
+      const integrations = await listAllIntegrations();
+      const balances: Record<
+        string,
+        {
+          aiBalanceRub: number;
+          totalTokensUsed: number;
+          isActive: boolean;
+          vkGroupId: string;
+        }
+      > = {};
+      for (const item of integrations) {
+        balances[item.companyId] = {
+          aiBalanceRub: Number(item.aiBalanceRub.toFixed(2)),
+          totalTokensUsed: item.totalTokensUsed,
+          isActive: item.isActive,
+          vkGroupId: item.vkGroupId.startsWith("pending_") ? "" : item.vkGroupId,
+        };
+      }
+      res.json({ balances });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка загрузки ИИ-балансов компаний" });
     }
   });
 }

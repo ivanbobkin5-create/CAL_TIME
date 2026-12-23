@@ -28,6 +28,12 @@ import {
   AlertTriangle,
   MessageSquare,
   Copy,
+  Bot,
+  Phone,
+  ExternalLink,
+  Clock,
+  FolderInput,
+  Flame,
 } from "lucide-react";
 import { B2BOrderChatModal } from "../Bitrix24/B2BOrderChatModal";
 // TimeWeb DB Setup
@@ -194,6 +200,37 @@ interface Project {
   isDeleted?: boolean;
   deletedAt?: string;
   createdByPhoto?: string;
+  source?: string;
+  vkGroupId?: string;
+  vkPeerId?: string;
+  aiGroupTitle?: string;
+  variantGroupId?: string;
+  lastMessageAt?: string;
+  clientInfo?: any;
+}
+
+function isAiVkProject(p: any): boolean {
+  if (!p) return false;
+  const src = p.source || p.data?.source;
+  if (src === "manual") return false;
+  if (src === "ai_vk") return true;
+  if (src === "ВК (ИИ-менеджер)") return true;
+  if (p.createdBy === "vk_ai_bot") return true;
+  const vg = String(p.variantGroupId || p.data?.variantGroupId || "");
+  if (vg.startsWith("vk_ai_")) return true;
+  return false;
+}
+
+function getVkPeerIdFromProject(p: any): string {
+  return String(
+    p?.vkPeerId || p?.data?.vkPeerId || p?.clientInfo?.vkPeerId || "",
+  ).trim();
+}
+
+function getVkGroupIdFromProject(p: any): string {
+  return String(
+    p?.vkGroupId || p?.data?.vkGroupId || p?.clientInfo?.vkGroupId || "",
+  ).trim();
 }
 
 export const ProjectsView = ({
@@ -261,7 +298,7 @@ export const ProjectsView = ({
     return url.split('/rest/')[0];
   }, [companySettings]);
   const [activeFilter, setActiveFilter] = useState<
-    "all" | "draft" | "sent" | "transferred" | "sets" | "trash"
+    "all" | "draft" | "sent" | "transferred" | "sets" | "ai_vk" | "trash"
   >("all");
   const [selectedProjectIds, setSelectedProjectIds] = useState<Set<string>>(
     new Set(),
@@ -290,6 +327,124 @@ export const ProjectsView = ({
     variants: Project[];
     groupTitle: string;
   } | null>(null);
+  const [aiChatModal, setAiChatModal] = useState<{
+    vkPeerId: string;
+    vkGroupId: string;
+    title: string;
+    clientName?: string;
+    clientPhone?: string;
+  } | null>(null);
+  const [aiChatLoading, setAiChatLoading] = useState(false);
+  const [aiChatError, setAiChatError] = useState<string | null>(null);
+  const [aiChatMessages, setAiChatMessages] = useState<
+    Array<{ id: string; role: string; content: string; imageUrl?: string | null; createdAt: string }>
+  >([]);
+  const [aiChatMeta, setAiChatMeta] = useState<{
+    vkDialogUrl?: string;
+    clientName?: string | null;
+    clientPhone?: string | null;
+    leadTemperature?: string | null;
+    isPaused?: boolean;
+  } | null>(null);
+  const [promotingGroupKey, setPromotingGroupKey] = useState<string | null>(null);
+
+  const getJwtHeaders = (): Record<string, string> => {
+    const token =
+      localStorage.getItem("auth_token") ||
+      localStorage.getItem("token") ||
+      localStorage.getItem("meb_auth_token") ||
+      "";
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (token) headers["Authorization"] = `Bearer ${token}`;
+    return headers;
+  };
+
+  const handleOpenAiChatHistory = async (project: Project, variants: Project[]) => {
+    const vkPeerId =
+      getVkPeerIdFromProject(project) ||
+      variants.map(getVkPeerIdFromProject).find(Boolean) ||
+      "";
+    const vkGroupId =
+      getVkGroupIdFromProject(project) ||
+      variants.map(getVkGroupIdFromProject).find(Boolean) ||
+      "";
+    const title = (project as any).aiGroupTitle || project.name || "Диалог ВКонтакте";
+    const clientName = project.clientInfo?.name || project.data?.clientName || "";
+    const clientPhone = project.clientInfo?.phone || project.data?.clientPhone || "";
+
+    if (!vkPeerId) {
+      showAlert?.("История чата недоступна", "Для этого расчета не найден идентификатор диалога ВКонтакте.");
+      return;
+    }
+
+    setAiChatModal({ vkPeerId, vkGroupId, title, clientName, clientPhone });
+    setAiChatLoading(true);
+    setAiChatError(null);
+    setAiChatMessages([]);
+    setAiChatMeta(null);
+
+    try {
+      const res = await fetch(`/api/vk-bot/dialogs/${encodeURIComponent(vkPeerId)}/messages`, {
+        headers: getJwtHeaders(),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error || "Не удалось загрузить историю переписки");
+      }
+      setAiChatMessages(Array.isArray(json.messages) ? json.messages : []);
+      setAiChatMeta(json.dialog || null);
+    } catch (err: any) {
+      setAiChatError(err?.message || "Ошибка загрузки истории чата");
+    } finally {
+      setAiChatLoading(false);
+    }
+  };
+
+  const handlePromoteAiGroup = async (groupKey: string, variants: Project[]) => {
+    if (promotingGroupKey) return;
+    const variantGroupId =
+      variants.map((v) => (v as any).variantGroupId || v.data?.variantGroupId).find(Boolean) || "";
+    const projectIds = variants.map((v) => v.id).filter(Boolean);
+
+    setPromotingGroupKey(groupKey);
+    try {
+      const res = await fetch("/api/vk-bot/projects/promote", {
+        method: "POST",
+        headers: getJwtHeaders(),
+        body: JSON.stringify({
+          variantGroupId: variantGroupId || undefined,
+          projectIds,
+          companyId,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) {
+        throw new Error(json?.error || "Не удалось перенести расчет в Проекты");
+      }
+      const idSet = new Set(
+        Array.isArray(json.updatedIds) && json.updatedIds.length > 0 ? json.updatedIds : projectIds,
+      );
+      setLocalProjects((prev) =>
+        prev.map((p) =>
+          idSet.has(p.id) || (variantGroupId && (p as any).variantGroupId === variantGroupId)
+            ? {
+                ...p,
+                source: "manual",
+                data: p.data ? { ...p.data, source: "manual" } : p.data,
+              }
+            : p,
+        ),
+      );
+      showAlert?.(
+        "Перенесено в Проекты",
+        "Расчет и все его варианты перенесены в основной раздел «Проекты».",
+      );
+    } catch (err: any) {
+      showAlert?.("Ошибка переноса", err?.message || "Не удалось перенести расчет в Проекты");
+    } finally {
+      setPromotingGroupKey(null);
+    }
+  };
 
   const [localProjects, setLocalProjects] = useState<Project[]>(() => {
     if (Array.isArray(projects) && projects.length > 0) return projects;
@@ -1613,6 +1768,7 @@ export const ProjectsView = ({
       ? localProjects
       : localProjects.filter((p) => {
           if (matchesEmployee(p)) return true;
+          if (isAiVkProject(p) || p.createdBy === "vk_ai_bot") return true;
           const pSetId = p.setId || p.data?.setId;
           if (pSetId && accessibleSetIds.has(String(pSetId))) return true;
           if (p.id && accessibleSetProjectIds.has(String(p.id))) return true;
@@ -1684,7 +1840,17 @@ export const ProjectsView = ({
       const employee = companyEmployees.find(emp => emp.uid === item.createdBy);
       const displayManagerName = employee ? (employee.name || employee.displayName || employee.email) : (item.createdByName || "Пользователь");
       const contractMatch = ((item as any).contractNumber || item.data?.contractNumber || "").toLowerCase().includes(q);
-      return item.name?.toLowerCase().includes(q) || displayManagerName.toLowerCase().includes(q) || contractMatch;
+      const aiTitleMatch = String((item as any).aiGroupTitle || "").toLowerCase().includes(q);
+      const clientNameMatch = String(item.clientInfo?.name || item.data?.clientName || "").toLowerCase().includes(q);
+      const clientPhoneMatch = String(item.clientInfo?.phone || item.data?.clientPhone || "").toLowerCase().includes(q);
+      return (
+        item.name?.toLowerCase().includes(q) ||
+        displayManagerName.toLowerCase().includes(q) ||
+        contractMatch ||
+        aiTitleMatch ||
+        clientNameMatch ||
+        clientPhoneMatch
+      );
     }
   };
 
@@ -1734,6 +1900,7 @@ export const ProjectsView = ({
         if (sMonth !== selectedMonth) return false;
       }
 
+      if (activeFilter === "ai_vk") return false;
       if (activeFilter === "all" || activeFilter === "sets") return true;
 
       const setStatus = s.status || (subProjs.length > 0 && subProjs.every(p => p.status === "sent") ? "sent" : "draft");
@@ -1747,8 +1914,29 @@ export const ProjectsView = ({
     });
   }, [userSets, setSubProjectsMap, searchQuery, selectedManagerId, activeFilter, selectedMonth, companyEmployees]);
 
+  // Count distinct AI calculation groups (cards) for the "Расчеты ИИ (N)" tab badge
+  const aiVkGroupCount = useMemo(() => {
+    const groups = new Set<string>();
+    for (const p of standaloneProjects) {
+      if (!isAiVkProject(p)) continue;
+      const vg = (p as any).variantGroupId || p.data?.variantGroupId;
+      const peer = getVkPeerIdFromProject(p);
+      const key = vg ? `vg:${vg}` : peer ? `peer:${peer}` : `id:${p.id}`;
+      groups.add(key);
+    }
+    return groups.size;
+  }, [standaloneProjects]);
+
   const filteredStandaloneProjects = useMemo(() => {
     return standaloneProjects.filter(p => {
+      const isAi = isAiVkProject(p);
+      if (activeFilter === "ai_vk") {
+        if (!isAi) return false;
+      } else {
+        // Keep AI estimates completely out of main manual "Проекты" tabs
+        if (isAi) return false;
+      }
+
       if (!matchesSearchAndManager(p, false)) return false;
 
       if (selectedMonth !== "all") {
@@ -1757,6 +1945,7 @@ export const ProjectsView = ({
         if (pMonth !== selectedMonth) return false;
       }
 
+      if (activeFilter === "ai_vk") return true;
       if (activeFilter === "all") return true;
       if (activeFilter === "sets") return false;
       
@@ -2128,7 +2317,7 @@ export const ProjectsView = ({
             </div>
 
             <div className="flex bg-gray-100 p-1 rounded-xl overflow-x-auto">
-              {(["all", "draft", "sent", "transferred", "sets", "trash"] as const).map(
+              {(["all", "draft", "sent", "transferred", "sets", "ai_vk", "trash"] as const).map(
                 (filter) => (
                   <button
                     key={filter}
@@ -2142,10 +2331,14 @@ export const ProjectsView = ({
                       activeFilter === filter
                         ? filter === "trash"
                           ? "bg-red-600 text-white shadow-xs"
-                          : "bg-white text-blue-600 shadow-xs"
+                          : filter === "ai_vk"
+                            ? "bg-violet-600 text-white shadow-xs"
+                            : "bg-white text-blue-600 shadow-xs"
                         : filter === "trash"
                           ? "text-red-500 hover:text-red-700 hover:bg-red-50"
-                          : "text-gray-500 hover:text-gray-700",
+                          : filter === "ai_vk"
+                            ? "text-violet-700 hover:text-violet-900 hover:bg-violet-50"
+                            : "text-gray-500 hover:text-gray-700",
                     )}
                   >
                     {filter === "all" && "Все"}
@@ -2153,6 +2346,12 @@ export const ProjectsView = ({
                     {filter === "sent" && "Оформленные"}
                     {filter === "sets" && "Комплекты"}
                     {filter === "transferred" && "Переданные"}
+                    {filter === "ai_vk" && (
+                      <>
+                        <Bot className="w-3.5 h-3.5" />
+                        <span>Расчеты ИИ ({aiVkGroupCount})</span>
+                      </>
+                    )}
                     {filter === "trash" && (
                       <>
                         <Trash2 className="w-3.5 h-3.5" />
@@ -2259,11 +2458,25 @@ export const ProjectsView = ({
           </div>
         ) : totalItemsCount === 0 ? (
           <div className="bg-white p-12 rounded-3xl border border-gray-100 text-center shadow-sm">
-            <FileText className="w-16 h-16 text-gray-200 mx-auto mb-4" />
-            <h2 className="text-xl font-bold text-gray-900 mb-2">
-              Ничего не найдено
-            </h2>
-            <p className="text-gray-500">В этой категории пока нет проектов или комплектов</p>
+            {activeFilter === "ai_vk" ? (
+              <>
+                <Bot className="w-16 h-16 text-violet-200 mx-auto mb-4" />
+                <h2 className="text-xl font-bold text-gray-900 mb-2">
+                  Пока нет расчетов ИИ
+                </h2>
+                <p className="text-gray-500">
+                  Когда ИИ-менеджер ВКонтакте рассчитает мебель для покупателя, проект с вариантами появится здесь
+                </p>
+              </>
+            ) : (
+              <>
+                <FileText className="w-16 h-16 text-gray-200 mx-auto mb-4" />
+                <h2 className="text-xl font-bold text-gray-900 mb-2">
+                  Ничего не найдено
+                </h2>
+                <p className="text-gray-500">В этой категории пока нет проектов или комплектов</p>
+              </>
+            )}
           </div>
         ) : (
           <div className="space-y-8">
@@ -2738,8 +2951,17 @@ export const ProjectsView = ({
                   className="flex items-center justify-between cursor-pointer hover:bg-gray-50 p-3 rounded-2xl transition-colors border border-transparent hover:border-gray-100 bg-gray-50/20"
                 >
                   <h2 className="text-sm font-bold text-gray-700 uppercase tracking-wider flex items-center gap-2 select-none">
-                    <FileText className="w-4 h-4 text-blue-600" />
-                    Отдельные проекты ({groupedStandaloneCards.length})
+                    {activeFilter === "ai_vk" ? (
+                      <>
+                        <Bot className="w-4 h-4 text-violet-600" />
+                        Расчеты ИИ ВКонтакте ({groupedStandaloneCards.length})
+                      </>
+                    ) : (
+                      <>
+                        <FileText className="w-4 h-4 text-blue-600" />
+                        Отдельные проекты ({groupedStandaloneCards.length})
+                      </>
+                    )}
                   </h2>
                   <div className="flex items-center gap-1.5 text-xs text-gray-500 font-bold">
                     <span>{isStandaloneGroupCollapsed ? "Развернуть группу" : "Свернуть группу"}</span>
@@ -2791,6 +3013,29 @@ export const ProjectsView = ({
                         });
                       };
 
+                      const isAiCard = activeFilter === "ai_vk" || isAiVkProject(project);
+                      const cardVkPeerId =
+                        getVkPeerIdFromProject(project) ||
+                        variants.map(getVkPeerIdFromProject).find(Boolean) ||
+                        "";
+                      const cardClientPhone =
+                        project.clientInfo?.phone ||
+                        project.data?.clientPhone ||
+                        variants.map((v) => v.clientInfo?.phone || v.data?.clientPhone).find(Boolean) ||
+                        "";
+                      const cardLeadTemp =
+                        project.clientInfo?.leadTemperature ||
+                        variants.map((v) => v.clientInfo?.leadTemperature).find(Boolean) ||
+                        "";
+                      const cardDisplayTitle = isAiCard
+                        ? (project as any).aiGroupTitle || project.name
+                        : project.name;
+                      const variantPrices = variants
+                        .map((v) => computeProjectPrice(v))
+                        .filter((pr) => pr > 0);
+                      const minVariantPrice = variantPrices.length > 0 ? Math.min(...variantPrices) : 0;
+                      const maxVariantPrice = variantPrices.length > 0 ? Math.max(...variantPrices) : 0;
+
                       return (
                     <div
                       key={groupKey}
@@ -2803,6 +3048,8 @@ export const ProjectsView = ({
                         "group bg-white p-3 sm:p-3.5 rounded-2xl border transition-all cursor-pointer relative flex flex-col justify-between",
                         selectedProjectIds.has(project.id)
                           ? "border-indigo-500 ring-2 ring-indigo-500/20 shadow-md"
+                          : isAiCard
+                          ? "border-violet-200/90 shadow-xs hover:shadow-lg hover:border-violet-400"
                           : hasMultipleVariants
                           ? "border-blue-200/90 shadow-xs hover:shadow-lg hover:border-blue-400"
                           : "border-gray-200/80 shadow-xs hover:shadow-lg hover:border-blue-300",
@@ -2813,20 +3060,34 @@ export const ProjectsView = ({
                         <div className="flex items-start gap-3 mb-2.5">
                           <div className={cn(
                             "w-9 h-9 rounded-xl flex items-center justify-center flex-shrink-0 transition-all",
-                            project.status === "sent" ? "bg-orange-50 text-orange-600" : project.status === "transferred" ? "bg-blue-50 text-blue-600" : "bg-blue-50 text-blue-600"
+                            isAiCard
+                              ? "bg-violet-50 text-violet-600"
+                              : project.status === "sent"
+                                ? "bg-orange-50 text-orange-600"
+                                : project.status === "transferred"
+                                  ? "bg-blue-50 text-blue-600"
+                                  : "bg-blue-50 text-blue-600"
                           )}>
-                            {hasMultipleVariants ? <Layers className="w-5 h-5" /> : <FileText className="w-5 h-5" />}
+                            {isAiCard ? (
+                              <Bot className="w-5 h-5" />
+                            ) : hasMultipleVariants ? (
+                              <Layers className="w-5 h-5" />
+                            ) : (
+                              <FileText className="w-5 h-5" />
+                            )}
                           </div>
                           <div className="flex-1 min-w-0">
                             <div className="flex items-center gap-1.5">
-                              <h3 className="font-bold text-gray-900 truncate text-sm mb-0.5" title={project.name}>
-                                {project.name}
+                              <h3 className="font-bold text-gray-900 truncate text-sm mb-0.5" title={cardDisplayTitle}>
+                                {cardDisplayTitle}
                               </h3>
                             </div>
                             <div className="flex items-center gap-1.5 text-[11px] text-gray-400 flex-wrap">
-                              <Calendar className="w-3 h-3" />
+                              {isAiCard ? <Clock className="w-3 h-3 text-violet-400" /> : <Calendar className="w-3 h-3" />}
                               {(() => {
-                                const raw = project.createdAt || (project as any).updatedAt || (project as any).savedAt;
+                                const raw = isAiCard
+                                  ? (project as any).lastMessageAt || project.updatedAt || project.createdAt
+                                  : project.createdAt || (project as any).updatedAt || (project as any).savedAt;
                                 if (!raw) return "Нет даты";
                                 const d = typeof raw === "object" && (raw as any)?.seconds 
                                   ? new Date((raw as any).seconds * 1000) 
@@ -2834,7 +3095,9 @@ export const ProjectsView = ({
                                 if (isNaN(d.getTime()) || d.getFullYear() <= 1970) {
                                   return "Нет даты";
                                 }
-                                return d.toLocaleDateString("ru-RU", { day: "numeric", month: "short", year: "numeric" });
+                                return isAiCard
+                                  ? d.toLocaleString("ru-RU", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
+                                  : d.toLocaleDateString("ru-RU", { day: "numeric", month: "short", year: "numeric" });
                               })()}
                               {dealId && (
                                 <span className="px-1.5 py-0.5 rounded-md bg-blue-50 text-blue-700 font-extrabold text-[10px] border border-blue-200/60">
@@ -2842,6 +3105,27 @@ export const ProjectsView = ({
                                 </span>
                               )}
                             </div>
+                            {isAiCard && (cardClientPhone || cardLeadTemp || (hasMultipleVariants && minVariantPrice > 0)) && (
+                              <div className="mt-1.5 flex items-center gap-1.5 flex-wrap">
+                                {cardClientPhone && (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-800 bg-emerald-50 border border-emerald-200/70 px-1.5 py-0.5 rounded-md">
+                                    <Phone className="w-2.5 h-2.5 text-emerald-600" />
+                                    {cardClientPhone}
+                                  </span>
+                                )}
+                                {cardLeadTemp && (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-amber-800 bg-amber-50 border border-amber-200/70 px-1.5 py-0.5 rounded-md">
+                                    <Flame className="w-2.5 h-2.5 text-amber-600" />
+                                    {cardLeadTemp}
+                                  </span>
+                                )}
+                                {hasMultipleVariants && minVariantPrice > 0 && maxVariantPrice > minVariantPrice && (
+                                  <span className="inline-flex items-center gap-1 text-[10px] font-bold text-violet-800 bg-violet-50 border border-violet-200/70 px-1.5 py-0.5 rounded-md">
+                                    от {minVariantPrice.toLocaleString("ru-RU")} до {maxVariantPrice.toLocaleString("ru-RU")} ₽
+                                  </span>
+                                )}
+                              </div>
+                            )}
                             {((project as any).contractNumber || project.data?.contractNumber) && (
                               <div className="mt-1 flex items-center gap-1 text-[10px] font-bold text-blue-700 bg-blue-50 px-1.5 py-0.5 rounded-md w-fit">
                                 <span>Договор № {((project as any).contractNumber || project.data?.contractNumber)}</span>
@@ -2987,6 +3271,31 @@ export const ProjectsView = ({
                             <button onClick={(e) => { e.stopPropagation(); onLoadProject(project); setOpenMenuId(null); }} className="w-full text-left px-4 py-2 bg-blue-50 text-blue-600 text-xs font-bold flex items-center gap-2">
                               <ArrowRight className="w-4 h-4" /> Открыть
                             </button>
+                            {isAiCard && cardVkPeerId && (
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenMenuId(null);
+                                  handleOpenAiChatHistory(project, variants);
+                                }}
+                                className="w-full text-left px-4 py-2 hover:bg-violet-50 text-xs font-bold text-violet-700 flex items-center gap-2"
+                              >
+                                <MessageSquare className="w-4 h-4" /> История чата
+                              </button>
+                            )}
+                            {isAiCard && (
+                              <button
+                                disabled={promotingGroupKey === groupKey}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setOpenMenuId(null);
+                                  handlePromoteAiGroup(groupKey, variants);
+                                }}
+                                className="w-full text-left px-4 py-2 hover:bg-emerald-50 text-xs font-bold text-emerald-700 flex items-center gap-2 border-b border-gray-100 disabled:opacity-50"
+                              >
+                                <FolderInput className="w-4 h-4" /> Перенести в Проекты
+                              </button>
+                            )}
                             {onDuplicateProject && (
                               <button
                                 onClick={(e) => {
@@ -3192,6 +3501,19 @@ export const ProjectsView = ({
                       {/* Action Buttons Row for Standalone Project Card */}
                       {(project.status === "draft" || project.status === "returned" || project.status === "sent" || project.status === "formalized" || !project.status) && (userRole === "manager" || userRole === "admin") && (
                         <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-end gap-2 flex-wrap" onClick={(e) => e.stopPropagation()}>
+                          {isAiCard && cardVkPeerId && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleOpenAiChatHistory(project, variants);
+                              }}
+                              className="h-10 px-3.5 bg-violet-50 hover:bg-violet-100 text-violet-700 border border-violet-200 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 cursor-pointer"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                              <span>История чата</span>
+                            </button>
+                          )}
                           {checkedVariants.length >= 2 ? (
                             <button
                               onClick={(e) => {
@@ -3683,6 +4005,158 @@ export const ProjectsView = ({
           onClose={() => setSelectedOrderForChat(null)}
           showAlert={showAlert}
         />
+      )}
+
+      {/* Modal: VK AI Bot Chat History ("История чата") */}
+      {aiChatModal && (
+        <div
+          className="fixed inset-0 z-[1100] flex items-center justify-end bg-black/45 backdrop-blur-xs animate-in fade-in duration-200"
+          onClick={() => setAiChatModal(null)}
+        >
+          <div
+            className="bg-white w-full max-w-xl h-full shadow-2xl border-l border-gray-200 flex flex-col"
+            onClick={(e) => e.stopPropagation()}
+          >
+            {/* Header */}
+            <div className="px-5 py-4 border-b border-gray-100 flex items-start justify-between gap-3 bg-gradient-to-r from-violet-50/80 to-white">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-xl bg-violet-100 text-violet-700 flex items-center justify-center shrink-0">
+                    <Bot className="w-4 h-4" />
+                  </div>
+                  <h3 className="font-bold text-gray-900 text-base truncate" title={aiChatModal.title}>
+                    {aiChatModal.title}
+                  </h3>
+                </div>
+                <div className="mt-2 flex items-center gap-2 flex-wrap text-xs">
+                  {(aiChatMeta?.clientName || aiChatModal.clientName) && (
+                    <span className="inline-flex items-center gap-1 text-gray-700 font-semibold">
+                      <User className="w-3.5 h-3.5 text-gray-400" />
+                      {aiChatMeta?.clientName || aiChatModal.clientName}
+                    </span>
+                  )}
+                  {(aiChatMeta?.clientPhone || aiChatModal.clientPhone) && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 font-bold border border-emerald-200/70">
+                      <Phone className="w-3 h-3 text-emerald-600" />
+                      {aiChatMeta?.clientPhone || aiChatModal.clientPhone}
+                    </span>
+                  )}
+                  {aiChatMeta?.leadTemperature && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 text-amber-800 font-bold border border-amber-200/70">
+                      <Flame className="w-3 h-3 text-amber-600" />
+                      {aiChatMeta.leadTemperature}
+                    </span>
+                  )}
+                  {aiChatMeta?.isPaused && (
+                    <span className="px-2 py-0.5 rounded-md bg-amber-100 text-amber-900 font-bold">
+                      Бот на паузе (подключился менеджер)
+                    </span>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAiChatModal(null)}
+                className="p-2 hover:bg-gray-100 rounded-full text-gray-400 hover:text-gray-700 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {/* Body: Messages */}
+            <div className="flex-1 overflow-y-auto p-5 space-y-3 bg-slate-50/70">
+              {aiChatLoading ? (
+                <div className="flex flex-col items-center justify-center py-16 text-gray-400 gap-3">
+                  <div className="w-7 h-7 border-3 border-violet-600 border-t-transparent rounded-full animate-spin" />
+                  <span className="text-xs font-semibold">Загрузка истории переписки...</span>
+                </div>
+              ) : aiChatError ? (
+                <div className="p-4 rounded-2xl bg-red-50 border border-red-200 text-xs text-red-700 font-semibold">
+                  {aiChatError}
+                </div>
+              ) : aiChatMessages.length === 0 ? (
+                <div className="text-center py-16 text-gray-400 text-sm">
+                  Сообщений в этом диалоге пока нет.
+                </div>
+              ) : (
+                aiChatMessages.map((msg) => {
+                  const isBot = msg.role === "assistant";
+                  return (
+                    <div
+                      key={msg.id}
+                      className={cn("flex flex-col", isBot ? "items-end" : "items-start")}
+                    >
+                      <div
+                        className={cn(
+                          "max-w-[85%] rounded-2xl px-4 py-2.5 text-sm shadow-2xs whitespace-pre-wrap break-words",
+                          isBot
+                            ? "bg-violet-600 text-white rounded-br-md"
+                            : "bg-white text-gray-800 border border-gray-200/80 rounded-bl-md",
+                        )}
+                      >
+                        <div className={cn("text-[10px] font-bold mb-1", isBot ? "text-violet-200" : "text-gray-400")}>
+                          {isBot ? "ИИ-менеджер" : "Покупатель"}
+                        </div>
+                        {msg.imageUrl && (
+                          <a
+                            href={msg.imageUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="block mb-2 overflow-hidden rounded-xl border border-black/10"
+                          >
+                            <img
+                              src={msg.imageUrl}
+                              alt="Фото от клиента"
+                              className="max-h-56 w-auto object-cover rounded-xl"
+                            />
+                          </a>
+                        )}
+                        <div className="leading-relaxed">{msg.content}</div>
+                      </div>
+                      <span className="text-[10px] text-gray-400 mt-1 px-1">
+                        {msg.createdAt
+                          ? new Date(msg.createdAt).toLocaleString("ru-RU", {
+                              day: "2-digit",
+                              month: "2-digit",
+                              hour: "2-digit",
+                              minute: "2-digit",
+                            })
+                          : ""}
+                      </span>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Footer */}
+            <div className="px-5 py-3.5 border-t border-gray-100 bg-white flex items-center justify-between gap-3">
+              {(aiChatMeta?.vkDialogUrl || (aiChatModal.vkGroupId && aiChatModal.vkPeerId)) ? (
+                <a
+                  href={
+                    aiChatMeta?.vkDialogUrl ||
+                    `https://vk.com/gim${aiChatModal.vkGroupId}?sel=${aiChatModal.vkPeerId}`
+                  }
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm transition-colors"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Открыть диалог во ВКонтакте</span>
+                </a>
+              ) : (
+                <span className="text-xs text-gray-400">ID диалога: {aiChatModal.vkPeerId}</span>
+              )}
+              <button
+                type="button"
+                onClick={() => setAiChatModal(null)}
+                className="px-4 py-2.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded-xl text-xs font-bold transition-colors cursor-pointer"
+              >
+                Закрыть
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

@@ -53898,6 +53898,17 @@ export default function App() {
               isSetsLoading={isSetsLoading}
               onLoadProject={(project) => {
                 loadProject(project);
+                const src = project?.source || project?.data?.source;
+                const vg = String(project?.variantGroupId || project?.data?.variantGroupId || "");
+                const isAiProject =
+                  src === "ai_vk" ||
+                  src === "ВК (ИИ-менеджер)" ||
+                  (project?.createdBy === "vk_ai_bot" && src !== "manual") ||
+                  (vg.startsWith("vk_ai_") && src !== "manual");
+                const hasScene = Boolean((project as any)?.constructorScene || project?.data?.constructorScene);
+                if (isAiProject && hasScene && isConstructor3DAllowed) {
+                  setIsConstructor3DOpen(true);
+                }
               }}
               onDeleteProject={(deletedId) => {
                 setProjects(prev => prev.filter(p => p.id !== deletedId));

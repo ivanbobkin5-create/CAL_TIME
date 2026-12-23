@@ -132,6 +132,7 @@ model VkBotDialogSession {
   activeBitrixDealId    String?
   activeBitrixContactId String?
   activeProjectId       String?
+  activeVariantGroupId  String?
   initialDealStageId    String?
   clientName            String?
   clientPhone           String?
@@ -165,5 +166,11 @@ model VkBotSentMessage {
   @@index([companyId, createdAt])
 }
 
-
-
+model SystemAiSettings {
+  id                     String   @id @default("default")
+  aiTariffInputRubPer1k  Decimal? @db.Decimal(10, 4)
+  aiTariffOutputRubPer1k Decimal? @db.Decimal(10, 4)
+  welcomeAiBonusRub      Decimal  @default(0) @db.Decimal(12, 2)
+  updatedBy              String?
+  updatedAt              DateTime @updatedAt
+}

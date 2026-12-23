@@ -1192,6 +1192,113 @@ export function createDefaultConstructorScene(): ConstructorSceneData {
   };
 }
 
+/**
+ * Safely normalizes any partial/legacy/AI-generated scene object into a complete ConstructorSceneData,
+ * guaranteeing that `kitchen`, `wardrobe`, `materials`, `modules`, `obstacles`, and `sections` are always defined.
+ */
+export function normalizeConstructorScene(raw?: any): ConstructorSceneData {
+  const def = createDefaultConstructorScene();
+  if (!raw || typeof raw !== 'object') return def;
+
+  const rawMat = raw.materials && typeof raw.materials === 'object' ? raw.materials : {};
+  const rawWardrobe = raw.wardrobe && typeof raw.wardrobe === 'object' ? raw.wardrobe : {};
+  const rawKitchen = raw.kitchen && typeof raw.kitchen === 'object' ? raw.kitchen : {};
+
+  // Migrate legacy AI-generated top-level `kitchenModules` array if `kitchen.modules` is missing
+  const legacyModules = Array.isArray(rawKitchen.modules)
+    ? rawKitchen.modules
+    : Array.isArray(raw.kitchenModules)
+      ? raw.kitchenModules
+      : [];
+
+  const normalizedModules: KitchenModuleItem[] = legacyModules
+    .filter((m: any) => m && typeof m === 'object')
+    .map((m: any, idx: number) => {
+      const category: KitchenModuleCategory =
+        m.category === 'upper' || m.category === 'tall' || m.category === 'anthresole'
+          ? m.category
+          : 'lower';
+      const fillingType: KitchenModuleFillingType =
+        (m.fillingType || m.filling || (category === 'upper' ? 'upper_doors_1' : 'doors_1')) as KitchenModuleFillingType;
+      const wall: 'center' | 'left' | 'right' =
+        m.wall === 'left' || m.wall === 'right' ? m.wall : 'center';
+      const drawersFromFilling =
+        fillingType === 'drawers_4' ? 4 : fillingType === 'drawers_3' ? 3 : fillingType === 'drawers_2' || fillingType === 'drawers_2_inner' ? 2 : 0;
+
+      return {
+        ...m,
+        id: String(m.id || `mod_${idx + 1}`),
+        templateCode: String(m.templateCode || fillingType),
+        name: String(m.name || (category === 'upper' ? 'Верхний шкаф' : 'Нижний шкаф')),
+        category,
+        fillingType,
+        wall,
+        positionX: Number.isFinite(Number(m.positionX)) ? Number(m.positionX) : Number(m.x) || 0,
+        elevationY: Number.isFinite(Number(m.elevationY))
+          ? Number(m.elevationY)
+          : category === 'upper'
+            ? Number(m.y) || 1460
+            : category === 'anthresole'
+              ? Number(m.y) || 2180
+              : 0,
+        width: Number(m.width) || 600,
+        height: Number(m.height) || (category === 'tall' ? 2180 : 720),
+        depth: Number(m.depth) || (category === 'upper' ? 350 : 512),
+        shelvesCount: Number.isFinite(Number(m.shelvesCount)) ? Number(m.shelvesCount) : 1,
+        drawersCount: Number.isFinite(Number(m.drawersCount)) ? Number(m.drawersCount) : drawersFromFilling,
+        hasSink: m.hasSink ?? fillingType === 'sink',
+        hasDishDryer: m.hasDishDryer ?? fillingType === 'upper_dryer',
+      };
+    });
+
+  const mergedMaterials: MaterialSlotConfig = {
+    ...def.materials,
+    ...rawMat,
+    carcassMaterialName:
+      rawMat.carcassMaterialName || rawMat.carcassDecor || def.materials.carcassMaterialName,
+    facadeLowerMaterialName:
+      rawMat.facadeLowerMaterialName || rawMat.facadeDecor || def.materials.facadeLowerMaterialName,
+    facadeUpperMaterialName:
+      rawMat.facadeUpperMaterialName || rawMat.facadeDecor || def.materials.facadeUpperMaterialName,
+    carcassThickness: Number(rawMat.carcassThickness) || def.materials.carcassThickness,
+    worktopThickness: Number(rawMat.worktopThickness) || def.materials.worktopThickness,
+  };
+
+  const mergedWardrobe: WardrobeConfig = {
+    ...def.wardrobe,
+    ...rawWardrobe,
+    mirrorDoors: Array.isArray(rawWardrobe.mirrorDoors) ? rawWardrobe.mirrorDoors : def.wardrobe.mirrorDoors,
+    sections: Array.isArray(rawWardrobe.sections) && rawWardrobe.sections.length > 0
+      ? rawWardrobe.sections
+      : def.wardrobe.sections,
+  };
+
+  const mergedKitchen: KitchenConfig = {
+    ...def.kitchen,
+    ...rawKitchen,
+    wallCenterLength:
+      Number(rawKitchen.wallCenterLength) ||
+      Number(raw.room?.width) ||
+      def.kitchen.wallCenterLength,
+    roomHeight:
+      Number(rawKitchen.roomHeight) ||
+      Number(raw.room?.height) ||
+      def.kitchen.roomHeight,
+    modules: normalizedModules,
+    obstacles: Array.isArray(rawKitchen.obstacles) ? rawKitchen.obstacles : [],
+  };
+
+  return {
+    ...def,
+    ...raw,
+    mode: raw.mode === 'wardrobe' ? 'wardrobe' : 'kitchen',
+    materials: mergedMaterials,
+    wardrobe: mergedWardrobe,
+    kitchen: mergedKitchen,
+    updatedAt: raw.updatedAt || def.updatedAt,
+  };
+}
+
 export interface ComputedWorktopSegment {
   id: string;
   wall: 'center' | 'left' | 'right';
@@ -1234,7 +1341,11 @@ export interface ComputedKitchenWorktopCutting {
  * accounting for corner joint type ('plank' vs 'eurojoint' with +70 mm length allowance)
  * and builds the ready-to-use `WorktopCut` structure for the Final Calculation ("Раскрой столешниц").
  */
-export function computeKitchenWorktopCut(scene: ConstructorSceneData): ComputedKitchenWorktopCutting {
+export function computeKitchenWorktopCut(rawScene: ConstructorSceneData): ComputedKitchenWorktopCutting {
+  const scene =
+    rawScene?.kitchen && Array.isArray(rawScene.kitchen.modules) && rawScene?.materials
+      ? rawScene
+      : normalizeConstructorScene(rawScene);
   const k = scene.kitchen;
   const jointType = k.cornerJointType || 'plank';
   const stockLengthMm = k.worktopStockLength || 3000;
@@ -1417,7 +1528,7 @@ export function computeKitchenWorktopCut(scene: ConstructorSceneData): ComputedK
  * from the active ConstructorSceneData.
  */
 export function generateSceneBOM(
-  scene: ConstructorSceneData,
+  rawScene: ConstructorSceneData,
   catalogProducts: any[] = [],
   companySettings?: Partial<ConstructorCompanySettings>
 ): {
@@ -1426,6 +1537,14 @@ export function generateSceneBOM(
   totalAreaM2: number;
   facadeAreaM2: number;
 } {
+  const scene =
+    rawScene?.kitchen &&
+    Array.isArray(rawScene.kitchen.modules) &&
+    rawScene?.wardrobe &&
+    Array.isArray(rawScene.wardrobe.sections) &&
+    rawScene?.materials
+      ? rawScene
+      : normalizeConstructorScene(rawScene);
   const cfg: ConstructorCompanySettings = {
     ...DEFAULT_CONSTRUCTOR_COMPANY_SETTINGS,
     ...(companySettings || {}),
