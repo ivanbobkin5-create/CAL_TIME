@@ -1692,7 +1692,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     companyId: string,
     compData: any,
     session: VkDialogSessionRecord,
-  ): Promise<{ shouldPause: boolean; reason?: string; isOpen: boolean }> {
+  ): Promise<{ shouldPause: boolean; reason?: string; isOpen: boolean; currentStage?: string; semantic?: string }> {
     if (!session.activeBitrixDealId) return { shouldPause: false, isOpen: false };
     try {
       const transport = await resolveBitrixPortalTransport(companyId, compData);
@@ -1708,6 +1708,8 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         return {
           shouldPause: true,
           isOpen: false,
+          currentStage,
+          semantic,
           reason: `Сделка #${session.activeBitrixDealId} закрыта в Битрикс24 (${semantic})`,
         };
       }
@@ -1715,10 +1717,12 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         return {
           shouldPause: true,
           isOpen: true,
+          currentStage,
+          semantic,
           reason: `Сделка #${session.activeBitrixDealId} переведена менеджером на стадию ${currentStage}`,
         };
       }
-      return { shouldPause: false, isOpen: true };
+      return { shouldPause: false, isOpen: true, currentStage, semantic };
     } catch {
       return { shouldPause: false, isOpen: true };
     }
@@ -1998,7 +2002,13 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       `- default_price_profile: "${params.defaultPriceProfile}"`,
       `- default_calc_method: "${params.defaultCalcMethod}"`,
       `- Формат ответа: пиши чистым текстом БЕЗ Markdown-звездочек (** / * / ### / \`). При расчете озвучивай все 3 комплектации (Базовый, Оптима, Премиум) из результата calculate_furniture. Никогда не упоминай в тексте клиенту CRM, Битрикс24, ID сделок, ID проектов или закупочные цены.`,
-      `- РАСЧЕТ КУХНИ ПО ФОТО (3D-СЦЕНА): при вызове calculate_furniture для кухни ОБЯЗАТЕЛЬНО точно определяй форму кухни по фото или описанию клиента и НЕ передавай "straight", если кухня угловая или П-образная! Передавай layout_type ("straight" — прямая | "l_left" — угловая с крылом слева | "l_right" — угловая с крылом справа | "u_shape" — П-образная), длины всех стен в мм (wall_center_length, wall_left_length, wall_right_length) и массив modules[] распознанных с фото шкафов строго слева направо вдоль каждой стены (wall: "center"|"left"|"right", category: "lower"|"upper"|"tall"|"anthresole", width_mm и точный template_code: угловые L-1000-CORNER / L-900-CORNER-SINK / U-600-CORNER, пеналы T-600-FRIDGE / T-600-OVEN-MW-2D / T-450-PANTRY, антресоли A-600-LIFT / A-600-UPPER, нижние L-600-SINK / L-600-3DR / L-800-2DR / L-600-OVEN / L-600-DW / L-600-2D / L-450-1D / L-200-BOTTLE, верхние U-600-DRYER / U-600-HOOD / U-600-2D / U-450-1D / U-800-LIFT).`,
+      `- РАСЧЕТ КУХНИ ПО ФОТО (3D-СЦЕНА): при вызове calculate_furniture для кухни ОБЯЗАТЕЛЬНО точно определяй форму кухни по фото или описанию клиента и НЕ передавай "straight", если кухня угловая или П-образная!
+  1) layout_type: "straight" (прямая) | "l_left" (крыло слева от зрителя) | "l_right" (крыло справа от зрителя) | "u_shape" (П-образная).
+  2) Всегда передавай длины ВСЕХ стен в мм: wall_center_length, wall_left_length (если есть левое крыло), wall_right_length (если есть правое крыло).
+  3) Порядок modules[]: на "center" строго слева направо; на "left" и "right" строго от угла к зрителю (к краю кухни). УГЛОВОЙ модуль (L-1000-CORNER / L-900-CORNER-SINK / U-600-CORNER) ВСЕГДА относи к wall: "center" и НЕ дублируй на боковых крыльях!
+  4) НЕ ставь верхние шкафы поверх пеналов (T-*). Если на фото ракурс спорный или без размеров — сначала перечисли, какие шкафы и какую форму видишь, и явно укажи ориентировочные габариты, либо задай 1–2 коротких уточняющих вопроса.
+  5) Коды модулей: угловые L-1000-CORNER / L-900-CORNER-SINK / U-600-CORNER, пеналы T-600-FRIDGE / T-600-OVEN-MW-2D / T-450-PANTRY, антресоли A-600-LIFT / A-600-UPPER, нижние L-600-SINK / L-600-3DR / L-800-2DR / L-600-OVEN / L-600-DW / L-600-2D / L-450-1D / L-200-BOTTLE, верхние U-600-DRYER / U-600-HOOD / U-600-2D / U-450-1D / U-800-LIFT.
+  6) СТОЛЕШНИЦА: если длина рабочей зоны <= 3000 мм, прямо говори клиенту, что достаточно 1 целого полотна 3000 мм (из результата calculate_furniture -> layoutSummary.countertopSlabsCount).`,
     ];
     if (params.isSandbox) {
       systemContextLines.push(`- РЕЖИМ ПЕСОЧНИЦЫ: это тестовый чат владельца компании в личном кабинете для проверки расчетов по его прайсам.`);
@@ -3029,7 +3039,39 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             calc_method: args.calc_method || defaultCalcMethod,
           };
 
-          const estimate = calculateFurnitureWithTiers(ctx, calcRequest, defaultPriceProfile, defaultCalcMethod);
+          // Load company's + linked manufacturer's catalog products BEFORE pricing so countertops/materials use real prices
+          const linkedMfgId = String(compData?.manufacturerId || (ctx.production as any)?.productionId || "").trim();
+          const [rawCatalogProducts, rawMfgCatalogProducts, existingProjectsList] = await Promise.all([
+            readCollectionDocs(`companies/${tenantCompanyId}/products`),
+            linkedMfgId && linkedMfgId !== tenantCompanyId
+              ? readCollectionDocs(`companies/${linkedMfgId}/products`)
+              : Promise.resolve([]),
+            isSandboxCall ? Promise.resolve([]) : readCollectionDocs(`companies/${tenantCompanyId}/projects`),
+          ]);
+          const seenProductIds = new Set<string>();
+          const catalogProducts: any[] = [];
+          for (const entry of rawCatalogProducts) {
+            if (!entry || !entry.id) continue;
+            seenProductIds.add(String(entry.id));
+            catalogProducts.push({
+              id: entry.id,
+              ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
+            });
+          }
+          for (const entry of rawMfgCatalogProducts) {
+            if (!entry || !entry.id || seenProductIds.has(String(entry.id))) continue;
+            seenProductIds.add(String(entry.id));
+            catalogProducts.push({
+              id: entry.id,
+              ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
+              isManufacturer: true,
+              fromProduction: true,
+              source: "manufacturer",
+            });
+          }
+
+          const ctxWithCatalog = { ...ctx, catalogProducts };
+          const estimate = calculateFurnitureWithTiers(ctxWithCatalog, calcRequest, defaultPriceProfile, defaultCalcMethod);
 
           // Sanitized buyer-facing estimate (no internal breakdown bloat or CRM IDs)
           const cleanEstimate = {
@@ -3037,6 +3079,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             dimensionsSummary: estimate.dimensionsSummary,
             calcMethodUsed: estimate.calcMethodUsed,
             priceProfileUsed: estimate.priceProfileUsed,
+            ...(estimate.layoutSummary ? { layoutSummary: estimate.layoutSummary } : {}),
             tiers: estimate.tiers.map((t) => ({
               tierKey: t.tierKey,
               tierName: t.tierName,
@@ -3079,36 +3122,6 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           const variantGroupId =
             session?.activeVariantGroupId || `vk_ai_${vkGroupId.replace(/\D+/g, "")}_${safePeerSlug}`;
 
-          // Load company's + linked manufacturer's catalog products & existing projects to match real hardware/materials
-          const linkedMfgId = String(compData?.manufacturerId || (ctx.production as any)?.productionId || "").trim();
-          const [rawCatalogProducts, rawMfgCatalogProducts, existingProjectsList] = await Promise.all([
-            readCollectionDocs(`companies/${tenantCompanyId}/products`),
-            linkedMfgId && linkedMfgId !== tenantCompanyId
-              ? readCollectionDocs(`companies/${linkedMfgId}/products`)
-              : Promise.resolve([]),
-            readCollectionDocs(`companies/${tenantCompanyId}/projects`),
-          ]);
-          const seenProductIds = new Set<string>();
-          const catalogProducts: any[] = [];
-          for (const entry of rawCatalogProducts) {
-            if (!entry || !entry.id) continue;
-            seenProductIds.add(String(entry.id));
-            catalogProducts.push({
-              id: entry.id,
-              ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
-            });
-          }
-          for (const entry of rawMfgCatalogProducts) {
-            if (!entry || !entry.id || seenProductIds.has(String(entry.id))) continue;
-            seenProductIds.add(String(entry.id));
-            catalogProducts.push({
-              id: entry.id,
-              ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
-              isManufacturer: true,
-              fromProduction: true,
-              source: "manufacturer",
-            });
-          }
           const existingById: Record<string, any> = {};
           for (const entry of existingProjectsList) {
             if (entry && entry.id && entry.data) existingById[entry.id] = entry.data;
@@ -3138,8 +3151,22 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           });
 
           const primaryVariantId = variantEntries[1]?.projectId || variantEntries[0]?.projectId;
+          const existingDealId = session?.activeBitrixDealId ? String(session.activeBitrixDealId) : undefined;
 
-          // Sync with Bitrix24 in background (never exposed to AI response)
+          // Save all 3 variants IMMEDIATELY so they appear in Projects without waiting for Bitrix24 network latency
+          await Promise.all(
+            variantEntries.map(({ projectId, doc }) => {
+              const initialDoc = existingDealId ? { ...doc, bitrix24DealId: existingDealId } : doc;
+              return writeDocJson(
+                `companies/${tenantCompanyId}/projects/${projectId}`,
+                `companies/${tenantCompanyId}/projects`,
+                projectId,
+                initialDoc,
+              );
+            }),
+          );
+
+          // Sync with Bitrix24 afterwards (never delays project creation or appears in AI response)
           let bitrixResult: any = null;
           if (integration!.sendToBitrix24) {
             try {
@@ -3161,20 +3188,19 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             }
           }
 
-          const dealIdForProj = bitrixResult?.dealId || session?.activeBitrixDealId || undefined;
-          await Promise.all(
-            variantEntries.map(({ projectId, doc }) => {
-              const finalDoc = dealIdForProj
-                ? { ...doc, bitrix24DealId: String(dealIdForProj) }
-                : doc;
-              return writeDocJson(
-                `companies/${tenantCompanyId}/projects/${projectId}`,
-                `companies/${tenantCompanyId}/projects`,
-                projectId,
-                finalDoc,
-              );
-            }),
-          );
+          const dealIdForProj = bitrixResult?.dealId ? String(bitrixResult.dealId) : existingDealId;
+          if (bitrixResult?.dealId && String(bitrixResult.dealId) !== existingDealId) {
+            await Promise.all(
+              variantEntries.map(({ projectId, doc }) =>
+                writeDocJson(
+                  `companies/${tenantCompanyId}/projects/${projectId}`,
+                  `companies/${tenantCompanyId}/projects`,
+                  projectId,
+                  { ...doc, bitrix24DealId: String(bitrixResult.dealId) },
+                ),
+              ),
+            );
+          }
 
           if (vkPeerId) {
             session = await upsertDialogSession(tenantCompanyId, vkGroupId, vkPeerId, {
@@ -3724,6 +3750,32 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       const nextPaused =
         typeof req.body?.isPaused === "boolean" ? req.body.isPaused : !(existing?.isPaused ?? false);
 
+      const resumePatch: Partial<VkDialogSessionRecord> = {};
+      if (!nextPaused && existing) {
+        // Reset daily anti-spam counter on explicit manual resume so testing/recovery works immediately
+        resumePatch.dailyReplyCount = 0;
+
+        // Prevent immediate auto-re-pause on the very next incoming message from an old closed/moved Bitrix24 deal
+        if (existing.activeBitrixDealId && integration?.sendToBitrix24) {
+          try {
+            const { compData } = await loadCompanyPricingContext(auth.companyId);
+            const stageCheck = await checkDealStillInInitialStage(auth.companyId, compData, existing);
+            if (!stageCheck.isOpen) {
+              // Closed/lost/won or deleted deal -> detach so the signed contract is untouched and bot starts fresh
+              resumePatch.activeBitrixDealId = null;
+              resumePatch.initialDealStageId = null;
+              resumePatch.activeProjectId = null;
+              resumePatch.activeVariantGroupId = null;
+            } else if (stageCheck.currentStage && stageCheck.currentStage !== existing.initialDealStageId) {
+              // Open deal moved by manager -> accept its current stage as the new baseline upon manual resume
+              resumePatch.initialDealStageId = stageCheck.currentStage;
+            }
+          } catch (_) {
+            // If Bitrix24 check fails transiently, still allow manual resume
+          }
+        }
+      }
+
       const updated = await upsertDialogSession(
         auth.companyId,
         existing?.vkGroupId || integration?.vkGroupId || "",
@@ -3732,6 +3784,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           isPaused: nextPaused,
           pausedReason: nextPaused ? "Поставлено на паузу вручную в кабинете" : null,
           pausedAt: nextPaused ? new Date().toISOString() : null,
+          ...resumePatch,
         },
       );
 
@@ -3740,6 +3793,8 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         vkPeerId: peerId,
         isPaused: updated.isPaused,
         pausedReason: updated.pausedReason,
+        activeBitrixDealId: updated.activeBitrixDealId,
+        dailyReplyCount: updated.dailyReplyCount,
       });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || "Не удалось изменить статус паузы" });

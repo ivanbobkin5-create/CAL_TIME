@@ -554,12 +554,52 @@ function buildFacadeHandle3D(params: {
     (rawOrientation === 'auto' &&
       (isDrawerOrLift || rawPlacement === 'center'));
 
-  // Determine base X & Y in mm relative to door center (Strict 40 mm edge margin)
+  // Compute handle dimensions BEFORE positioning so the handle tips stay strictly inside the facade
+  const maxBarSpanMm = Math.max(40, (isHorizontal ? doorW : doorH) - 24);
+  const barLengthMm = Math.min(
+    168,
+    Math.min(maxBarSpanMm, Math.max(96, (isHorizontal ? doorW : doorH) - 40))
+  );
+  const barLengthM = barLengthMm * MM_TO_M;
+
+  const maxProfileSpanMm = Math.max(40, (isHorizontal ? doorW : doorH) - 16);
+  const profileLenMm = Math.min(
+    maxProfileSpanMm,
+    Math.min(Math.max(120, (isHorizontal ? doorW : doorH) * 0.45), 240)
+  );
+
+  const handleHalfWMm =
+    handleType === 'knob'
+      ? 14
+      : handleType === 'edge'
+        ? isHorizontal
+          ? profileLenMm / 2
+          : 9
+        : isHorizontal
+          ? barLengthMm / 2
+          : 5;
+  const handleHalfHMm =
+    handleType === 'knob'
+      ? 14
+      : handleType === 'edge'
+        ? isHorizontal
+          ? 9
+          : profileLenMm / 2
+        : isHorizontal
+          ? 5
+          : barLengthMm / 2;
+
+  // Determine base X & Y in mm relative to door center
   let relX = 0; // -doorW/2 .. +doorW/2
   let relY = 0; // -doorH/2 .. +doorH/2
 
-  const edgeMarginX = Math.max(25, Math.min(40, doorW / 2 - 20));
-  const edgeMarginY = 40; // Exact 40 mm requirement from top/bottom edge
+  const edgeMarginX = Math.max(25, Math.min(40, doorW / 2 - handleHalfWMm - 10));
+  // Margin from the nearest edge to the handle CENTER (so the handle tip stays ~35 mm inside the facade)
+  const tipClearanceY = handleType === 'bar' && !isHorizontal ? 35 : 40;
+  const edgeMarginY =
+    !isHorizontal && (handleType === 'bar' || handleType === 'edge')
+      ? handleHalfHMm + tipClearanceY
+      : Math.max(handleHalfHMm + 14, Math.min(40, doorH / 2 - handleHalfHMm));
 
   // Horizontal X position
   if (rawPlacement === 'center' || isDrawerOrLift) {
@@ -570,7 +610,7 @@ function buildFacadeHandle3D(params: {
     relX = doorW / 2 - edgeMarginX;
   }
 
-  // Vertical Y position: 40 mm from edge
+  // Vertical Y position (tip stays strictly inside facade bounds)
   if (rawPlacement === 'center' || rawPlacement === 'middle') {
     relY = 0;
   } else if (rawPlacement === 'top') {
@@ -579,13 +619,11 @@ function buildFacadeHandle3D(params: {
     relY = -doorH / 2 + edgeMarginY;
   } else {
     // Standard rule:
-    // - Lower doors: 40 mm from top edge
-    // - Upper doors, Anthresoles, and Refrigerator big upper door: 40 mm from bottom edge
+    // - Lower doors: near top edge (tip ~35-40 mm below top edge)
+    // - Upper doors, Anthresoles, and Refrigerator big upper door: near bottom edge (tip ~35-40 mm above bottom edge)
     if (doorVerticalZone === 'full_tall' || doorVerticalZone === 'upper_tall' || mod.category === 'upper' || mod.category === 'anthresole') {
-      // Upper door / Fridge big door: 40 mm from bottom edge of door
       relY = -doorH / 2 + edgeMarginY;
     } else if (doorVerticalZone === 'lower_tall' || mod.category === 'lower') {
-      // Lower door: 40 mm from top edge of door
       relY = doorH / 2 - edgeMarginY;
     } else if (defaultSide === 'center_top') {
       relY = doorH > 200 ? doorH / 2 - edgeMarginY : 0;
@@ -596,11 +634,11 @@ function buildFacadeHandle3D(params: {
     }
   }
 
-  // Apply user fine offsets (mm)
+  // Apply user fine offsets (mm) and clamp strictly inside the facade using actual handle half-extents
   const offsetX = mod.handleOffsetX || 0;
   const offsetY = mod.handleOffsetY || 0;
-  const maxRelX = Math.max(10, doorW / 2 - 22);
-  const maxRelY = Math.max(10, doorH / 2 - 22);
+  const maxRelX = Math.max(0, doorW / 2 - handleHalfWMm - 10);
+  const maxRelY = Math.max(0, doorH / 2 - handleHalfHMm - 10);
   relX = Math.max(-maxRelX, Math.min(maxRelX, relX + offsetX));
   relY = Math.max(-maxRelY, Math.min(maxRelY, relY + offsetY));
 
@@ -627,7 +665,6 @@ function buildFacadeHandle3D(params: {
     );
   } else if (handleType === 'edge') {
     // Торцевая профильная ручка (mounts onto top/bottom or side edge of the facade)
-    const profileLenMm = Math.min(Math.max(120, (isHorizontal ? doorW : doorH) * 0.45), 240);
     if (isHorizontal) {
       // Mount on top or bottom horizontal edge of the facade
       const mountOnBottom =
@@ -657,12 +694,13 @@ function buildFacadeHandle3D(params: {
       frontLip.position.set(
         0,
         mountOnBottom ? 0.007 : -0.007,
-        0.02 * MM_TO_M * 1000
+        0.02
       );
       handleGroup.add(frontLip);
 
+      const edgeMaxRelX = Math.max(0, doorW / 2 - profileLenMm / 2 - 8);
       handleGroup.position.set(
-        (doorCenterX + Math.max(-doorW / 2 + profileLenMm / 2 + 8, Math.min(doorW / 2 - profileLenMm / 2 - 8, offsetX))) * MM_TO_M,
+        (doorCenterX + Math.max(-edgeMaxRelX, Math.min(edgeMaxRelX, offsetX))) * MM_TO_M,
         edgeY * MM_TO_M,
         doorFrontZ * MM_TO_M
       );
@@ -697,9 +735,8 @@ function buildFacadeHandle3D(params: {
       );
     }
   } else {
-    // Standard bar handle ('bar' — Ручка-скоба 160 мм)
-    const barLengthM = Math.min(0.168, Math.max(0.096, ((isHorizontal ? doorW : doorH) - 40) * MM_TO_M));
-    const legSpanM = Math.max(0.064, barLengthM - 0.028);
+    // Standard bar handle ('bar' — Ручка-скоба)
+    const legSpanM = Math.max(0.032, Math.min(barLengthM - 0.028, barLengthM * 0.8));
 
     const barGeom = isHorizontal
       ? new THREE.BoxGeometry(barLengthM, 0.01, 0.01)
@@ -3262,7 +3299,19 @@ const SceneViewport3DComponent: React.FC<SceneViewport3DProps> = ({
           mod.isCorner
         ) {
           // PRO100 Corner module with recessed carcass blind wall + configurable L-shaped corner transition strip (default 50mm = 16 + 34mm) + working door
-          const blindOnRight = (mod.hingeSide || 'right') === 'right';
+          const inferredBlindRight = (() => {
+            if (mod.hingeSide === 'left') return false;
+            if (mod.hingeSide === 'right') return true;
+            const modWall = mod.wall || 'center';
+            if (modWall === 'left') return true;
+            if (modWall === 'right') return false;
+            if (k.layoutType === 'l_left') return false;
+            if (k.layoutType === 'l_right') return true;
+            // For u_shape on center wall, face blind panel toward the nearest corner wall
+            const modCenterX = mod.positionX + modW / 2;
+            return modCenterX >= roomW / 2;
+          })();
+          const blindOnRight = inferredBlindRight;
           const defaultBlindW = mod.category === 'upper' ? 350 : (isGola ? 578 : 560);
           const blindCarcassW = Math.max(
             180,
@@ -3362,17 +3411,35 @@ const SceneViewport3DComponent: React.FC<SceneViewport3DProps> = ({
           }
           modGroup.add(doorPivot);
 
-          buildHinges3D(
-            doorPivot,
-            t,
-            doorW,
-            doorH,
-            0,
-            t / 2,
-            blindOnRight ? 'left' : 'right',
-            chromeMat,
-            darkMetalMat
-          );
+          // Concealed hinges mounted strictly on the BACK of the door at the filler/corner edge
+          const hingeCount = doorH > 1600 ? 4 : doorH > 900 ? 3 : 2;
+          const hingeOffsets =
+            hingeCount === 4
+              ? [90, doorH * 0.38, doorH * 0.65, doorH - 90]
+              : hingeCount === 3
+                ? [90, doorH / 2, doorH - 90]
+                : [90, doorH - 90];
+          const hingeBackSign = blindOnRight ? -1 : 1;
+          hingeOffsets.forEach((off) => {
+            const hy = -doorH / 2 + off;
+            const cup = new THREE.Mesh(
+              new THREE.CylinderGeometry(0.015, 0.015, 0.008, 12),
+              darkMetalMat
+            );
+            cup.rotation.x = Math.PI / 2;
+            cup.position.set(
+              (hingeBackSign * 20) * MM_TO_M,
+              hy * MM_TO_M,
+              (-t / 2 - 4) * MM_TO_M
+            );
+            const arm = createBoxWithEdges(8, 16, 22, chromeMat, 0x475569, 0.4);
+            arm.position.set(
+              (hingeBackSign * 12) * MM_TO_M,
+              hy * MM_TO_M,
+              (-t / 2 - 14) * MM_TO_M
+            );
+            doorPivot.add(cup, arm);
+          });
         } else {
           // Standard 1 or 2 swing doors
           const doorsCount =
@@ -3819,6 +3886,9 @@ const SceneViewport3DComponent: React.FC<SceneViewport3DProps> = ({
 
         const modStructSig = JSON.stringify([
           { ...mod, positionX: 0, positionZ: 0, wall: '' },
+          mod.isCorner || mod.fillingType === 'corner_lower' || mod.fillingType === 'upper_corner'
+            ? [k.layoutType, modWall, Math.round(mod.positionX), roomW]
+            : null,
           t,
           plinthH,
           wallGap,

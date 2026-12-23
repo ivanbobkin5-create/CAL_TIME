@@ -43264,7 +43264,7 @@ export default function App() {
     };
 
     refreshCompanyProjectsAndSets();
-    const intervalId = setInterval(refreshCompanyProjectsAndSets, 30000);
+    const intervalId = setInterval(refreshCompanyProjectsAndSets, 5000);
     window.addEventListener("focus", refreshCompanyProjectsAndSets);
     window.addEventListener("meb_sync_completed", handleSyncEvent);
     document.addEventListener("visibilitychange", handleVisibility);

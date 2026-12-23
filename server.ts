@@ -979,7 +979,7 @@ function transliterate(str: string): string {
       }
       
       // Parallelize child data fetching
-      const [productDocs, mProductDocsRes, generalSettingsDoc, pricesDoc] = await Promise.all([
+      const [productDocs, mProductDocsRes, generalSettingsDoc, pricesDoc, categoriesDoc, mCategoriesDoc] = await Promise.all([
         dbQueryWithRetry(() => prisma.dbDocument.findMany({
           where: { collection: `companies/${companyId}/products` }
         })),
@@ -991,7 +991,13 @@ function transliterate(str: string): string {
         })),
         dbQueryWithRetry(() => prisma.dbDocument.findUnique({
           where: { path: `companies/${companyId}/settings/prices` }
-        }))
+        })),
+        dbQueryWithRetry(() => prisma.dbDocument.findUnique({
+          where: { path: `companies/${companyId}/settings/categories` }
+        })),
+        companyData.manufacturerId ? dbQueryWithRetry(() => prisma.dbDocument.findUnique({
+          where: { path: `companies/${companyData.manufacturerId}/settings/categories` }
+        })) : Promise.resolve(null),
       ]);
       
       let ownProducts = productDocs.map(d => ({ id: d.docId, ...JSON.parse(d.data), companyId }));
@@ -1003,15 +1009,22 @@ function transliterate(str: string): string {
         fromProduction: true,
         source: "manufacturer",
       }));
-      let allProducts = [...ownProducts, ...manufacturerProducts];
+      let rawAllProducts = [...ownProducts, ...manufacturerProducts];
+      // Build full lookup map BEFORE visibility filtering so standard equipment, companions and analogs resolve real names & prices
+      const allProductsMap = new Map<string, any>();
+      for (const p of rawAllProducts) {
+        if (p && p.id && !allProductsMap.has(String(p.id))) {
+          allProductsMap.set(String(p.id), p);
+        }
+      }
       
       const generalSettings = generalSettingsDoc ? JSON.parse(generalSettingsDoc.data) : null;
       const prices = pricesDoc ? JSON.parse(pricesDoc.data) : null;
       
       const visibleCategories = companyData.landingPage?.visibleCategories || [];
-      const hiddenProductIds = companyData.landingPage?.hiddenProductIds || [];
+      const hiddenProductIds = (companyData.landingPage?.hiddenProductIds || []).map((id: any) => String(id));
 
-      allProducts = allProducts.filter(p => {
+      let allProducts = rawAllProducts.filter(p => {
         if (!p.id || hiddenProductIds.includes(String(p.id))) return false;
         if (!p.category) return false;
         if (visibleCategories.length > 0) {
@@ -1020,6 +1033,93 @@ function transliterate(str: string): string {
           );
         }
         return true;
+      });
+
+      // Collect all component/companion/analog product IDs referenced by visible products (including analogs of components)
+      const componentIds = new Set<string>();
+      const queue: string[] = [];
+      const enqueueRef = (rawRef: any) => {
+        const refId = rawRef && typeof rawRef === "object" ? String(rawRef.id || "").trim() : String(rawRef || "").trim();
+        if (!refId || componentIds.has(refId)) return;
+        componentIds.add(refId);
+        queue.push(refId);
+      };
+
+      const visibleIds = new Set(allProducts.map(p => String(p.id)));
+      for (const p of allProducts) {
+        if (Array.isArray(p.moduleStandardEquipment)) {
+          p.moduleStandardEquipment.forEach((se: any) => enqueueRef(se?.id));
+        }
+        if (Array.isArray(p.requiredProducts)) {
+          p.requiredProducts.forEach((rp: any) => enqueueRef(rp?.id ?? rp));
+        }
+        if (Array.isArray(p.analogs)) {
+          p.analogs.forEach((aid: any) => enqueueRef(aid));
+        }
+        if (Array.isArray(p.variations)) {
+          p.variations.forEach((v: any) => {
+            if (Array.isArray(v?.analogs)) v.analogs.forEach((aid: any) => enqueueRef(aid));
+            if (Array.isArray(v?.requiredProducts)) v.requiredProducts.forEach((rp: any) => enqueueRef(rp?.id ?? rp));
+          });
+        }
+      }
+
+      // BFS up to 2 levels so analogs of components/companions are also resolved
+      let depthGuard = 0;
+      while (queue.length > 0 && depthGuard < 2000) {
+        const curId = queue.shift()!;
+        depthGuard++;
+        const refProd = allProductsMap.get(curId);
+        if (!refProd) continue;
+        if (Array.isArray(refProd.analogs)) {
+          refProd.analogs.forEach((aid: any) => enqueueRef(aid));
+        }
+      }
+
+      const componentProducts: any[] = [];
+      for (const cid of componentIds) {
+        if (visibleIds.has(cid)) continue;
+        const cp = allProductsMap.get(cid);
+        if (!cp) continue;
+        componentProducts.push({
+          id: cp.id,
+          name: cp.name,
+          category: cp.category || "",
+          article: cp.article || "",
+          brand: cp.brand || "",
+          manufacturer: cp.manufacturer || "",
+          color: cp.color || "",
+          unit: cp.unit || "шт.",
+          price: cp.price,
+          purchasePrice: cp.purchasePrice,
+          images: cp.images || [],
+          image: cp.image || "",
+          analogs: Array.isArray(cp.analogs) ? cp.analogs : [],
+          variations: Array.isArray(cp.variations) ? cp.variations : [],
+          useCustomCoeffs: cp.useCustomCoeffs,
+          customCoeffRetail: cp.customCoeffRetail,
+          isManufacturer: cp.isManufacturer,
+          fromProduction: cp.fromProduction,
+        });
+      }
+
+      // Enrich moduleStandardEquipment with resolved name/unit fallback so UI never displays blank "Комплектующее"
+      allProducts = allProducts.map((p: any) => {
+        if (!Array.isArray(p.moduleStandardEquipment) || p.moduleStandardEquipment.length === 0) return p;
+        return {
+          ...p,
+          moduleStandardEquipment: p.moduleStandardEquipment.map((se: any) => {
+            if (!se || typeof se !== "object") return se;
+            const resolved = allProductsMap.get(String(se.id));
+            if (!resolved) return se;
+            return {
+              ...se,
+              name: se.name || resolved.name || "",
+              unit: se.unit || resolved.unit || "шт.",
+              article: se.article || resolved.article || "",
+            };
+          }),
+        };
       });
       
       const isProdType = companyData.type === "Мебельное производство" || 
@@ -1031,6 +1131,13 @@ function transliterate(str: string): string {
         : (companyData.erpEnabled !== undefined 
           ? !!companyData.erpEnabled 
           : (isProdType || Boolean(companyData.erpConfig || companyData.erpSettings || companyData.bitrix24?.webhookUrl)));
+
+      const ownCatData = categoriesDoc ? JSON.parse(categoriesDoc.data) : null;
+      const mfgCatData = mCategoriesDoc ? JSON.parse(mCategoriesDoc.data) : null;
+      const mergedCategorySchemas = {
+        ...(mfgCatData?.categorySchemas && typeof mfgCatData.categorySchemas === "object" ? mfgCatData.categorySchemas : {}),
+        ...(ownCatData?.categorySchemas && typeof ownCatData.categorySchemas === "object" ? ownCatData.categorySchemas : {}),
+      };
 
       const responseData = {
         company: {
@@ -1047,6 +1154,8 @@ function transliterate(str: string): string {
           landingPage: companyData.landingPage || null
         },
         products: allProducts,
+        componentProducts,
+        categorySchemas: mergedCategorySchemas,
         generalSettings: generalSettings,
         prices: prices?.prices || {}
       };
@@ -1756,7 +1865,7 @@ function transliterate(str: string): string {
                 return `
                 <tr>
                   <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; text-align: left;">
-                    <b style="color: #2d3748;">${item.name}</b>${item.article ? `<br><span style="font-size: 11px; color: #718096;">Артикул: ${item.article}</span>` : ""}
+                    <b style="color: #2d3748;">${item.name}</b>${item.article ? `<br><span style="font-size: 11px; color: #718096;">Артикул: ${item.article}</span>` : ""}${item.equipmentNote ? `<br><span style="font-size: 11px; color: #059669;">Комплектация: ${item.equipmentNote}</span>` : ""}
                   </td>
                   <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; text-align: center; color: #4a5568;">
                     ${item.quantity} шт.

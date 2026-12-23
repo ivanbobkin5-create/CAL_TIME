@@ -117,6 +117,8 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   const effectiveCompanyId = companyId || companyData?.id || "";
 
   const [loading, setLoading] = useState(true);
+  const [configLoaded, setConfigLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [testingVk, setTestingVk] = useState(false);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
@@ -196,55 +198,98 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
     }
   };
 
-  const loadConfig = useCallback(async () => {
-    setLoading(true);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const loadConfig = useCallback(async (opts?: { silent?: boolean }) => {
+    if (!opts?.silent) setLoading(true);
+    setLoadError(null);
+    const maxAttempts = 3;
+    const retryDelays = [600, 1200];
+
     try {
-      const qs = effectiveCompanyId ? `?companyId=${encodeURIComponent(effectiveCompanyId)}` : "";
-      const res = await fetch(`/api/vk-bot/config${qs}`, {
-        headers: getAuthHeaders(),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        setStatusBanner({ type: "error", text: data.error || "Не удалось загрузить настройки ИИ-бота." });
-        return;
-      }
+      let lastErrMsg = "Не удалось загрузить настройки ИИ-бота.";
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        if (!mountedRef.current) return;
+        try {
+          const qs = effectiveCompanyId ? `?companyId=${encodeURIComponent(effectiveCompanyId)}` : "";
+          const res = await fetch(`/api/vk-bot/config${qs}`, {
+            headers: getAuthHeaders(),
+            cache: "no-store",
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            lastErrMsg = data.error || "Не удалось загрузить настройки ИИ-бота.";
+            const shouldRetry =
+              attempt < maxAttempts - 1 && (res.status >= 500 || res.status === 401 || res.status === 429);
+            if (shouldRetry) {
+              await new Promise((r) => setTimeout(r, retryDelays[attempt] || 1000));
+              continue;
+            }
+            if (mountedRef.current) {
+              setLoadError(lastErrMsg);
+              setStatusBanner({ type: "error", text: lastErrMsg });
+            }
+            return;
+          }
 
-      setIsSuperAdmin(Boolean(data.isSuperAdmin));
-      if (data.webhookUrl) setWebhookUrl(data.webhookUrl);
-      setBitrix24Connected(Boolean(data.bitrix24Connected));
-      if (data.tariffs) setTariffs(data.tariffs);
-      if (Array.isArray(data.availablePriceProfiles) && data.availablePriceProfiles.length > 0) {
-        setAvailableProfiles(data.availablePriceProfiles);
-      }
+          if (!mountedRef.current) return;
+          setIsSuperAdmin(Boolean(data.isSuperAdmin));
+          if (data.webhookUrl) setWebhookUrl(data.webhookUrl);
+          setBitrix24Connected(Boolean(data.bitrix24Connected));
+          if (data.tariffs) setTariffs(data.tariffs);
+          if (Array.isArray(data.availablePriceProfiles) && data.availablePriceProfiles.length > 0) {
+            setAvailableProfiles(data.availablePriceProfiles);
+          }
 
-      const cfg = data.config || {};
-      const loadedGroupId = cfg.vkGroupId || "";
-      setVkGroupId(loadedGroupId);
-      setHasAccessToken(Boolean(cfg.hasAccessToken));
-      setVkAccessTokenMasked(cfg.vkAccessTokenMasked || "");
-      setVkAccessToken("");
-      setVkConfirmationToken(cfg.vkConfirmationToken || "");
-      setHasSecretKey(Boolean(cfg.hasSecretKey));
-      setVkSecretKeyMasked(cfg.vkSecretKeyMasked || "");
-      setVkSecretKey("");
-      setDefaultPriceProfile(cfg.defaultPriceProfile || "retail");
-      setDefaultCalcMethod(cfg.defaultCalcMethod || "auto");
-      setIsActive(Boolean(cfg.isActive));
-      setSendToBitrix24(Boolean(cfg.sendToBitrix24));
-      setFollowUpEnabled(Boolean(cfg.followUpEnabled));
-      setLeadMagnetText(cfg.leadMagnetText || "");
-      setCustomPromptNote(cfg.customPromptNote || "");
-      setAiBalanceRub(Number(cfg.aiBalanceRub ?? 0));
-      setTotalTokensUsed(Number(cfg.totalTokensUsed ?? 0));
+          const cfg = data.config || {};
+          const loadedGroupId = cfg.vkGroupId || "";
+          setVkGroupId(loadedGroupId);
+          setHasAccessToken(Boolean(cfg.hasAccessToken));
+          setVkAccessTokenMasked(cfg.vkAccessTokenMasked || "");
+          setVkAccessToken("");
+          setVkConfirmationToken(cfg.vkConfirmationToken || "");
+          setHasSecretKey(Boolean(cfg.hasSecretKey));
+          setVkSecretKeyMasked(cfg.vkSecretKeyMasked || "");
+          setVkSecretKey("");
+          setDefaultPriceProfile(cfg.defaultPriceProfile || "retail");
+          setDefaultCalcMethod(cfg.defaultCalcMethod || "auto");
+          setIsActive(Boolean(cfg.isActive));
+          setSendToBitrix24(Boolean(cfg.sendToBitrix24));
+          setFollowUpEnabled(Boolean(cfg.followUpEnabled));
+          setLeadMagnetText(cfg.leadMagnetText || "");
+          setCustomPromptNote(cfg.customPromptNote || "");
+          setAiBalanceRub(Number(cfg.aiBalanceRub ?? 0));
+          setTotalTokensUsed(Number(cfg.totalTokensUsed ?? 0));
+          setConfigLoaded(true);
+          setLoadError(null);
+          setStatusBanner((prev) => (prev?.type === "error" && prev.text.includes("настройки") ? null : prev));
 
-      // Auto-expand the 3-minute onboarding guide if group is not connected yet
-      if (!loadedGroupId && !cfg.hasAccessToken) {
-        setGuideOpen(true);
+          // Auto-expand the 3-minute onboarding guide if group is not connected yet
+          if (!loadedGroupId && !cfg.hasAccessToken) {
+            setGuideOpen(true);
+          }
+          return;
+        } catch (e: any) {
+          lastErrMsg = e?.message || "Ошибка сети при загрузке настроек.";
+          if (attempt < maxAttempts - 1) {
+            await new Promise((r) => setTimeout(r, retryDelays[attempt] || 1000));
+            continue;
+          }
+          if (mountedRef.current) {
+            setLoadError(lastErrMsg);
+            setStatusBanner({ type: "error", text: lastErrMsg });
+          }
+          return;
+        }
       }
-    } catch (e: any) {
-      setStatusBanner({ type: "error", text: e?.message || "Ошибка сети при загрузке настроек." });
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setLoading(false);
     }
   }, [effectiveCompanyId]);
 
@@ -254,6 +299,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
       const qs = effectiveCompanyId ? `?companyId=${encodeURIComponent(effectiveCompanyId)}` : "";
       const res = await fetch(`/api/vk-bot/dialogs${qs}`, {
         headers: getAuthHeaders(),
+        cache: "no-store",
       });
       const data = await res.json().catch(() => ({}));
       if (res.ok && Array.isArray(data.dialogs)) {
@@ -274,6 +320,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
         if (effectiveCompanyId) params.set("companyId", effectiveCompanyId);
         const res = await fetch(`/api/vk-bot/usage?${params.toString()}`, {
           headers: getAuthHeaders(),
+          cache: "no-store",
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok) {
@@ -292,6 +339,8 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   );
 
   useEffect(() => {
+    setConfigLoaded(false);
+    setLoadError(null);
     loadConfig();
     loadDialogs();
   }, [loadConfig, loadDialogs]);
@@ -606,11 +655,54 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
       ? "bg-red-50 text-red-700 border-red-200"
       : "bg-emerald-50 text-emerald-700 border-emerald-200";
 
-  if (loading) {
+  if (loading || (!configLoaded && !loadError)) {
     return (
       <div className="flex items-center justify-center py-20 text-gray-500 gap-3">
         <div className="w-5 h-5 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
         <span className="text-sm font-medium">Загрузка настроек ИИ-менеджера ВКонтакте...</span>
+      </div>
+    );
+  }
+
+  if (!configLoaded && loadError) {
+    return (
+      <div className="space-y-6 animate-in fade-in duration-200">
+        <div className="border-b border-gray-200 pb-5 flex items-center gap-3.5">
+          <div className="w-11 h-11 rounded-2xl bg-blue-600 text-white flex items-center justify-center shadow-md shadow-blue-100 shrink-0">
+            <Bot className="w-6 h-6" />
+          </div>
+          <div>
+            <h3 className="text-xl font-black text-gray-900 tracking-tight">
+              Бот ВКонтакте (ИИ-менеджер)
+            </h3>
+            <p className="text-xs sm:text-sm text-gray-500">
+              Настройки временно не загрузились — данные не сброшены и не изменены.
+            </p>
+          </div>
+        </div>
+        <div className="p-5 rounded-2xl border border-red-200 bg-red-50 text-red-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+            <div className="text-xs sm:text-sm leading-relaxed">
+              <strong className="font-extrabold block text-red-800">
+                Не удалось загрузить настройки ИИ-бота
+              </strong>
+              {loadError}
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              loadConfig();
+              loadDialogs();
+              loadUsage(selectedMonth);
+            }}
+            className="px-4 py-2 rounded-xl bg-blue-600 text-white text-xs font-bold hover:bg-blue-700 transition-all shrink-0 self-start sm:self-center inline-flex items-center gap-2"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Повторить загрузку
+          </button>
+        </div>
       </div>
     );
   }

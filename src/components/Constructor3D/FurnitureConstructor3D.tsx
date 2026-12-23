@@ -515,9 +515,13 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
 
       let targetX = customPositionX;
       if (targetX === undefined) {
-        // For left/right walls in L/U kitchens, start at 600mm (after center countertop depth) if empty
+        // For left/right walls in L/U kitchens, start after center depth (600mm lower / 400mm upper) if empty
         let candidateX =
-          targetWall !== 'center' && sameTier.length === 0 ? 600 : 0;
+          targetWall !== 'center' && sameTier.length === 0
+            ? isUpper
+              ? 400
+              : 600
+            : 0;
         for (const m of sameTier) {
           if (candidateX + tpl.width <= m.positionX) {
             break;
@@ -530,6 +534,26 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
       const isGolaActive =
         Boolean(k.isGolaProfile) || prev.materials.defaultHandleType === 'gola';
       const basePosX = Math.max(0, Math.round(targetX));
+      const isCornerMod =
+        Boolean(tpl.isCorner) ||
+        tpl.fillingType === 'corner_lower' ||
+        tpl.fillingType === 'upper_corner';
+      const cornerHingeSide: 'left' | 'right' | undefined = isCornerMod
+        ? targetWall === 'left'
+          ? 'right'
+          : targetWall === 'right'
+            ? 'left'
+            : k.layoutType === 'l_left'
+              ? 'left'
+              : k.layoutType === 'l_right'
+                ? 'right'
+                : k.layoutType === 'u_shape'
+                  ? basePosX + tpl.width / 2 >= (k.wallCenterLength || 2000) / 2
+                    ? 'right'
+                    : 'left'
+                  : tpl.hingeSide || 'right'
+        : tpl.hingeSide;
+
       const adjacentTallOnWall =
         tpl.category === 'tall' &&
         isGolaActive &&
@@ -546,6 +570,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
         id: `mod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         wall: targetWall,
         positionX: basePosX,
+        ...(cornerHingeSide ? { hingeSide: cornerHingeSide } : {}),
         height:
           isGolaActive && tpl.category === 'lower' && tpl.height === 720 ? 780 : tpl.height,
         depth:

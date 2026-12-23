@@ -1082,8 +1082,8 @@ export const KITCHEN_TEMPLATE_SPECS: Record<string, KitchenTemplateSpec> = {
   "L-450-DW-FREE": { code: "L-450-DW-FREE", name: "Отдельностоящая ПММ 450", category: "lower", fillingType: "freestanding_dw", defaultWidth: 450, height: 850, depth: 560, elevationY: 0, shelvesCount: 0, drawersCount: 0, hasDishwasher: true },
   "L-650-WASHER-FREE": { code: "L-650-WASHER-FREE", name: "Отдельностоящая стиральная машина", category: "lower", fillingType: "freestanding_washer", defaultWidth: 650, height: 850, depth: 560, elevationY: 0, shelvesCount: 0, drawersCount: 0 },
   "L-600-WASHER-BUILTIN": { code: "L-600-WASHER-BUILTIN", name: "Встраиваемая стиральная машина", category: "lower", fillingType: "built_in_washer", defaultWidth: 600, height: 720, depth: 512, elevationY: 0, shelvesCount: 0, drawersCount: 0, hingeSide: "left" },
-  "L-1000-CORNER": { code: "L-1000-CORNER", name: "Угловая прямая тумба 90°", category: "lower", fillingType: "corner_lower", defaultWidth: 1000, height: 720, depth: 512, elevationY: 0, shelvesCount: 1, drawersCount: 0, isCorner: true, cornerReturnWidth: 600, cornerBlindWidth: 512, cornerFillerWidth: 50 },
-  "L-900-CORNER-SINK": { code: "L-900-CORNER-SINK", name: "Угловая тумба под мойку 90°", category: "lower", fillingType: "corner_lower", defaultWidth: 1000, height: 720, depth: 512, elevationY: 0, shelvesCount: 0, drawersCount: 0, isCorner: true, cornerReturnWidth: 600, cornerBlindWidth: 512, cornerFillerWidth: 50, hasSink: true, hasFaucet: true },
+  "L-1000-CORNER": { code: "L-1000-CORNER", name: "Угловая прямая тумба 90°", category: "lower", fillingType: "corner_lower", defaultWidth: 1000, height: 720, depth: 512, elevationY: 0, shelvesCount: 1, drawersCount: 0, isCorner: true, cornerReturnWidth: 600, cornerBlindWidth: 560, cornerFillerWidth: 50 },
+  "L-900-CORNER-SINK": { code: "L-900-CORNER-SINK", name: "Угловая тумба под мойку 90°", category: "lower", fillingType: "corner_lower", defaultWidth: 1000, height: 720, depth: 512, elevationY: 0, shelvesCount: 0, drawersCount: 0, isCorner: true, cornerReturnWidth: 600, cornerBlindWidth: 560, cornerFillerWidth: 50, hasSink: true, hasFaucet: true },
   // Upper modules
   "U-600-2D": { code: "U-600-2D", name: "Верхний шкаф 2 двери", category: "upper", fillingType: "upper_doors_2", defaultWidth: 600, height: 720, depth: 350, elevationY: 1460, shelvesCount: 2, drawersCount: 0 },
   "U-450-1D": { code: "U-450-1D", name: "Верхний шкаф 1 дверь", category: "upper", fillingType: "upper_doors_1", defaultWidth: 450, height: 720, depth: 350, elevationY: 1460, shelvesCount: 2, drawersCount: 0, hingeSide: "left" },
@@ -1541,6 +1541,94 @@ function buildKitchenSceneModules(req: ParametricFurnitureRequest): BuiltKitchen
     }
   }
 
+  // Fit flexible module widths cleanly to target wall spans so there are no awkward gaps or protruding blinds
+  const isFixedWidthMod = (m: ResolvedInputMod): boolean => {
+    const ft = m.spec.fillingType;
+    if (
+      ft === "dishwasher" ||
+      ft === "freestanding_dw" ||
+      ft === "freestanding_washer" ||
+      ft === "built_in_washer" ||
+      ft === "oven_cooktop" ||
+      ft === "bottle_rack" ||
+      ft === "tall_fridge" ||
+      ft === "tall_oven_micro" ||
+      ft === "tall_oven_micro_1drawer" ||
+      ft === "tall_oven_micro_2drawers"
+    ) {
+      return true;
+    }
+    return false;
+  };
+
+  const fitBandToSpan = (items: ResolvedInputMod[], targetSpanMm: number, minSpanOnly = false) => {
+    if (items.length === 0 || targetSpanMm <= 0) return;
+    const totalW = items.reduce((s, it) => s + it.width, 0);
+    let diff = Math.round((targetSpanMm - totalW) / 10) * 10;
+    if (Math.abs(diff) < 20) return;
+    // Don't wildly deform a single tiny cabinet if user gave a huge wall with sparse modules
+    if (minSpanOnly && diff > 0) return;
+    if (diff > 550) return;
+
+    const flexIndices: number[] = [];
+    items.forEach((it, idx) => {
+      if (!isFixedWidthMod(it) && !it.spec.isCorner) flexIndices.push(idx);
+    });
+    // Fallback to corner modules if no regular flex modules exist (keep corners safe 850..1100 / 650..900)
+    const fallbackIndices: number[] =
+      flexIndices.length > 0
+        ? flexIndices
+        : items
+            .map((it, idx) => (it.spec.isCorner ? idx : -1))
+            .filter((idx) => idx >= 0);
+
+    if (fallbackIndices.length === 0) return;
+
+    const boundsFor = (it: ResolvedInputMod): [number, number] => {
+      if (it.spec.isCorner) {
+        return it.spec.category === "upper" ? [650, 900] : [850, 1100];
+      }
+      if (it.spec.fillingType === "doors_2" || it.spec.fillingType === "upper_doors_2" || it.spec.fillingType === "upper_dryer" || it.spec.fillingType === "upper_hood" || it.spec.fillingType === "upper_lift_2") {
+        return [500, 1000];
+      }
+      if (it.spec.fillingType === "drawers_2" || it.spec.fillingType === "drawers_3" || it.spec.fillingType === "drawers_2_inner") {
+        return [400, 1000];
+      }
+      return [300, 900];
+    };
+
+    let safety = 0;
+    while (Math.abs(diff) >= 10 && safety < 120) {
+      safety++;
+      let moved = false;
+      const step = diff > 0 ? 10 : -10;
+      for (const idx of fallbackIndices) {
+        if (Math.abs(diff) < 10) break;
+        const it = items[idx];
+        const [minW, maxW] = boundsFor(it);
+        const nextW = it.width + step;
+        if (nextW >= minW && nextW <= maxW) {
+          it.width = nextW;
+          diff -= step;
+          moved = true;
+        }
+      }
+      if (!moved) break;
+    }
+  };
+
+  fitBandToSpan(byWall.center.floor, wallCenterMm);
+  fitBandToSpan(byWall.center.upper, wallCenterMm, true);
+  fitBandToSpan(byWall.center.anthresole, wallCenterMm, true);
+  if (hasLeftWing) {
+    fitBandToSpan(byWall.left.floor, Math.max(400, wallLeftMm - 600));
+    fitBandToSpan(byWall.left.upper, Math.max(400, wallLeftMm - 400), true);
+  }
+  if (hasRightWing) {
+    fitBandToSpan(byWall.right.floor, Math.max(400, wallRightMm - 600));
+    fitBandToSpan(byWall.right.upper, Math.max(400, wallRightMm - 400), true);
+  }
+
   // Place all modules onto exact coordinates along center / left / right walls without collisions
   const placedModules: any[] = [];
   const wallMaxExtent: Record<"center" | "left" | "right", number> = { center: 0, left: 0, right: 0 };
@@ -1548,15 +1636,29 @@ function buildKitchenSceneModules(req: ParametricFurnitureRequest): BuiltKitchen
   let totalDrawers = 0;
   let totalDoors = 0;
 
+  const centerFloorSum = byWall.center.floor.reduce((acc, it) => acc + it.width, 0);
+  const centerUpperSum = byWall.center.upper.reduce((acc, it) => acc + it.width, 0);
+  const centerAnchorTarget = Math.max(wallCenterMm, centerFloorSum, centerUpperSum, 1800);
+
   const placeWall = (wall: "center" | "left" | "right") => {
     const isWing = wall !== "center";
     const tallIntervals: Array<{ start: number; end: number }> = [];
 
     // 1. Floor band (lower + tall)
     let floorCursor = isWing ? 600 : 0;
-    for (const item of byWall[wall].floor) {
-      const posX = floorCursor;
+    const floorItems = byWall[wall].floor;
+    for (let idx = 0; idx < floorItems.length; idx++) {
+      const item = floorItems[idx];
       const spec = item.spec;
+      const isRightCornerOnCenter =
+        wall === "center" &&
+        hasRightWing &&
+        spec.isCorner &&
+        idx === floorItems.length - 1 &&
+        item.hingeOverride !== "left";
+      const posX = isRightCornerOnCenter
+        ? Math.max(floorCursor, centerAnchorTarget - item.width)
+        : floorCursor;
       if (spec.category === "tall") {
         tallIntervals.push({ start: posX, end: posX + item.width });
       }
@@ -1579,7 +1681,7 @@ function buildKitchenSceneModules(req: ParametricFurnitureRequest): BuiltKitchen
       if (spec.isCorner) {
         m.isCorner = true;
         m.cornerReturnWidth = spec.cornerReturnWidth ?? 600;
-        m.cornerBlindWidth = spec.cornerBlindWidth ?? 512;
+        m.cornerBlindWidth = spec.cornerBlindWidth ?? 560;
         m.cornerFillerWidth = spec.cornerFillerWidth ?? 50;
       }
       if (spec.hasSink) m.hasSink = true;
@@ -1595,7 +1697,7 @@ function buildKitchenSceneModules(req: ParametricFurnitureRequest): BuiltKitchen
       placedModules.push(m);
       totalDrawers += spec.drawersCount + (spec.hasInnerDrawer ? 1 : 0);
       totalDoors += spec.drawersCount > 0 ? 0 : item.width >= 600 ? 2 : 1;
-      floorCursor += item.width;
+      floorCursor = posX + item.width;
     }
     wallMaxExtent[wall] = Math.max(wallMaxExtent[wall], floorCursor);
 
@@ -1616,9 +1718,20 @@ function buildKitchenSceneModules(req: ParametricFurnitureRequest): BuiltKitchen
       return cur;
     };
 
-    for (const item of byWall[wall].upper) {
+    const upperItems = byWall[wall].upper;
+    for (let idx = 0; idx < upperItems.length; idx++) {
+      const item = upperItems[idx];
       const spec = item.spec;
-      const posX = skipTalls(upperCursor, item.width);
+      const isRightCornerUpperOnCenter =
+        wall === "center" &&
+        hasRightWing &&
+        spec.isCorner &&
+        idx === upperItems.length - 1 &&
+        item.hingeOverride !== "left";
+      const basePosX = skipTalls(upperCursor, item.width);
+      const posX = isRightCornerUpperOnCenter
+        ? Math.max(basePosX, centerAnchorTarget - item.width)
+        : basePosX;
       const m: any = {
         id: `ai_${wall}_upper_${modSeq++}`,
         templateCode: spec.code,
@@ -1710,6 +1823,21 @@ export interface FurnitureEstimateBreakdownItem {
   clientPriceRub: number;
 }
 
+export interface FurnitureEstimateLayoutSummary {
+  layoutType: KitchenLayoutType;
+  wallCenterLength: number;
+  wallLeftLength: number;
+  wallRightLength: number;
+  totalLinearMeters: number;
+  countertopSlabsCount: number;
+  modulesCount: number;
+  walls: {
+    center: string[];
+    left: string[];
+    right: string[];
+  };
+}
+
 export interface FurnitureEstimateResult {
   furnitureLabel: string;
   dimensionsSummary: string;
@@ -1720,6 +1848,7 @@ export interface FurnitureEstimateResult {
   priceRangeMinRub: number;
   priceRangeMaxRub: number;
   assumptions: string[];
+  layoutSummary?: FurnitureEstimateLayoutSummary;
 }
 
 function findRepresentativeSheetPrice(
@@ -2376,14 +2505,16 @@ export function calculateParametricFurniture(
       Math.min(2.2, Math.max(1.2, hwCoef)),
   );
 
-  // 6. Countertop (for kitchens or if explicitly requested)
+  // 6. Countertop (slab-based using real company catalog price when available)
   const includeCountertop = req.has_countertop !== undefined ? req.has_countertop : isKitchen;
   let countertopCost = 0;
   let countertopSpec = "";
+  let countertopSlabsCount = 0;
   if (includeCountertop && (isKitchen || req.furniture_type === "bathroom_vanity")) {
     const meters = isKitchen ? Math.max(1.2, linearKitchenMeters) : Math.max(0.6, widthMm / 1000);
     const ctType = req.countertop_type || "laminated";
-    const basePerMeter = ctType === "stone" ? 24000 : ctType === "compact" ? 14500 : 4200;
+    const slabsCount = Math.max(1, Math.ceil((meters * 1000 - 1) / 3000));
+    countertopSlabsCount = slabsCount;
     const ctCoef = resolveBrandCoefficientCore({
       categoryId: "cat_Столешницы и стеновые",
       brand: "",
@@ -2393,13 +2524,52 @@ export function calculateParametricFurniture(
       general: ctx.general,
       production: ctx.production,
     });
-    countertopCost = Math.round(meters * basePerMeter * Math.min(2.0, Math.max(1.2, ctCoef)));
-    countertopSpec =
-      ctType === "stone"
-        ? `Искусственный камень, ~${meters.toFixed(1)} пог. м`
-        : ctType === "compact"
-          ? `Компакт-плита, ~${meters.toFixed(1)} пог. м`
-          : `Влагостойкая пластиковая (38 мм), ~${meters.toFixed(1)} пог. м`;
+    const clampedCtCoef = Math.min(1.8, Math.max(1.0, ctCoef));
+
+    const catalogList = Array.isArray(ctx.catalogProducts) ? ctx.catalogProducts : [];
+    const tierForCt: "basic" | "optimal" | "premium" =
+      ctType === "stone" || ctType === "compact" ? "premium" : req.hardware_tier === "comfort" ? "optimal" : "basic";
+    const ctKeywords =
+      ctType === "stone" || ctType === "compact"
+        ? ["компакт", "камень", "кварц", "акрил", "столешниц"]
+        : ["столешниц", "пластик", "постформинг", "слотекс", "кедр", "egger"];
+    const matchedCt =
+      catalogList.length > 0
+        ? pickCatalogProductForTier(
+            catalogList,
+            tierForCt,
+            ctKeywords,
+            ["стеновая", "стеновой", "фартук", "вырез", "стык", "планк", "плинтус", "кромк", "заглуш", "угол"],
+            ["Столешницы и стеновые", "Столешницы"],
+          )
+        : null;
+
+    if (matchedCt && ctType !== "stone") {
+      const purchaseP = getCatalogItemPurchasePrice(matchedCt);
+      const retailP = getCatalogItemNumericPrice(matchedCt);
+      const slabClientPrice =
+        purchaseP > 0 ? Math.round(purchaseP * clampedCtCoef) : Math.round(retailP);
+      if (slabClientPrice > 0) {
+        countertopCost = slabClientPrice * slabsCount;
+        const slabsLabel = slabsCount === 1 ? "1 полотно 3000 мм" : `${slabsCount} полотна по 3000 мм`;
+        countertopSpec = `${String(matchedCt.name || "Столешница").trim()} — ${slabsLabel} (на ~${meters.toFixed(1)} пог. м)`;
+      }
+    }
+
+    if (countertopCost <= 0) {
+      if (ctType === "stone") {
+        countertopCost = Math.round(meters * 18000 * Math.min(1.6, Math.max(1.0, ctCoef)));
+        countertopSpec = `Искусственный камень, ~${meters.toFixed(1)} пог. м`;
+      } else if (ctType === "compact") {
+        countertopCost = Math.round(slabsCount * 24000 * Math.min(1.5, Math.max(1.0, ctCoef)));
+        const slabsLabel = slabsCount === 1 ? "1 полотно 3000 мм" : `${slabsCount} полотна по 3000 мм`;
+        countertopSpec = `Компакт-плита, ${slabsLabel} (на ~${meters.toFixed(1)} пог. м)`;
+      } else {
+        countertopCost = Math.round(slabsCount * 8500 * Math.min(1.5, Math.max(1.0, ctCoef)));
+        const slabsLabel = slabsCount === 1 ? "1 полотно 3000 мм" : `${slabsCount} полотна по 3000 мм`;
+        countertopSpec = `Влагостойкая пластиковая (38 мм), ${slabsLabel} (на ~${meters.toFixed(1)} пог. м)`;
+      }
+    }
   }
 
   const productsSubtotal = carcassCost + hdfCost + facadeCost + edgeCost + hardwareCost + countertopCost;
@@ -2488,6 +2658,30 @@ export function calculateParametricFurniture(
   );
   assumptions.push("Итоговая стоимость уточняется после точного замера помещения и выбора конкретных декоров.");
 
+  const layoutSummary: FurnitureEstimateLayoutSummary | undefined =
+    isKitchen && builtKitchenForCalc
+      ? {
+          layoutType: builtKitchenForCalc.layoutType,
+          wallCenterLength: builtKitchenForCalc.wallCenterLength,
+          wallLeftLength: builtKitchenForCalc.wallLeftLength,
+          wallRightLength: builtKitchenForCalc.wallRightLength,
+          totalLinearMeters: builtKitchenForCalc.totalLinearMeters,
+          countertopSlabsCount,
+          modulesCount: builtKitchenForCalc.modules.length,
+          walls: {
+            center: builtKitchenForCalc.modules
+              .filter((m) => (m.wall || "center") === "center")
+              .map((m) => `${m.category}:${m.templateCode}(${m.width}мм)`),
+            left: builtKitchenForCalc.modules
+              .filter((m) => m.wall === "left")
+              .map((m) => `${m.category}:${m.templateCode}(${m.width}мм)`),
+            right: builtKitchenForCalc.modules
+              .filter((m) => m.wall === "right")
+              .map((m) => `${m.category}:${m.templateCode}(${m.width}мм)`),
+          },
+        }
+      : undefined;
+
   return {
     furnitureLabel: typeLabels[req.furniture_type] || "Мебель на заказ",
     dimensionsSummary: dimsSummary,
@@ -2498,6 +2692,7 @@ export function calculateParametricFurniture(
     priceRangeMinRub: Math.round((totalClientPriceRub * 0.93) / 100) * 100,
     priceRangeMaxRub: Math.round((totalClientPriceRub * 1.07) / 100) * 100,
     assumptions,
+    ...(layoutSummary ? { layoutSummary } : {}),
   };
 }
 
@@ -2943,7 +3138,7 @@ function buildCatalogProductsAndServicesForTier(params: {
         ["стеновая", "стеновой", "фартук", "вырез", "стык", "планк", "плинтус", "кромк", "заглуш", "угол"],
         ["Столешницы и стеновые", "Столешницы"],
       );
-      const ctQty = Math.max(1, Math.ceil(totalLinearMeters / 3));
+      const ctQty = Math.max(1, Math.ceil((totalLinearMeters * 1000 - 1) / 3000));
       const ctBreakdown = breakdown.find((b) => normalizeSearchStr(b.title).includes("столешниц"));
       const ctUnitPrice = ctBreakdown && ctBreakdown.clientPriceRub > 0
         ? Math.round(ctBreakdown.clientPriceRub / ctQty)

@@ -37,10 +37,16 @@ import {
   Maximize,
   ShoppingBag,
   FolderHeart,
-  HardDrive
+  HardDrive,
+  ArrowLeftRight
 } from "lucide-react";
 
 import { transliterate } from "../../lib/utils";
+import {
+  type CategorySchemasMap,
+  resolveProductCustomParamValue,
+  formatCustomParamValue,
+} from "../Products/CategorySchemaModal";
 
 interface PublicLandingViewProps {
   aliasOrId: string;
@@ -142,16 +148,21 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
   const [error, setError] = useState<string | null>(null);
   const [company, setCompany] = useState<any>(null);
   const [products, setProducts] = useState<any[]>([]);
+  const [componentProducts, setComponentProducts] = useState<any[]>([]);
+  const [categorySchemas, setCategorySchemas] = useState<CategorySchemasMap>({});
   const [generalSettings, setGeneralSettings] = useState<any>(null);
   const [prices, setPrices] = useState<Record<string, number>>({});
   
   // Shopping Cart state
-  const [cart, setCart] = useState<Record<string, { product: any; qty: number; price: number; variationId?: string }>>({});
+  const [cart, setCart] = useState<Record<string, { product: any; qty: number; price: number; variationId?: string; equipmentOverrides?: Record<string, string> }>>({});
   const [isCartOpen, setIsCartOpen] = useState(false);
+  const [expandedAnalogKey, setExpandedAnalogKey] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [selectedCategory, setSelectedCategory] = useState<string>("");
   const [selectedBrands, setSelectedBrands] = useState<string[]>([]);
   const [priceRange, setPriceRange] = useState<{ min: string, max: string }>({ min: "", max: "" });
+  const [categoryParamFilters, setCategoryParamFilters] = useState<Record<string, string>>({});
+  const [customParamFilters, setCustomParamFilters] = useState<Record<string, string>>({});
   const [selectedProductDetail, setSelectedProductDetail] = useState<any | null>(null);
   const [selectedVariationId, setSelectedVariationId] = useState<string | null>(null);
   const [selectedCompanionIds, setSelectedCompanionIds] = useState<Set<string>>(new Set());
@@ -175,6 +186,8 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
         if (data.company) {
           setCompany(data.company);
           setProducts(data.products || []);
+          setComponentProducts(data.componentProducts || []);
+          setCategorySchemas(data.categorySchemas || {});
           setGeneralSettings(data.generalSettings);
           setPrices(data.prices || {});
           
@@ -221,6 +234,8 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
         
         setCompany(data.company);
         setProducts(data.products || []);
+        setComponentProducts(data.componentProducts || []);
+        setCategorySchemas(data.categorySchemas || {});
         setGeneralSettings(data.generalSettings);
         setPrices(data.prices || {});
         
@@ -242,6 +257,23 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
     }
     loadPublicData();
   }, [aliasOrId, initialSubPath]);
+
+  // Combined lookup map including hidden component/companion/analog items returned separately from API
+  const allProductsById = useMemo(() => {
+    const map = new Map<string, any>();
+    for (const p of componentProducts) {
+      if (p?.id) map.set(String(p.id), p);
+    }
+    for (const p of products) {
+      if (p?.id) map.set(String(p.id), p);
+    }
+    return map;
+  }, [products, componentProducts]);
+
+  const findProductById = (id: any) => {
+    if (id === null || id === undefined) return undefined;
+    return allProductsById.get(String(id));
+  };
 
   // Compute standard retail coefficient
   const getProductCoefficient = (product: any): number => {
@@ -296,7 +328,7 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
         const isSelected = includedCompanionIds ? includedCompanionIds.has(String(rp.id)) : true;
         
         if (isSelected) {
-          const cp = products.find((item: any) => String(item.id) === String(rp.id));
+          const cp = findProductById(rp.id);
           if (cp) {
             const cpCoeff = getProductCoefficient(cp);
             const cpBasePrice = cp.purchasePrice !== undefined ? cp.purchasePrice : (cp.price || 0);
@@ -354,13 +386,229 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
     return Array.from(new Set(brands)) as string[];
   }, [products, selectedCategory]);
   
-  // Filter products matching category, search, brands and price
+  // Reset category-specific and custom filters when switching category
+  useEffect(() => {
+    setCategoryParamFilters({});
+    setCustomParamFilters({});
+  }, [selectedCategory]);
+
+  // Built-in category filter definitions matching ERP catalog structure
+  const builtInCategoryFilters = useMemo(() => {
+    if (!selectedCategory) return [];
+    const catNorm = selectedCategory.trim().toLowerCase();
+    const catProducts = products.filter(
+      (p) => (p.category || "").trim().toLowerCase() === catNorm
+    );
+    if (catProducts.length === 0) return [];
+
+    type FilterDef = {
+      key: string;
+      label: string;
+      kind: "pills" | "select";
+      unit?: string;
+      numeric?: boolean;
+      preferredOrder?: string[];
+      extract: (p: any) => string;
+    };
+
+    const strVal = (v: any) => (v === null || v === undefined ? "" : String(v).trim());
+
+    let defs: FilterDef[] = [];
+    if (catNorm === "кухонные модули") {
+      defs = [
+        {
+          key: "moduleGroup",
+          label: "Группа",
+          kind: "pills",
+          preferredOrder: ["Нижние", "Верхние", "Антресоли", "Пеналы"],
+          extract: (p) => strVal(p.moduleGroup),
+        },
+        { key: "moduleHeight", label: "Высота", kind: "select", unit: "мм", numeric: true, extract: (p) => strVal(p.moduleHeight) },
+        { key: "moduleType", label: "Тип", kind: "select", extract: (p) => strVal(p.moduleType) },
+        { key: "moduleDepth", label: "Глубина", kind: "select", unit: "мм", numeric: true, extract: (p) => strVal(p.moduleDepth) },
+        { key: "moduleWidth", label: "Ширина", kind: "select", unit: "мм", numeric: true, extract: (p) => strVal(p.moduleWidth) },
+      ];
+    } else if (catNorm === "петли") {
+      defs = [
+        {
+          key: "hingeType",
+          label: "Тип петли",
+          kind: "pills",
+          preferredOrder: ["Накладная", "Полунакладная", "Вкладная"],
+          extract: (p) => strVal(p.hingeType),
+        },
+        { key: "hingeDamping", label: "Доводчик", kind: "select", extract: (p) => strVal(p.hingeDamping) },
+        { key: "manufacturer", label: "Бренд", kind: "select", extract: (p) => strVal(p.manufacturer || p.brand) },
+      ];
+    } else if (catNorm === "системы выдвижения") {
+      defs = [
+        {
+          key: "drawerSubCategory",
+          label: "Тип",
+          kind: "pills",
+          extract: (p) => strVal(p.drawerSubCategory),
+        },
+        { key: "runnerType", label: "Механизм", kind: "select", extract: (p) => strVal(p.runnerType) },
+        { key: "manufacturer", label: "Бренд", kind: "select", extract: (p) => strVal(p.manufacturer || p.brand) },
+        { key: "depth", label: "Глубина", kind: "select", unit: "мм", numeric: true, extract: (p) => strVal(p.depth) },
+      ];
+    } else if (catNorm === "кухонные гарнитуры") {
+      defs = [
+        { key: "kitchenType", label: "Вид", kind: "pills", extract: (p) => strVal(p.kitchenType) },
+        { key: "kitchenStyle", label: "Стиль", kind: "pills", extract: (p) => strVal(p.kitchenStyle) },
+      ];
+    } else if (catNorm.includes("сушител")) {
+      defs = [
+        { key: "dryerWidth", label: "Ширина базы", kind: "select", unit: "мм", numeric: true, extract: (p) => strVal(p.dryerWidth) },
+        { key: "dryerBase", label: "Размещение", kind: "select", extract: (p) => strVal(p.dryerBase) },
+        { key: "manufacturer", label: "Бренд", kind: "select", extract: (p) => strVal(p.manufacturer || p.brand) },
+      ];
+    } else if (catNorm === "освещение") {
+      defs = [
+        {
+          key: "lightingType",
+          label: "Тип",
+          kind: "pills",
+          extract: (p) => {
+            if (p.lightingType) return strVal(p.lightingType);
+            const t = `${p.name || ""} ${p.description || ""}`.toLowerCase();
+            if (t.includes("блок") || t.includes("трансформатор")) return "Блоки питания";
+            if (t.includes("профиль")) return "Профили";
+            if (t.includes("лента")) return "Светодиодные ленты";
+            if (t.includes("кнопка") || t.includes("выключатель") || t.includes("сенсор")) return "Кнопки";
+            return "";
+          },
+        },
+      ];
+    } else if (catNorm === "крепежные элементы и цоколь") {
+      defs = [
+        { key: "fastenerGroup", label: "Группа", kind: "pills", extract: (p) => strVal(p.fastenerGroup) },
+        { key: "fastenerBrand", label: "Бренд", kind: "select", extract: (p) => strVal(p.fastenerBrand || p.brand || p.manufacturer) },
+        { key: "fastenerUsage", label: "Назначение", kind: "select", extract: (p) => strVal(p.fastenerUsage) },
+        { key: "fastenerPlinthHeight", label: "Высота", kind: "select", extract: (p) => strVal(p.fastenerPlinthHeight) },
+        { key: "fastenerPlinthColor", label: "Цвет", kind: "select", extract: (p) => strVal(p.fastenerPlinthColor || p.color) },
+        { key: "fastenerPlinthMaterial", label: "Материал", kind: "select", extract: (p) => strVal(p.fastenerPlinthMaterial || p.material) },
+      ];
+    } else if (catNorm === "выдвижные корзины") {
+      defs = [
+        { key: "basketType", label: "Тип", kind: "select", extract: (p) => strVal(p.basketType) },
+        { key: "basketBrand", label: "Бренд", kind: "select", extract: (p) => strVal(p.manufacturer || p.brand) },
+        { key: "basketRunnerType", label: "Направляющие", kind: "select", extract: (p) => strVal(p.basketRunnerType) },
+        { key: "basketWidth", label: "Ширина", kind: "select", extract: (p) => strVal(p.basketWidth) },
+        { key: "basketColor", label: "Цвет", kind: "select", extract: (p) => strVal(p.color) },
+      ];
+    } else if (catNorm === "столешницы и стеновые") {
+      defs = [
+        { key: "wtGroup", label: "Группа", kind: "pills", extract: (p) => strVal(p.wtGroup) },
+        { key: "wtType", label: "Тип", kind: "select", extract: (p) => strVal(p.wtType) },
+        { key: "wtManufacturer", label: "Бренд", kind: "select", extract: (p) => strVal(p.wtManufacturer || p.manufacturer) },
+        { key: "wtLength", label: "Длина", kind: "select", unit: "мм", numeric: true, extract: (p) => strVal(p.wtLength) },
+        { key: "wtDepth", label: "Глубина", kind: "select", unit: "мм", numeric: true, extract: (p) => strVal(p.wtDepth) },
+        { key: "wtThickness", label: "Толщина", kind: "select", unit: "мм", numeric: true, extract: (p) => strVal(p.wtThickness) },
+        { key: "wtEdge", label: "Завал", kind: "select", extract: (p) => strVal(p.wtEdge || p.wtSlope) },
+      ];
+    } else if (catNorm === "оснащение шкафов") {
+      defs = [
+        { key: "wardrobeGroup", label: "Группа", kind: "select", extract: (p) => strVal(p.wardrobeGroup) },
+        { key: "wardrobeUsage", label: "Применение", kind: "select", extract: (p) => strVal(p.wardrobeUsage) },
+        { key: "wardrobeBrand", label: "Бренд", kind: "select", extract: (p) => strVal(p.wardrobeBrand || p.manufacturer || p.brand) },
+        { key: "wardrobeColor", label: "Цвет", kind: "select", extract: (p) => strVal(p.color) },
+      ];
+    } else if (catNorm === "ручки и крючки") {
+      defs = [
+        { key: "handleType", label: "Тип", kind: "pills", extract: (p) => strVal(p.handleType || p.hookType) },
+        { key: "handleLength", label: "Длина", kind: "select", extract: (p) => strVal(p.handleLength) },
+        { key: "handleColor", label: "Цвет", kind: "select", extract: (p) => strVal(p.handleColor || p.color) },
+        { key: "handleMaterial", label: "Материал", kind: "select", extract: (p) => strVal(p.handleMaterial || p.material) },
+        { key: "manufacturer", label: "Бренд", kind: "select", extract: (p) => strVal(p.manufacturer || p.brand) },
+      ];
+    } else if (catNorm === "мойки и аксессуары") {
+      defs = [
+        { key: "sinkGroup", label: "Группа", kind: "pills", preferredOrder: ["Мойки", "Смесители", "Фильтры", "Дозаторы", "Аксессуары"], extract: (p) => strVal(p.sinkGroup || "Мойки") },
+        { key: "sinkBrand", label: "Бренд", kind: "select", extract: (p) => strVal(p.sinkBrand || p.faucetBrand || p.filterBrand || p.manufacturer || p.brand) },
+        { key: "sinkMaterial", label: "Материал", kind: "select", extract: (p) => strVal(p.sinkMaterial || p.faucetMaterial || p.material) },
+        { key: "sinkInstallType", label: "Монтаж", kind: "select", extract: (p) => strVal(p.sinkInstallType) },
+        { key: "sinkWidth", label: "Ширина", kind: "select", extract: (p) => strVal(p.sinkWidth) },
+        { key: "sinkShape", label: "Форма", kind: "select", extract: (p) => strVal(p.sinkShape) },
+        { key: "sinkColor", label: "Цвет", kind: "select", extract: (p) => strVal(p.color) },
+      ];
+    }
+
+    return defs
+      .map((def) => {
+        const optionMap = new Map<string, string>();
+        for (const p of catProducts) {
+          const val = def.extract(p);
+          if (val && !optionMap.has(val.toLowerCase())) {
+            optionMap.set(val.toLowerCase(), val);
+          }
+        }
+        const options = Array.from(optionMap.values()).sort((a, b) => {
+          if (def.preferredOrder) {
+            const ia = def.preferredOrder.findIndex((o) => o.toLowerCase() === a.toLowerCase());
+            const ib = def.preferredOrder.findIndex((o) => o.toLowerCase() === b.toLowerCase());
+            if (ia !== -1 && ib !== -1) return ia - ib;
+            if (ia !== -1) return -1;
+            if (ib !== -1) return 1;
+          }
+          if (def.numeric) {
+            const na = parseFloat(a.replace(",", "."));
+            const nb = parseFloat(b.replace(",", "."));
+            if (!isNaN(na) && !isNaN(nb)) return na - nb;
+          }
+          return a.localeCompare(b, "ru");
+        });
+        return { ...def, options };
+      })
+      .filter((def) => def.options.length > 0);
+  }, [products, selectedCategory]);
+
+  // Custom category schema filters created in ERP ("Параметры категории")
+  const customCategoryFilters = useMemo(() => {
+    if (!selectedCategory) return [];
+    const schemaParams = categorySchemas?.[selectedCategory] || [];
+    const filterParams = schemaParams.filter((p) => p.useAsFilter !== false);
+    if (filterParams.length === 0) return [];
+    const catNorm = selectedCategory.trim().toLowerCase();
+    const catProducts = products.filter(
+      (p) => (p.category || "").trim().toLowerCase() === catNorm
+    );
+
+    return filterParams.map((param) => {
+      const optionMap = new Map<string, string>();
+      (param.options || []).forEach((opt) => {
+        const trimmed = String(opt || "").trim();
+        if (trimmed && !optionMap.has(trimmed.toLowerCase())) {
+          optionMap.set(trimmed.toLowerCase(), trimmed);
+        }
+      });
+      catProducts.forEach((p) => {
+        const rawVal = resolveProductCustomParamValue(p, param);
+        if (rawVal && !optionMap.has(rawVal.toLowerCase())) {
+          optionMap.set(rawVal.toLowerCase(), rawVal);
+        }
+      });
+      const options = Array.from(optionMap.values()).sort((a, b) => {
+        if (param.type === "number") {
+          const na = parseFloat(a.replace(",", "."));
+          const nb = parseFloat(b.replace(",", "."));
+          if (!isNaN(na) && !isNaN(nb)) return na - nb;
+        }
+        return a.localeCompare(b, "ru");
+      });
+      return { param, options };
+    });
+  }, [categorySchemas, products, selectedCategory]);
+
+  // Filter products matching category, search, brands, price, built-in category filters and custom params
   const filteredProducts = useMemo(() => {
     const landing = company?.landingPage || {};
     const visibleSet = landing.visibleCategories && landing.visibleCategories.length > 0
       ? new Set(landing.visibleCategories.map((c: string) => c.trim().toLowerCase()))
       : null;
     const hiddenIds = new Set(landing.hiddenProductIds || []);
+    const activeBuiltInFilters = Object.entries(categoryParamFilters).filter(([, v]) => String(v || "").trim() !== "");
+    const activeCustomFilters = Object.entries(customParamFilters).filter(([, v]) => String(v || "").trim() !== "");
 
     return products.filter(p => {
       if (hiddenIds.has(String(p.id))) return false;
@@ -393,9 +641,54 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
       const matchesMinPrice = !priceRange.min || retailPrice >= parseFloat(priceRange.min);
       const matchesMaxPrice = !priceRange.max || retailPrice <= parseFloat(priceRange.max);
 
-      return matchesCategory && matchesSearch && matchesBrand && matchesMinPrice && matchesMaxPrice;
+      let matchesBuiltIn = true;
+      if (matchesCategory && activeBuiltInFilters.length > 0) {
+        matchesBuiltIn = activeBuiltInFilters.every(([fKey, fVal]) => {
+          const def = builtInCategoryFilters.find((d) => d.key === fKey);
+          if (!def) return true;
+          const actual = def.extract(p);
+          return actual.trim().toLowerCase() === String(fVal).trim().toLowerCase();
+        });
+      }
+
+      let matchesCustom = true;
+      if (matchesCategory && activeCustomFilters.length > 0) {
+        matchesCustom = activeCustomFilters.every(([paramId, fVal]) => {
+          const entry = customCategoryFilters.find((c) => c.param.id === paramId);
+          const rawVal = entry
+            ? resolveProductCustomParamValue(p, entry.param)
+            : String(p.customParams?.[paramId] || "").trim();
+          if (!rawVal) return false;
+          const cleanFilter = String(fVal).trim().toLowerCase();
+          const cleanProd = rawVal.toLowerCase();
+          if (cleanProd === cleanFilter) return true;
+          if (entry?.param.type === "number") {
+            const nProd = parseFloat(cleanProd.replace(",", "."));
+            const nFilt = parseFloat(cleanFilter.replace(",", "."));
+            if (!isNaN(nProd) && !isNaN(nFilt)) return nProd === nFilt;
+          }
+          if (!entry?.param.options?.length && entry?.param.type === "text") {
+            return cleanProd.includes(cleanFilter);
+          }
+          return false;
+        });
+      }
+
+      return matchesCategory && matchesSearch && matchesBrand && matchesMinPrice && matchesMaxPrice && matchesBuiltIn && matchesCustom;
     });
-  }, [products, selectedCategory, search, selectedBrands, priceRange, getProductRetailPrice]);
+  }, [
+    products,
+    company,
+    selectedCategory,
+    search,
+    selectedBrands,
+    priceRange,
+    categoryParamFilters,
+    customParamFilters,
+    builtInCategoryFilters,
+    customCategoryFilters,
+    getProductRetailPrice,
+  ]);
 
   // Cart operations
   const addToCart = (product: any, variationId?: string | null, companionIds?: Set<string>) => {
@@ -419,7 +712,7 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
         product.requiredProducts.forEach((rp: any) => {
           const isSelected = companionIds ? companionIds.has(String(rp.id)) : true;
           if (isSelected) {
-            const cp = products.find((item: any) => String(item.id) === String(rp.id));
+            const cp = findProductById(rp.id);
             if (cp) {
               const cpKey = String(cp.id);
               const cpPrice = getProductRetailPrice(cp, null, new Set());
@@ -509,9 +802,99 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
     });
   };
 
+  // Resolve unit retail price for a standalone hardware/component item (without recursive companions)
+  const getSimpleProductRetailPrice = (prod: any): number => {
+    if (!prod) return 0;
+    const coeff = getProductCoefficient(prod);
+    const base = prod.purchasePrice !== undefined ? prod.purchasePrice : (prod.price || 0);
+    return Math.round(Number(base || 0) * coeff);
+  };
+
+  // Resolve available analog products for any product (including component/bundle items)
+  const getProductAnalogs = (prod: any): any[] => {
+    if (!prod || !Array.isArray(prod.analogs) || prod.analogs.length === 0) return [];
+    const seen = new Set<string>([String(prod.id)]);
+    const out: any[] = [];
+    for (const rawId of prod.analogs) {
+      const aid = rawId && typeof rawId === "object" ? String(rawId.id || "") : String(rawId || "");
+      if (!aid || seen.has(aid)) continue;
+      const found = findProductById(aid);
+      if (found) {
+        seen.add(aid);
+        out.push(found);
+      }
+    }
+    return out;
+  };
+
+  // Swap a standard equipment item inside a cart bundle for one of its analogs (or reset to original)
+  const setEquipmentOverride = (cartKey: string, originalEqId: string, selectedAnalogId: string | null) => {
+    setCart(prev => {
+      const existing = prev[cartKey];
+      if (!existing) return prev;
+      const nextOverrides = { ...(existing.equipmentOverrides || {}) };
+      if (!selectedAnalogId || String(selectedAnalogId) === String(originalEqId)) {
+        delete nextOverrides[String(originalEqId)];
+      } else {
+        nextOverrides[String(originalEqId)] = String(selectedAnalogId);
+      }
+      return {
+        ...prev,
+        [cartKey]: {
+          ...existing,
+          equipmentOverrides: nextOverrides,
+        }
+      };
+    });
+    setExpandedAnalogKey(null);
+  };
+
+  // Swap a standalone cart product for one of its analogs
+  const replaceCartItemWithAnalog = (oldCartKey: string, analogProd: any) => {
+    if (!analogProd?.id) return;
+    const newCartKey = String(analogProd.id);
+    const newPrice = getProductRetailPrice(analogProd, null, new Set());
+    setCart(prev => {
+      const oldItem = prev[oldCartKey];
+      if (!oldItem) return prev;
+      const next = { ...prev };
+      delete next[oldCartKey];
+      const existingTarget = next[newCartKey];
+      next[newCartKey] = {
+        product: analogProd,
+        qty: (existingTarget?.qty || 0) + oldItem.qty,
+        price: newPrice,
+      };
+      return next;
+    });
+    setExpandedAnalogKey(null);
+  };
+
+  // Calculate effective per-unit price of a cart item including analog replacements in standard equipment
+  const getCartItemUnitPrice = (item: any): number => {
+    let unitPrice = Number(item?.price || 0);
+    const overrides = item?.equipmentOverrides;
+    const stdList = item?.product?.moduleStandardEquipment;
+    if (overrides && Array.isArray(stdList)) {
+      for (const se of stdList) {
+        if (!se || !se.id) continue;
+        const origId = String(se.id);
+        const overrideId = overrides[origId];
+        if (!overrideId || String(overrideId) === origId) continue;
+        const origProd = findProductById(origId);
+        const newProd = findProductById(overrideId);
+        if (origProd && newProd) {
+          const unitDelta = getSimpleProductRetailPrice(newProd) - getSimpleProductRetailPrice(origProd);
+          unitPrice += unitDelta * (Number(se.qty) || 1);
+        }
+      }
+    }
+    return Math.max(0, Math.round(unitPrice));
+  };
+
   // Totals calculations
   const totalCartCount = Object.values(cart).reduce((acc, item) => acc + item.qty, 0);
-  const totalCartPrice = Object.values(cart).reduce((acc, item) => acc + (item.qty * item.price), 0);
+  const totalCartPrice = Object.values(cart).reduce((acc, item) => acc + (item.qty * getCartItemUnitPrice(item)), 0);
 
   // Submit Order to backend
   const handleCheckoutSubmit = async (e: React.FormEvent) => {
@@ -524,17 +907,46 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
       // Map cart items for backend saving
       const cartItems = Object.values(cart).map((item: any) => {
         const variation = item.variationId ? item.product.variations?.find((v: any) => v.id === item.variationId) : null;
+        const overrides = item.equipmentOverrides || {};
+        const selectedEquipment = Array.isArray(item.product.moduleStandardEquipment)
+          ? item.product.moduleStandardEquipment.map((se: any) => {
+              const origProd = findProductById(se.id);
+              const overrideId = overrides[String(se.id)];
+              const activeProd = overrideId ? (findProductById(overrideId) || origProd) : origProd;
+              const isReplaced = Boolean(overrideId && String(overrideId) !== String(se.id) && activeProd);
+              const eqUnit = activeProd?.unit || se.unit || origProd?.unit || "шт.";
+              const eqName = activeProd?.name || se.name || se.title || se.productName || "Комплектующее";
+              const totalEqQty = (Number(se.qty) || 1) * item.qty;
+              return {
+                id: activeProd?.id || se.id,
+                originalId: se.id,
+                name: eqName,
+                originalName: origProd?.name || se.name || "",
+                qty: totalEqQty,
+                unit: eqUnit,
+                replacedWithAnalog: isReplaced,
+              };
+            })
+          : [];
+        const equipmentNote = selectedEquipment.length > 0
+          ? selectedEquipment
+              .map((eq: any) => `${eq.name} — ${eq.qty} ${eq.unit}${eq.replacedWithAnalog ? ` (аналог вместо: ${eq.originalName || eq.originalId})` : ""}`)
+              .join("; ")
+          : "";
+        const unitPrice = getCartItemUnitPrice(item);
+
         return {
           id: item.product.id,
           name: variation ? `${item.product.name} (${variation.name})` : item.product.name,
           article: variation?.article || item.product.article || "",
           category: item.product.category,
           quantity: item.qty,
-          price: item.price,
+          price: unitPrice,
           purchasePrice: variation ? variation.purchasePrice : (item.product.purchasePrice || item.product.price || 0),
           brand: item.product.brand || "",
           images: item.product.images || [],
-          variationId: item.variationId || null
+          variationId: item.variationId || null,
+          ...(selectedEquipment.length > 0 ? { selectedEquipment, equipmentNote } : {}),
         };
       });
 
@@ -556,6 +968,7 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
       
       setOrderSuccess(result.orderId);
       setCart({}); // clear cart
+      setExpandedAnalogKey(null);
       setCustomerName("");
       setCustomerPhone("");
       setCustomerEmail("");
@@ -965,12 +1378,178 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
           {/* Grid Container */}
           <div>
 
-            <div className="flex items-center justify-between gap-4 mb-6">
+            <div className="flex items-center justify-between gap-4 mb-4">
               <h3 className="text-xl font-black text-gray-900 tracking-tight">
                 {selectedCategory || "Все товары"}
                 <span className="text-sm text-gray-400 font-medium ml-2">({filteredProducts.length} позиций)</span>
               </h3>
             </div>
+
+            {/* Created Category Filters (Built-in + Custom Category Schema Parameters) */}
+            {selectedCategory && (builtInCategoryFilters.length > 0 || customCategoryFilters.length > 0) && (() => {
+              const hasActiveCatFilter =
+                Object.values(categoryParamFilters).some((v) => String(v || "").trim() !== "") ||
+                Object.values(customParamFilters).some((v) => String(v || "").trim() !== "");
+
+              const pillFilters = builtInCategoryFilters.filter((f) => f.kind === "pills");
+              const selectFilters = builtInCategoryFilters.filter((f) => f.kind === "select");
+
+              return (
+                <div className="mb-6 p-3.5 sm:p-4 bg-white rounded-2xl border border-gray-100 shadow-sm space-y-3">
+                  {/* Pill-style primary filters (e.g. Группа модулей: Нижние / Верхние / Антресоли / Пеналы) */}
+                  {pillFilters.map((f) => {
+                    const currentVal = categoryParamFilters[f.key] || "";
+                    return (
+                      <div key={f.key} className="flex flex-wrap items-center gap-2">
+                        <span className="text-[10px] font-black text-gray-400 uppercase tracking-wider mr-1">
+                          {f.label}:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setCategoryParamFilters((prev) => {
+                              const next = { ...prev };
+                              delete next[f.key];
+                              return next;
+                            })
+                          }
+                          className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all border ${
+                            !currentVal
+                              ? "bg-blue-600 text-white border-blue-600 shadow-sm"
+                              : "bg-gray-50 text-gray-600 border-gray-100 hover:border-blue-200 hover:text-blue-600"
+                          }`}
+                        >
+                          Все
+                        </button>
+                        {f.options.map((opt) => {
+                          const isActive = currentVal.toLowerCase() === opt.toLowerCase();
+                          return (
+                            <button
+                              key={opt}
+                              type="button"
+                              onClick={() =>
+                                setCategoryParamFilters((prev) => ({
+                                  ...prev,
+                                  [f.key]: isActive ? "" : opt,
+                                }))
+                              }
+                              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all border ${
+                                isActive
+                                  ? "bg-blue-600 text-white border-blue-600 shadow-sm"
+                                  : "bg-gray-50 text-gray-600 border-gray-100 hover:border-blue-200 hover:text-blue-600"
+                              }`}
+                            >
+                              {opt}
+                              {f.unit && !opt.toLowerCase().endsWith(f.unit.toLowerCase()) ? ` ${f.unit}` : ""}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    );
+                  })}
+
+                  {/* Select & custom parameter filters */}
+                  {(selectFilters.length > 0 || customCategoryFilters.length > 0 || hasActiveCatFilter) && (
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      {selectFilters.map((f) => {
+                        const currentVal = categoryParamFilters[f.key] || "";
+                        return (
+                          <div key={f.key} className="flex items-center gap-1.5">
+                            <span className="text-[11px] font-bold text-gray-500 whitespace-nowrap">
+                              {f.label}:
+                            </span>
+                            <select
+                              value={currentVal}
+                              onChange={(e) =>
+                                setCategoryParamFilters((prev) => ({
+                                  ...prev,
+                                  [f.key]: e.target.value,
+                                }))
+                              }
+                              className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer transition-colors ${
+                                currentVal
+                                  ? "bg-blue-50 border-blue-300 text-blue-800"
+                                  : "bg-gray-50 border-gray-200 text-gray-700 hover:border-gray-300"
+                              }`}
+                            >
+                              <option value="">Все</option>
+                              {f.options.map((opt) => (
+                                <option key={opt} value={opt}>
+                                  {opt}
+                                  {f.unit && !opt.toLowerCase().endsWith(f.unit.toLowerCase()) ? ` ${f.unit}` : ""}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        );
+                      })}
+
+                      {customCategoryFilters.map(({ param, options }) => {
+                        const currentVal = customParamFilters[param.id] || "";
+                        return (
+                          <div key={param.id} className="flex items-center gap-1.5">
+                            <span className="text-[11px] font-bold text-gray-500 whitespace-nowrap">
+                              {param.label}
+                              {param.unit ? ` (${param.unit})` : ""}:
+                            </span>
+                            {options.length > 0 ? (
+                              <select
+                                value={currentVal}
+                                onChange={(e) =>
+                                  setCustomParamFilters((prev) => ({
+                                    ...prev,
+                                    [param.id]: e.target.value,
+                                  }))
+                                }
+                                className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold outline-none focus:ring-2 focus:ring-blue-500 cursor-pointer transition-colors ${
+                                  currentVal
+                                    ? "bg-blue-50 border-blue-300 text-blue-800"
+                                    : "bg-gray-50 border-gray-200 text-gray-700 hover:border-gray-300"
+                                }`}
+                              >
+                                <option value="">Все</option>
+                                {options.map((opt) => (
+                                  <option key={opt} value={opt}>
+                                    {formatCustomParamValue(opt, param)}
+                                  </option>
+                                ))}
+                              </select>
+                            ) : (
+                              <input
+                                type={param.type === "number" ? "number" : "text"}
+                                value={currentVal}
+                                onChange={(e) =>
+                                  setCustomParamFilters((prev) => ({
+                                    ...prev,
+                                    [param.id]: e.target.value,
+                                  }))
+                                }
+                                placeholder="Любое..."
+                                className="w-28 px-2.5 py-1.5 rounded-xl border border-gray-200 bg-gray-50 text-xs font-bold text-gray-700 outline-none focus:ring-2 focus:ring-blue-500 focus:bg-white"
+                              />
+                            )}
+                          </div>
+                        );
+                      })}
+
+                      {hasActiveCatFilter && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCategoryParamFilters({});
+                            setCustomParamFilters({});
+                          }}
+                          className="ml-auto inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-gray-100 hover:bg-red-50 text-gray-500 hover:text-red-600 text-[11px] font-bold transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          <span>Сбросить</span>
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
 
             {filteredProducts.length === 0 ? (
               <div className="bg-white p-16 rounded-3xl border border-gray-100 shadow-sm text-center">
@@ -1168,346 +1747,662 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
         </div>
       </footer>
 
-      {/* Cart Center Modal */}
+      {/* Cart Modal (Full-screen native sheet on mobile, 2-column dialog on desktop) */}
       {isCartOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm select-none p-4">
-          <div 
-            className="absolute inset-0" 
-            onClick={() => setIsCartOpen(false)} 
+        <div className="fixed inset-0 z-50 flex items-end md:items-center justify-center bg-black/60 backdrop-blur-sm sm:p-4">
+          <div
+            className="absolute inset-0"
+            onClick={() => setIsCartOpen(false)}
           />
-          
-          <div className="relative w-full max-w-4xl bg-white h-full max-h-[90vh] md:h-auto rounded-[32px] shadow-2xl flex flex-col md:flex-row overflow-hidden animate-in zoom-in-95 duration-300">
-            {/* Header for Mobile */}
-            <div className="md:hidden p-5 border-b border-gray-100 flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <ShoppingCart className="w-5 h-5 text-blue-600" />
-                <h3 className="font-bold text-gray-900">Ваша корзина</h3>
+
+          <div className="relative w-full max-w-4xl bg-white h-[100dvh] sm:h-[92dvh] md:h-auto md:max-h-[90vh] rounded-none sm:rounded-[28px] md:rounded-[32px] shadow-2xl flex flex-col overflow-hidden animate-in slide-in-from-bottom-4 md:zoom-in-95 duration-200">
+            {/* Mobile Sticky Top Header */}
+            <div className="md:hidden shrink-0 px-4 py-3.5 bg-white border-b border-gray-100 flex items-center justify-between">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-blue-50 flex items-center justify-center text-blue-600">
+                  <ShoppingCart className="w-4.5 h-4.5" />
+                </div>
+                <div>
+                  <h3 className="font-black text-gray-900 text-base leading-tight">Ваша корзина</h3>
+                  <p className="text-[10px] text-gray-400 font-bold uppercase tracking-wider">
+                    Товаров: {totalCartCount} шт.
+                  </p>
+                </div>
               </div>
-              <button onClick={() => setIsCartOpen(false)} className="p-1 text-gray-400">
+              <button
+                type="button"
+                onClick={() => setIsCartOpen(false)}
+                className="p-2 text-gray-400 hover:text-gray-800 hover:bg-gray-100 rounded-xl transition-colors"
+                aria-label="Закрыть корзину"
+              >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            {/* Left: Cart Items List */}
-            <div className="flex-[1.5] flex flex-col min-h-0 bg-white">
-              <div className="hidden md:flex p-6 border-b border-gray-100 items-center justify-between">
-                <div className="flex items-center gap-3">
-                  <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center text-blue-600">
-                    <ShoppingCart className="w-5 h-5" />
-                  </div>
-                  <div>
-                    <h3 className="font-black text-gray-900 text-xl tracking-tight">Корзина заказа</h3>
-                    <p className="text-[10px] text-gray-400 font-bold uppercase tracking-wider">Всего товаров: {totalCartCount}</p>
-                  </div>
-                </div>
-                <button 
-                  onClick={() => setIsCartOpen(false)}
-                  className="p-2 text-gray-400 hover:text-gray-900 hover:bg-gray-100 rounded-xl transition-all"
-                >
-                  <X className="w-5 h-5" />
-                </button>
-              </div>
-
-              <div className="flex-1 overflow-y-auto p-6 space-y-6">
-                {Object.keys(cart).length === 0 ? (
-                  <div className="flex flex-col items-center justify-center h-full text-center text-gray-400 space-y-4 py-12">
-                    <div className="w-20 h-20 bg-gray-50 rounded-3xl flex items-center justify-center">
-                      <ShoppingCart className="w-10 h-10 text-gray-200" />
+            {/* Unified Scroll Body on Mobile / Side-by-Side Two Columns on Desktop */}
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain md:overflow-hidden md:flex md:flex-row">
+              {/* Left: Cart Items List */}
+              <div className="md:flex-[1.5] flex flex-col min-h-0 bg-white">
+                <div className="hidden md:flex shrink-0 p-6 border-b border-gray-100 items-center justify-between">
+                  <div className="flex items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center text-blue-600">
+                      <ShoppingCart className="w-5 h-5" />
                     </div>
-                    <div className="font-bold text-lg text-gray-900">Ваша корзина пуста</div>
-                    <p className="text-sm text-gray-400 max-w-xs leading-relaxed">Выберите понравившиеся модули и комплектующие в каталоге, чтобы отправить запрос на расчет.</p>
+                    <div>
+                      <h3 className="font-black text-gray-900 text-xl tracking-tight">Корзина заказа</h3>
+                      <p className="text-[10px] text-gray-400 font-bold uppercase tracking-wider">Всего товаров: {totalCartCount}</p>
+                    </div>
                   </div>
-                ) : (
-                  Object.entries(cart).map(([cartKey, item]: [string, any]) => {
-                    const product = item.product;
-                    // Find required products details
-                    const subProducts = (product.requiredProducts || []).map((rp: any) => {
-                      const sp = products.find((p: any) => String(p.id) === String(rp.id));
-                      return sp ? { ...sp, qty: rp.qty } : null;
-                    }).filter(Boolean);
+                  <button
+                    type="button"
+                    onClick={() => setIsCartOpen(false)}
+                    className="p-2 text-gray-400 hover:text-gray-900 hover:bg-gray-100 rounded-xl transition-all"
+                  >
+                    <X className="w-5 h-5" />
+                  </button>
+                </div>
 
-                    return (
-                      <div 
-                        key={cartKey} 
-                        className="flex flex-col gap-4 p-5 bg-gray-50/50 rounded-[24px] border border-gray-100 relative group transition-all hover:bg-white hover:shadow-xl hover:shadow-blue-500/5 hover:border-blue-100"
-                      >
-                        <div className="flex gap-4">
-                          <div className="w-20 h-20 bg-white rounded-2xl overflow-hidden border border-gray-200 flex-shrink-0 flex items-center justify-center shadow-sm">
-                            {(product.images?.[0] || product.image) ? (
-                              <img 
-                                src={product.images?.[0] || product.image} 
-                                alt={product.name} 
-                                referrerPolicy="no-referrer"
-                                className="w-full h-full object-cover"
-                              />
-                            ) : (
-                              <ImageIcon className="w-8 h-8 text-gray-200" />
-                            )}
-                          </div>
+                <div className="md:flex-1 md:overflow-y-auto p-4 sm:p-6 space-y-4 sm:space-y-5">
+                  {Object.keys(cart).length === 0 ? (
+                    <div className="flex flex-col items-center justify-center h-full text-center text-gray-400 space-y-4 py-12">
+                      <div className="w-20 h-20 bg-gray-50 rounded-3xl flex items-center justify-center">
+                        <ShoppingCart className="w-10 h-10 text-gray-200" />
+                      </div>
+                      <div className="font-bold text-lg text-gray-900">Ваша корзина пуста</div>
+                      <p className="text-sm text-gray-400 max-w-xs leading-relaxed">Выберите понравившиеся модули и комплектующие в каталоге, чтобы отправить запрос на расчет.</p>
+                    </div>
+                  ) : (
+                    Object.entries(cart).map(([cartKey, item]: [string, any]) => {
+                      const product = item.product;
+                      const unitPrice = getCartItemUnitPrice(item);
+                      const selfAnalogs = getProductAnalogs(product);
+                      const selfAnalogToggleKey = `${cartKey}::self`;
+                      const isSelfAnalogOpen = expandedAnalogKey === selfAnalogToggleKey;
 
-                          <div className="flex-1 min-w-0">
-                            <div className="flex items-start justify-between gap-4">
-                              <div>
-                                <h4 className="font-black text-sm text-gray-900 leading-tight mb-1">
-                                  {product.name}
-                                </h4>
-                                {item.variationId && (
-                                  <div className="inline-flex items-center gap-1.5 px-2 py-0.5 bg-blue-50 text-blue-600 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
-                                    Вариант: {product.variations?.find((v: any) => v.id === item.variationId)?.name || item.variationId}
-                                  </div>
-                                )}
-                                <p className="text-[10px] text-gray-400 font-black uppercase tracking-wider">{product.category}</p>
-                              </div>
-                              <button
-                                onClick={() => deleteFromCart(cartKey)}
-                                className="p-2 text-gray-300 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all"
-                                title="Удалить из корзины"
-                              >
-                                <Trash2 className="w-4.5 h-4.5" />
-                              </button>
+                      return (
+                        <div
+                          key={cartKey}
+                          className="flex flex-col gap-3.5 p-3.5 sm:p-5 bg-gray-50/60 rounded-2xl sm:rounded-[24px] border border-gray-100 relative transition-all md:hover:bg-white md:hover:shadow-xl md:hover:shadow-blue-500/5 md:hover:border-blue-100"
+                        >
+                          <div className="flex gap-3 sm:gap-4">
+                            <div className="w-16 h-16 sm:w-20 sm:h-20 bg-white rounded-2xl overflow-hidden border border-gray-200 flex-shrink-0 flex items-center justify-center shadow-sm">
+                              {(product.images?.[0] || product.image) ? (
+                                <img
+                                  src={product.images?.[0] || product.image}
+                                  alt={product.name}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-full object-cover"
+                                />
+                              ) : (
+                                <ImageIcon className="w-7 h-7 text-gray-200" />
+                              )}
                             </div>
 
-                            <div className="flex items-center justify-between gap-2 mt-4">
-                              <div className="flex flex-col">
-                                <span className="text-lg font-black text-gray-900 leading-none">
-                                  {(item.price * item.qty).toLocaleString()} ₽
-                                </span>
-                                <span className="text-[10px] text-gray-400 font-bold mt-1">
-                                  {item.price.toLocaleString()} ₽ за ед.
-                                </span>
-                              </div>
-
-                              <div className="flex items-center bg-white rounded-xl p-1 border border-gray-200 shadow-sm">
-                                <button
-                                  onClick={() => removeFromCart(product.id, item.variationId)}
-                                  className="p-1.5 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-all"
-                                >
-                                  <Minus className="w-3.5 h-3.5" />
-                                </button>
-                                <span className="px-3 font-black text-sm text-gray-900">{item.qty}</span>
-                                <button
-                                  onClick={() => addToCart(product, item.variationId)}
-                                  className="p-1.5 text-gray-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-all"
-                                >
-                                  <Plus className="w-3.5 h-3.5" />
-                                </button>
-                              </div>
-                            </div>
-                          </div>
-                        </div>
-
-                        {/* Standard equipment (included in price) */}
-                        {(() => {
-                          const stdEquip = (product.moduleStandardEquipment || []).map((se: any) => {
-                            const found = products.find((p: any) => String(p.id) === String(se.id));
-                            const fallbackName = se.name || se.title || se.productName || "Комплектующее";
-                            return found ? { ...found, name: found.name || fallbackName, qty: se.qty } : { id: se.id, name: fallbackName, qty: se.qty, unit: se.unit || "шт." };
-                          });
-
-                          if (stdEquip.length === 0) return null;
-
-                          return (
-                            <div className="pt-3 border-t border-gray-100 space-y-2">
-                              <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 bg-emerald-50/80 px-2.5 py-1 rounded-lg border border-emerald-100/80 w-fit">
-                                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                                <span>Входит в стандартную комплектацию:</span>
-                              </div>
-                              <div className="flex flex-wrap gap-1.5">
-                                {stdEquip.map((st: any, idx: number) => (
-                                  <div 
-                                    key={idx} 
-                                    className="flex items-center gap-1.5 bg-white px-2.5 py-1 rounded-xl border border-gray-200 text-[11px] text-gray-800 shadow-2xs"
-                                  >
-                                    <Check className="w-3 h-3 text-emerald-600 shrink-0" />
-                                    <span className="font-semibold text-gray-900">{st.name}</span>
-                                    <span className="font-black text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-100">
-                                      {st.qty * item.qty} {st.unit || "шт."}
-                                    </span>
-                                  </div>
-                                ))}
-                              </div>
-                            </div>
-                          );
-                        })()}
-
-                        {/* Completing Hardware / Required Companions Verification */}
-                        {(() => {
-                          const reqProds = (product.requiredProducts || []).map((rp: any) => {
-                            const found = products.find((p: any) => String(p.id) === String(rp.id));
-                            return found ? { ...found, requiredQty: rp.qty } : null;
-                          }).filter(Boolean);
-
-                          if (reqProds.length === 0) return null;
-
-                          return (
-                            <div className="pt-3 border-t border-gray-100 space-y-2.5">
-                              <div className="flex items-center justify-between gap-2">
-                                <div className="flex items-center gap-1.5 text-[11px] font-black text-amber-900 uppercase tracking-tight">
-                                  <Sparkles className="w-3.5 h-3.5 text-amber-500 fill-amber-500 shrink-0" />
-                                  <span>Комплектуемая фурнитура для модуля:</span>
+                            <div className="flex-1 min-w-0">
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <h4 className="font-black text-sm text-gray-900 leading-snug break-words mb-0.5">
+                                    {product.name}
+                                  </h4>
+                                  {item.variationId && (
+                                    <div className="inline-flex items-center gap-1 px-2 py-0.5 bg-blue-50 text-blue-600 rounded-md text-[10px] font-black uppercase tracking-wider mb-1">
+                                      Вариант: {product.variations?.find((v: any) => v.id === item.variationId)?.name || item.variationId}
+                                    </div>
+                                  )}
+                                  <p className="text-[10px] text-gray-400 font-black uppercase tracking-wider">{product.category}</p>
                                 </div>
-                                <span className="text-[10px] font-extrabold text-amber-800 bg-amber-100/90 px-2 py-0.5 rounded-md">
-                                  Проверка сопутки
-                                </span>
+                                <button
+                                  type="button"
+                                  onClick={() => deleteFromCart(cartKey)}
+                                  className="p-1.5 text-gray-300 hover:text-red-500 hover:bg-red-50 rounded-xl transition-all shrink-0"
+                                  title="Удалить из корзины"
+                                >
+                                  <Trash2 className="w-4 h-4" />
+                                </button>
                               </div>
 
-                              <div className="space-y-2">
-                                {reqProds.map((reqP: any) => {
-                                  const neededQty = (reqP.requiredQty || 1) * item.qty;
-                                  const currentInCart = getQtyInCartForProduct(reqP.id);
-                                  const isFulfilled = currentInCart >= neededQty;
-                                  const reqPrice = getProductRetailPrice(reqP, null, new Set());
+                              <div className="flex items-center justify-between gap-2 mt-3 flex-wrap">
+                                <div className="flex flex-col">
+                                  <span className="text-base sm:text-lg font-black text-gray-900 leading-none">
+                                    {(unitPrice * item.qty).toLocaleString()} ₽
+                                  </span>
+                                  <span className="text-[10px] text-gray-400 font-bold mt-1">
+                                    {unitPrice.toLocaleString()} ₽ за ед.
+                                  </span>
+                                </div>
 
-                                  return (
-                                    <div
-                                      key={reqP.id}
-                                      className={`p-2.5 rounded-2xl border transition-all flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 ${
-                                        isFulfilled
-                                          ? "bg-emerald-50/40 border-emerald-200/80 text-emerald-950"
-                                          : "bg-amber-50/70 border-amber-300 shadow-2xs text-gray-900"
-                                      }`}
-                                    >
-                                      <div className="flex items-center gap-2.5 min-w-0">
-                                        <div className={`w-9 h-9 rounded-xl overflow-hidden shrink-0 border flex items-center justify-center font-bold text-xs ${
-                                          isFulfilled ? "bg-emerald-100 border-emerald-200 text-emerald-700" : "bg-amber-100 border-amber-200 text-amber-800"
-                                        }`}>
-                                          {(reqP.images?.[0] || reqP.image) ? (
-                                            <img src={reqP.images?.[0] || reqP.image} alt={reqP.name} className="w-full h-full object-cover" />
-                                          ) : (
-                                            isFulfilled ? <Check className="w-4 h-4" /> : <Plus className="w-4 h-4" />
+                                <div className="flex items-center bg-white rounded-xl p-1 border border-gray-200 shadow-sm">
+                                  <button
+                                    type="button"
+                                    onClick={() => removeFromCart(product.id, item.variationId)}
+                                    className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-all"
+                                  >
+                                    <Minus className="w-3.5 h-3.5" />
+                                  </button>
+                                  <span className="px-2.5 sm:px-3 font-black text-sm text-gray-900">{item.qty}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => addToCart(product, item.variationId)}
+                                    className="p-1.5 text-gray-500 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-all"
+                                  >
+                                    <Plus className="w-3.5 h-3.5" />
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+
+                          {/* Standalone cart item analog selector */}
+                          {selfAnalogs.length > 0 && (
+                            <div className="pt-2.5 border-t border-gray-100 space-y-2">
+                              <button
+                                type="button"
+                                onClick={() => setExpandedAnalogKey(isSelfAnalogOpen ? null : selfAnalogToggleKey)}
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[11px] font-bold transition-colors"
+                              >
+                                <ArrowLeftRight className="w-3.5 h-3.5 text-amber-600" />
+                                <span>{isSelfAnalogOpen ? "Скрыть аналоги" : `Заменить на аналог (${selfAnalogs.length})`}</span>
+                              </button>
+                              {isSelfAnalogOpen && (
+                                <div className="space-y-1.5 bg-white p-2.5 rounded-2xl border border-amber-200/80 shadow-sm">
+                                  {selfAnalogs.map((analog: any) => {
+                                    const analogPrice = getProductRetailPrice(analog, null, new Set());
+                                    const diff = analogPrice - unitPrice;
+                                    return (
+                                      <button
+                                        key={analog.id}
+                                        type="button"
+                                        onClick={() => replaceCartItemWithAnalog(cartKey, analog)}
+                                        className="w-full text-left flex items-center justify-between gap-2 p-2 rounded-xl border border-gray-100 hover:border-amber-300 hover:bg-amber-50/50 transition-all"
+                                      >
+                                        <div className="flex items-center gap-2 min-w-0">
+                                          <div className="w-8 h-8 rounded-lg bg-gray-50 border border-gray-200 overflow-hidden shrink-0 flex items-center justify-center">
+                                            {(analog.images?.[0] || analog.image) ? (
+                                              <img src={analog.images?.[0] || analog.image} alt={analog.name} className="w-full h-full object-cover" />
+                                            ) : (
+                                              <ImageIcon className="w-3.5 h-3.5 text-gray-300" />
+                                            )}
+                                          </div>
+                                          <div className="min-w-0">
+                                            <div className="text-[11px] font-bold text-gray-900 leading-tight break-words">{analog.name}</div>
+                                            <div className="text-[10px] font-bold text-gray-500">
+                                              {analogPrice.toLocaleString()} ₽{" "}
+                                              <span className={diff > 0 ? "text-amber-700" : diff < 0 ? "text-emerald-700" : "text-gray-400"}>
+                                                ({diff > 0 ? `+${diff.toLocaleString()} ₽` : diff < 0 ? `${diff.toLocaleString()} ₽` : "та же цена"})
+                                              </span>
+                                            </div>
+                                          </div>
+                                        </div>
+                                        <span className="shrink-0 text-[10px] font-black text-blue-600 bg-blue-50 px-2 py-1 rounded-lg">
+                                          Выбрать
+                                        </span>
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
+
+                          {/* Standard equipment (included in price) with real names & 1-click analog switching */}
+                          {(() => {
+                            const overrides = item.equipmentOverrides || {};
+                            const stdEquip = (product.moduleStandardEquipment || []).map((se: any) => {
+                              const origId = String(se?.id || "");
+                              const origProd = findProductById(origId);
+                              const overrideId = overrides[origId];
+                              const activeProd = overrideId ? (findProductById(overrideId) || origProd) : origProd;
+                              const isReplaced = Boolean(overrideId && String(overrideId) !== origId && activeProd);
+                              const fallbackName = se.name || se.title || se.productName || origProd?.name || "Комплектующее";
+                              const displayName = activeProd?.name || fallbackName;
+                              const unit = activeProd?.unit || se.unit || origProd?.unit || "шт.";
+                              const analogs = getProductAnalogs(origProd);
+                              const origPrice = getSimpleProductRetailPrice(origProd);
+                              const activePrice = getSimpleProductRetailPrice(activeProd);
+                              const unitDelta = isReplaced ? activePrice - origPrice : 0;
+                              return {
+                                origId,
+                                activeId: activeProd?.id ? String(activeProd.id) : origId,
+                                name: displayName,
+                                origName: origProd?.name || fallbackName,
+                                qty: Number(se.qty) || 1,
+                                unit,
+                                image: activeProd?.images?.[0] || activeProd?.image || "",
+                                origImage: origProd?.images?.[0] || origProd?.image || "",
+                                origProd,
+                                analogs,
+                                origPrice,
+                                isReplaced,
+                                unitDelta,
+                              };
+                            });
+
+                            if (stdEquip.length === 0) return null;
+
+                            return (
+                              <div className="pt-3 border-t border-gray-100 space-y-2">
+                                <div className="flex items-center gap-1.5 text-[11px] font-bold text-emerald-800 bg-emerald-50/80 px-2.5 py-1 rounded-lg border border-emerald-100/80 w-fit">
+                                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                  <span>Входит в стандартную комплектацию:</span>
+                                </div>
+                                <div className="space-y-2">
+                                  {stdEquip.map((st: any, idx: number) => {
+                                    const eqTotalQty = st.qty * item.qty;
+                                    const totalDeltaForLine = st.unitDelta * eqTotalQty;
+                                    const toggleKey = `${cartKey}::std::${st.origId || idx}`;
+                                    const isPickerOpen = expandedAnalogKey === toggleKey;
+                                    const hasAnalogs = st.analogs.length > 0;
+
+                                    return (
+                                      <div
+                                        key={`${st.origId}_${idx}`}
+                                        className={`bg-white rounded-2xl border p-2.5 transition-all ${
+                                          st.isReplaced
+                                            ? "border-amber-300 bg-amber-50/20"
+                                            : "border-gray-200"
+                                        }`}
+                                      >
+                                        <div className="flex items-start justify-between gap-2">
+                                          <div className="flex items-start gap-2 min-w-0">
+                                            {st.image ? (
+                                              <img
+                                                src={st.image}
+                                                alt={st.name}
+                                                referrerPolicy="no-referrer"
+                                                className="w-8 h-8 rounded-lg object-cover border border-gray-200 shrink-0 mt-0.5"
+                                              />
+                                            ) : (
+                                              <div className="w-6 h-6 rounded-lg bg-emerald-50 border border-emerald-100 flex items-center justify-center shrink-0 mt-0.5">
+                                                <Check className="w-3.5 h-3.5 text-emerald-600" />
+                                              </div>
+                                            )}
+                                            <div className="min-w-0">
+                                              <div className="text-[11px] sm:text-xs font-bold text-gray-900 leading-snug break-words">
+                                                {st.name}
+                                              </div>
+                                              <div className="flex flex-wrap items-center gap-1.5 mt-1">
+                                                <span className="font-black text-[10px] text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-100">
+                                                  {eqTotalQty} {st.unit}
+                                                </span>
+                                                {st.isReplaced && (
+                                                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">
+                                                    Аналог{" "}
+                                                    {totalDeltaForLine > 0
+                                                      ? `+${totalDeltaForLine.toLocaleString()} ₽`
+                                                      : totalDeltaForLine < 0
+                                                      ? `${totalDeltaForLine.toLocaleString()} ₽`
+                                                      : "без доплаты"}
+                                                  </span>
+                                                )}
+                                              </div>
+                                            </div>
+                                          </div>
+
+                                          {hasAnalogs && (
+                                            <button
+                                              type="button"
+                                              onClick={() => setExpandedAnalogKey(isPickerOpen ? null : toggleKey)}
+                                              className="shrink-0 inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-50 hover:bg-amber-100 text-amber-800 border border-amber-200 text-[10px] font-black transition-colors"
+                                            >
+                                              <ArrowLeftRight className="w-3 h-3 text-amber-600" />
+                                              <span>{isPickerOpen ? "Закрыть" : "Заменить"}</span>
+                                            </button>
                                           )}
                                         </div>
 
-                                        <div className="min-w-0">
-                                          <div className="flex items-center gap-1.5 flex-wrap">
-                                            <span className="text-xs font-extrabold text-gray-900 leading-tight">{reqP.name}</span>
-                                            <span className="text-[10px] text-gray-500 font-bold">
-                                              {reqPrice > 0 ? `${reqPrice.toLocaleString()} ₽/шт` : 'Бесплатно'}
-                                            </span>
-                                          </div>
-                                          <div className="text-[11px] font-bold mt-0.5">
-                                            {isFulfilled ? (
-                                              <span className="text-emerald-700 flex items-center gap-1">
-                                                <Check className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
-                                                Добавлено: {currentInCart} из {neededQty} {reqP.unit || "шт."}
-                                              </span>
-                                            ) : (
-                                              <span className="text-amber-900">
-                                                Выберите {neededQty} {reqP.unit || "шт."} <span className="text-amber-700 font-medium">(в корзине: {currentInCart} шт.)</span>
-                                              </span>
-                                            )}
-                                          </div>
-                                        </div>
-                                      </div>
+                                        {isPickerOpen && hasAnalogs && (
+                                          <div className="mt-2.5 pt-2.5 border-t border-gray-100 space-y-1.5">
+                                            <div className="text-[10px] font-black uppercase tracking-wider text-gray-400 px-1">
+                                              Выберите вариант комплектации:
+                                            </div>
 
-                                      <div className="shrink-0 flex items-center gap-2 self-end sm:self-auto">
-                                        {!isFulfilled ? (
-                                          <button
-                                            type="button"
-                                            onClick={() => addRequiredToCart(reqP, neededQty - currentInCart)}
-                                            className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-black text-xs rounded-xl transition-all flex items-center gap-1.5 shadow-sm"
-                                          >
-                                            <Plus className="w-3.5 h-3.5" />
-                                            <span>Добавить ({neededQty - currentInCart} шт.)</span>
-                                          </button>
-                                        ) : (
-                                          <div className="flex items-center gap-1 text-[10px] font-black text-emerald-700 bg-emerald-100/90 px-2.5 py-1 rounded-lg border border-emerald-200/60">
-                                            <Check className="w-3 h-3" /> Комплект собран
+                                            {/* Original standard item */}
+                                            <button
+                                              type="button"
+                                              onClick={() => setEquipmentOverride(cartKey, st.origId, null)}
+                                              className={`w-full text-left flex items-center justify-between gap-2 p-2 rounded-xl border transition-all ${
+                                                !st.isReplaced
+                                                  ? "border-emerald-300 bg-emerald-50/70"
+                                                  : "border-gray-100 bg-gray-50/50 hover:border-gray-300"
+                                              }`}
+                                            >
+                                              <div className="flex items-center gap-2 min-w-0">
+                                                {st.origImage ? (
+                                                  <img src={st.origImage} alt={st.origName} className="w-7 h-7 rounded-lg object-cover border border-gray-200 shrink-0" />
+                                                ) : (
+                                                  <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                                )}
+                                                <div className="min-w-0">
+                                                  <div className="text-[11px] font-bold text-gray-900 leading-tight break-words">
+                                                    {st.origName}
+                                                  </div>
+                                                  <div className="text-[10px] font-semibold text-emerald-700">Стандарт (включено в цену)</div>
+                                                </div>
+                                              </div>
+                                              {!st.isReplaced && (
+                                                <span className="shrink-0 text-[10px] font-black text-emerald-700 bg-emerald-100 px-2 py-0.5 rounded-md">
+                                                  Выбрано
+                                                </span>
+                                              )}
+                                            </button>
+
+                                            {/* Analog options */}
+                                            {st.analogs.map((analog: any) => {
+                                              const isSelected = String(analog.id) === st.activeId;
+                                              const analogPrice = getSimpleProductRetailPrice(analog);
+                                              const deltaPerUnit = analogPrice - st.origPrice;
+                                              const deltaTotal = deltaPerUnit * eqTotalQty;
+                                              return (
+                                                <button
+                                                  key={analog.id}
+                                                  type="button"
+                                                  onClick={() => setEquipmentOverride(cartKey, st.origId, String(analog.id))}
+                                                  className={`w-full text-left flex items-center justify-between gap-2 p-2 rounded-xl border transition-all ${
+                                                    isSelected
+                                                      ? "border-amber-400 bg-amber-50/80"
+                                                      : "border-gray-100 bg-white hover:border-amber-300 hover:bg-amber-50/40"
+                                                  }`}
+                                                >
+                                                  <div className="flex items-center gap-2 min-w-0">
+                                                    {(analog.images?.[0] || analog.image) ? (
+                                                      <img src={analog.images?.[0] || analog.image} alt={analog.name} className="w-7 h-7 rounded-lg object-cover border border-gray-200 shrink-0" />
+                                                    ) : (
+                                                      <ArrowLeftRight className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                                                    )}
+                                                    <div className="min-w-0">
+                                                      <div className="text-[11px] font-bold text-gray-900 leading-tight break-words">
+                                                        {analog.name}
+                                                      </div>
+                                                      <div className={`text-[10px] font-bold ${deltaTotal > 0 ? "text-amber-700" : deltaTotal < 0 ? "text-emerald-700" : "text-gray-500"}`}>
+                                                        {deltaTotal > 0
+                                                          ? `+${deltaTotal.toLocaleString()} ₽ за ${eqTotalQty} ${st.unit}`
+                                                          : deltaTotal < 0
+                                                          ? `${deltaTotal.toLocaleString()} ₽ за ${eqTotalQty} ${st.unit}`
+                                                          : "Без доплаты"}
+                                                      </div>
+                                                    </div>
+                                                  </div>
+                                                  <span className={`shrink-0 text-[10px] font-black px-2 py-0.5 rounded-md ${
+                                                    isSelected ? "bg-amber-200 text-amber-900" : "bg-blue-50 text-blue-600"
+                                                  }`}>
+                                                    {isSelected ? "Выбрано" : "Выбрать"}
+                                                  </span>
+                                                </button>
+                                              );
+                                            })}
                                           </div>
                                         )}
                                       </div>
-                                    </div>
-                                  );
-                                })}
+                                    );
+                                  })}
+                                </div>
                               </div>
-                            </div>
-                          );
-                        })()}
-                      </div>
-                    );
-                  })
-                )}
-              </div>
-            </div>
+                            );
+                          })()}
 
-            {/* Right: Checkout Sidebar */}
-            {Object.keys(cart).length > 0 && (
-              <div className="flex-1 bg-gray-50 border-l border-gray-100 flex flex-col min-h-0">
-                <div className="p-8 border-b border-gray-200/50 bg-white/50 backdrop-blur">
-                  <h3 className="font-black text-gray-900 text-lg uppercase tracking-tight mb-6">Оформление заказа</h3>
-                  
-                  <div className="space-y-4">
-                    <div className="flex justify-between items-center group">
-                      <span className="text-sm font-bold text-gray-400 group-hover:text-gray-600 transition-colors">Сумма заказа:</span>
-                      <span className="text-2xl font-black text-gray-900 tracking-tighter">{totalCartPrice.toLocaleString()} ₽</span>
-                    </div>
-                    <div className="p-4 bg-blue-50 rounded-2xl border border-blue-100/50">
-                      <p className="text-[10px] leading-relaxed text-blue-700 font-medium">
-                        * Менеджер свяжется с вами для уточнения деталей проекта, согласования материалов и расчета стоимости доставки.
-                      </p>
+                          {/* Completing Hardware / Required Companions Verification */}
+                          {(() => {
+                            const reqProds = (product.requiredProducts || []).map((rp: any) => {
+                              const found = findProductById(rp.id);
+                              return found ? { ...found, requiredQty: rp.qty } : null;
+                            }).filter(Boolean);
+
+                            if (reqProds.length === 0) return null;
+
+                            return (
+                              <div className="pt-3 border-t border-gray-100 space-y-2.5">
+                                <div className="flex items-center justify-between gap-2 flex-wrap">
+                                  <div className="flex items-center gap-1.5 text-[11px] font-black text-amber-900 uppercase tracking-tight">
+                                    <Sparkles className="w-3.5 h-3.5 text-amber-500 fill-amber-500 shrink-0" />
+                                    <span>Комплектуемая фурнитура:</span>
+                                  </div>
+                                  <span className="text-[10px] font-extrabold text-amber-800 bg-amber-100/90 px-2 py-0.5 rounded-md">
+                                    Сопутка
+                                  </span>
+                                </div>
+
+                                <div className="space-y-2">
+                                  {reqProds.map((reqP: any) => {
+                                    const neededQty = (reqP.requiredQty || 1) * item.qty;
+                                    const currentInCart = getQtyInCartForProduct(reqP.id);
+                                    const reqAnalogs = getProductAnalogs(reqP);
+                                    const analogInCartQty = reqAnalogs.reduce((sum: number, a: any) => sum + getQtyInCartForProduct(a.id), 0);
+                                    const isFulfilled = currentInCart + analogInCartQty >= neededQty;
+                                    const reqPrice = getProductRetailPrice(reqP, null, new Set());
+                                    const reqToggleKey = `${cartKey}::req::${reqP.id}`;
+                                    const isReqAnalogOpen = expandedAnalogKey === reqToggleKey;
+
+                                    return (
+                                      <div
+                                        key={reqP.id}
+                                        className={`p-2.5 rounded-2xl border transition-all space-y-2 ${
+                                          isFulfilled
+                                            ? "bg-emerald-50/40 border-emerald-200/80 text-emerald-950"
+                                            : "bg-amber-50/70 border-amber-300 shadow-2xs text-gray-900"
+                                        }`}
+                                      >
+                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                                          <div className="flex items-center gap-2.5 min-w-0">
+                                            <div className={`w-9 h-9 rounded-xl overflow-hidden shrink-0 border flex items-center justify-center font-bold text-xs ${
+                                              isFulfilled ? "bg-emerald-100 border-emerald-200 text-emerald-700" : "bg-amber-100 border-amber-200 text-amber-800"
+                                            }`}>
+                                              {(reqP.images?.[0] || reqP.image) ? (
+                                                <img src={reqP.images?.[0] || reqP.image} alt={reqP.name} className="w-full h-full object-cover" />
+                                              ) : (
+                                                isFulfilled ? <Check className="w-4 h-4" /> : <Plus className="w-4 h-4" />
+                                              )}
+                                            </div>
+
+                                            <div className="min-w-0">
+                                              <div className="flex items-center gap-1.5 flex-wrap">
+                                                <span className="text-xs font-extrabold text-gray-900 leading-tight break-words">{reqP.name}</span>
+                                                <span className="text-[10px] text-gray-500 font-bold">
+                                                  {reqPrice > 0 ? `${reqPrice.toLocaleString()} ₽/шт` : 'Бесплатно'}
+                                                </span>
+                                              </div>
+                                              <div className="text-[11px] font-bold mt-0.5">
+                                                {isFulfilled ? (
+                                                  <span className="text-emerald-700 flex items-center gap-1">
+                                                    <Check className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                                                    Добавлено: {currentInCart + analogInCartQty} из {neededQty} {reqP.unit || "шт."}
+                                                  </span>
+                                                ) : (
+                                                  <span className="text-amber-900">
+                                                    Нужно {neededQty} {reqP.unit || "шт."} <span className="text-amber-700 font-medium">(в корзине: {currentInCart + analogInCartQty})</span>
+                                                  </span>
+                                                )}
+                                              </div>
+                                            </div>
+                                          </div>
+
+                                          <div className="shrink-0 flex items-center gap-1.5 self-end sm:self-auto flex-wrap">
+                                            {reqAnalogs.length > 0 && (
+                                              <button
+                                                type="button"
+                                                onClick={() => setExpandedAnalogKey(isReqAnalogOpen ? null : reqToggleKey)}
+                                                className="px-2 py-1.5 bg-white hover:bg-amber-100 border border-amber-200 text-amber-800 font-black text-[10px] rounded-xl transition-all flex items-center gap-1"
+                                              >
+                                                <ArrowLeftRight className="w-3 h-3" />
+                                                <span>Аналоги</span>
+                                              </button>
+                                            )}
+                                            {!isFulfilled ? (
+                                              <button
+                                                type="button"
+                                                onClick={() => addRequiredToCart(reqP, neededQty - (currentInCart + analogInCartQty))}
+                                                className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 active:scale-95 text-white font-black text-xs rounded-xl transition-all flex items-center gap-1 shadow-sm"
+                                              >
+                                                <Plus className="w-3.5 h-3.5" />
+                                                <span>Добавить ({neededQty - (currentInCart + analogInCartQty)})</span>
+                                              </button>
+                                            ) : (
+                                              <div className="flex items-center gap-1 text-[10px] font-black text-emerald-700 bg-emerald-100/90 px-2.5 py-1 rounded-lg border border-emerald-200/60">
+                                                <Check className="w-3 h-3" /> OK
+                                              </div>
+                                            )}
+                                          </div>
+                                        </div>
+
+                                        {isReqAnalogOpen && reqAnalogs.length > 0 && (
+                                          <div className="pt-2 border-t border-amber-200/60 space-y-1.5">
+                                            {reqAnalogs.map((analog: any) => {
+                                              const aPrice = getProductRetailPrice(analog, null, new Set());
+                                              const aDiff = aPrice - reqPrice;
+                                              const missing = Math.max(1, neededQty - (currentInCart + analogInCartQty));
+                                              return (
+                                                <div key={analog.id} className="flex items-center justify-between gap-2 p-2 bg-white rounded-xl border border-gray-100">
+                                                  <div className="min-w-0">
+                                                    <div className="text-[11px] font-bold text-gray-900 break-words">{analog.name}</div>
+                                                    <div className="text-[10px] font-bold text-gray-500">
+                                                      {aPrice.toLocaleString()} ₽{" "}
+                                                      <span className={aDiff > 0 ? "text-amber-700" : aDiff < 0 ? "text-emerald-700" : ""}>
+                                                        ({aDiff > 0 ? `+${aDiff.toLocaleString()} ₽` : aDiff < 0 ? `${aDiff.toLocaleString()} ₽` : "та же цена"})
+                                                      </span>
+                                                    </div>
+                                                  </div>
+                                                  <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                      addRequiredToCart(analog, missing);
+                                                      setExpandedAnalogKey(null);
+                                                    }}
+                                                    className="shrink-0 px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white text-[10px] font-black rounded-lg"
+                                                  >
+                                                    Добавить аналог
+                                                  </button>
+                                                </div>
+                                              );
+                                            })}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              </div>
+                            );
+                          })()}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </div>
+
+              {/* Right (Desktop) / Below Items (Mobile): Checkout Form */}
+              {Object.keys(cart).length > 0 && (
+                <div className="md:flex-1 bg-gray-50 border-t md:border-t-0 md:border-l border-gray-200/70 flex flex-col min-h-0">
+                  <div className="p-4 sm:p-6 md:p-7 border-b border-gray-200/50 bg-white/70">
+                    <h3 className="font-black text-gray-900 text-base sm:text-lg uppercase tracking-tight mb-3 sm:mb-5">
+                      Оформление заказа
+                    </h3>
+
+                    <div className="space-y-3">
+                      <div className="flex justify-between items-center">
+                        <span className="text-sm font-bold text-gray-500">Сумма заказа:</span>
+                        <span className="text-xl sm:text-2xl font-black text-gray-900 tracking-tighter">
+                          {totalCartPrice.toLocaleString()} ₽
+                        </span>
+                      </div>
+                      <div className="p-3 sm:p-3.5 bg-blue-50 rounded-2xl border border-blue-100/70">
+                        <p className="text-[11px] leading-relaxed text-blue-700 font-medium">
+                          * Менеджер свяжется с вами для уточнения деталей проекта, согласования материалов и расчета стоимости доставки.
+                        </p>
+                      </div>
                     </div>
                   </div>
+
+                  <div className="md:flex-1 md:overflow-y-auto p-4 sm:p-6 md:p-7 pb-6">
+                    <form id="storefront-checkout-form" onSubmit={handleCheckoutSubmit} className="space-y-4 sm:space-y-5">
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] font-black uppercase text-gray-500 tracking-widest ml-1">Ваше Имя *</label>
+                        <input
+                          type="text"
+                          required
+                          value={customerName}
+                          onChange={(e) => setCustomerName(e.target.value)}
+                          placeholder="Как к вам обращаться?"
+                          className="w-full px-4 py-3.5 bg-white border border-gray-200 rounded-2xl text-base md:text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all shadow-sm"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] font-black uppercase text-gray-500 tracking-widest ml-1">Контактный телефон *</label>
+                        <input
+                          type="tel"
+                          required
+                          value={customerPhone}
+                          onChange={(e) => setCustomerPhone(e.target.value)}
+                          placeholder="+7 (___) ___-__-__"
+                          className="w-full px-4 py-3.5 bg-white border border-gray-200 rounded-2xl text-base md:text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all shadow-sm"
+                        />
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <label className="block text-[11px] font-black uppercase text-gray-500 tracking-widest ml-1">Комментарий</label>
+                        <textarea
+                          rows={2}
+                          value={customerComment}
+                          onChange={(e) => setCustomerComment(e.target.value)}
+                          placeholder="Пожелания или особенности заказа..."
+                          className="w-full px-4 py-3 bg-white border border-gray-200 rounded-2xl text-base md:text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all shadow-sm resize-none"
+                        />
+                      </div>
+
+                      {/* Desktop Submit Button */}
+                      <button
+                        type="submit"
+                        disabled={submittingOrder}
+                        className="hidden md:flex w-full py-4.5 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-[20px] shadow-xl shadow-blue-500/30 transition-all items-center justify-center gap-3 text-sm active:scale-95 disabled:opacity-50 group mt-2 uppercase tracking-widest"
+                      >
+                        {submittingOrder ? (
+                          <>
+                            <Loader2 className="w-5 h-5 animate-spin" />
+                            Обработка...
+                          </>
+                        ) : (
+                          <>
+                            Отправить заявку
+                            <ChevronRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
+                          </>
+                        )}
+                      </button>
+                      <p className="text-[10px] text-center text-gray-400 font-medium px-2">
+                        Нажимая «Отправить заявку», вы соглашаетесь с обработкой персональных данных
+                      </p>
+                    </form>
+                  </div>
                 </div>
+              )}
+            </div>
 
-                <div className="flex-1 overflow-y-auto p-8">
-                  <form onSubmit={handleCheckoutSubmit} className="space-y-6">
-                    <div className="space-y-2">
-                      <label className="block text-[11px] font-black uppercase text-gray-500 tracking-widest ml-1">Ваше Имя *</label>
-                      <input
-                        type="text"
-                        required
-                        value={customerName}
-                        onChange={(e) => setCustomerName(e.target.value)}
-                        placeholder="Как к вам обращаться?"
-                        className="w-full px-5 py-4 bg-white border border-gray-200 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all shadow-sm"
-                      />
-                    </div>
-
-                    <div className="space-y-2">
-                      <label className="block text-[11px] font-black uppercase text-gray-500 tracking-widest ml-1">Контактный телефон *</label>
-                      <input
-                        type="tel"
-                        required
-                        value={customerPhone}
-                        onChange={(e) => setCustomerPhone(e.target.value)}
-                        placeholder="+7 (___) ___-__-__"
-                        className="w-full px-5 py-4 bg-white border border-gray-200 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all shadow-sm"
-                      />
-                    </div>
-
-                    <div className="space-y-2">
-                      <label className="block text-[11px] font-black uppercase text-gray-500 tracking-widest ml-1">Комментарий</label>
-                      <textarea
-                        rows={3}
-                        value={customerComment}
-                        onChange={(e) => setCustomerComment(e.target.value)}
-                        placeholder="Напишите здесь свои пожелания или особенности заказа..."
-                        className="w-full px-5 py-4 bg-white border border-gray-200 rounded-2xl text-sm focus:ring-2 focus:ring-blue-500 focus:border-transparent outline-none transition-all shadow-sm resize-none"
-                      />
-                    </div>
-
-                    <button
-                      type="submit"
-                      disabled={submittingOrder}
-                      className="w-full py-5 bg-blue-600 hover:bg-blue-700 text-white font-black rounded-[20px] shadow-xl shadow-blue-500/30 transition-all flex items-center justify-center gap-3 text-sm active:scale-95 disabled:opacity-50 group mt-4 uppercase tracking-widest"
-                    >
-                      {submittingOrder ? (
-                        <>
-                          <Loader2 className="w-5 h-5 animate-spin" />
-                          Обработка...
-                        </>
-                      ) : (
-                        <>
-                          Отправить заявку
-                          <ChevronRight className="w-5 h-5 group-hover:translate-x-1 transition-transform" />
-                        </>
-                      )}
-                    </button>
-                    <p className="text-[10px] text-center text-gray-400 font-medium px-4">
-                      Нажимая кнопку, вы соглашаетесь с условиями обработки персональных данных
-                    </p>
-                  </form>
+            {/* Mobile Sticky Bottom Checkout Bar (Always visible above Safari chrome) */}
+            {Object.keys(cart).length > 0 && (
+              <div className="md:hidden shrink-0 bg-white border-t border-gray-200 px-4 pt-3 pb-[max(0.875rem,env(safe-area-inset-bottom))] shadow-[0_-8px_24px_-8px_rgba(15,23,42,0.12)] flex items-center gap-3">
+                <div className="flex flex-col shrink-0">
+                  <span className="text-[10px] font-bold uppercase text-gray-400 leading-none">Итого</span>
+                  <span className="text-lg font-black text-gray-900 leading-tight mt-0.5">
+                    {totalCartPrice.toLocaleString()} ₽
+                  </span>
                 </div>
+                <button
+                  type="submit"
+                  form="storefront-checkout-form"
+                  disabled={submittingOrder}
+                  className="flex-1 py-3.5 px-4 bg-blue-600 hover:bg-blue-700 active:scale-[0.98] text-white font-black rounded-2xl shadow-lg shadow-blue-500/25 flex items-center justify-center gap-2 text-xs sm:text-sm uppercase tracking-wider disabled:opacity-50"
+                >
+                  {submittingOrder ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Отправка...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>Отправить заявку</span>
+                      <ChevronRight className="w-4 h-4 shrink-0" />
+                    </>
+                  )}
+                </button>
               </div>
             )}
           </div>
@@ -1666,7 +2561,7 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
                           <div className="space-y-2">
                             {reqList.map((rp: any, idx: number) => {
                               const rpId = typeof rp === "object" ? rp.id : rp;
-                              const cp = products.find((item: any) => String(item.id) === String(rpId));
+                              const cp = findProductById(rpId);
                               if (!cp) return null;
 
                               // Exclude edge banding / кромочные материалы from companion products display

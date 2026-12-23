@@ -704,7 +704,7 @@ export const KitchenSketchesModal: React.FC<KitchenSketchesModalProps> = ({
                                 const mm100InSvg = (100 / (modH || 720)) * h;
                                 const topHingeY = y + Math.max(16, mm100InSvg);
                                 const botHingeY = y + h - Math.max(16, mm100InSvg);
-                                const hingeXPos = blindOnRight ? doorX + 16 : doorX + facadeW - 16;
+                                const hingeXPos = blindOnRight ? doorX + facadeW - 16 : doorX + 16;
 
                                 return (
                                   <>
@@ -717,9 +717,9 @@ export const KitchenSketchesModal: React.FC<KitchenSketchesModalProps> = ({
                                     <circle cx={hingeXPos} cy={topHingeY} r="10" fill="#0284c7" stroke="#0369a1" strokeWidth="2.5" />
                                     <circle cx={hingeXPos} cy={botHingeY} r="10" fill="#0284c7" stroke="#0369a1" strokeWidth="2.5" />
                                     <line
-                                      x1={blindOnRight ? doorX + facadeW - 20 : doorX + 20}
+                                      x1={blindOnRight ? doorX + 20 : doorX + facadeW - 20}
                                       y1={y + h / 2 - 30}
-                                      x2={blindOnRight ? doorX + facadeW - 20 : doorX + 20}
+                                      x2={blindOnRight ? doorX + 20 : doorX + facadeW - 20}
                                       y2={y + h / 2 + 30}
                                       stroke="#1e293b"
                                       strokeWidth="6"
