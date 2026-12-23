@@ -7,6 +7,7 @@ import {
   calculateFurnitureWithTiers,
   buildDraftProjectFromEstimate,
   buildThreeTierVariantProjects,
+  normalizeKitchenLayoutType,
   stripMarkdownForVk,
   extractRussianPhone,
   type CompanyPricingContext,
@@ -934,6 +935,9 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
 
   // --- Bot-Sent Message Registry (for message_reply human/robot takeover detection) ---
   const recentBotSentMessageIds = new Set<string>();
+  // Pre-send lock (`${groupId}_${peerId}` -> timestamp ms) to avoid race condition where VK fires
+  // `message_reply` before `messages.send` returns and records the message ID.
+  const botSendingTimestamps = new Map<string, number>();
 
   async function recordBotSentMessage(
     companyId: string,
@@ -1005,6 +1009,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     const chunks = splitLongVkMessage(text);
     const messageIds: string[] = [];
 
+    const lockKey = `${vkGroupId}_${peerId}`;
     for (const chunk of chunks) {
       const randomId = crypto.randomInt(1, 2147483647);
       const payload: Record<string, string | number> = {
@@ -1017,10 +1022,20 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         payload.peer_id = String(peerId);
       }
 
+      // Set 10-second pre-send lock BEFORE calling VK API so fast `message_reply` callbacks never self-pause the bot
+      botSendingTimestamps.set(lockKey, Date.now());
+      if (botSendingTimestamps.size > 2000) {
+        const cutoff = Date.now() - 60_000;
+        for (const [k, ts] of botSendingTimestamps.entries()) {
+          if (ts < cutoff) botSendingTimestamps.delete(k);
+        }
+      }
+
       const res = await callVkApi("messages.send", accessToken, payload);
       if (!res.ok) {
         return { ok: false, messageIds, errorCode: res.errorCode, error: res.error };
       }
+      botSendingTimestamps.set(lockKey, Date.now());
       const msgId = String(res.response ?? "");
       if (msgId && msgId !== "0") {
         messageIds.push(msgId);
@@ -1484,8 +1499,28 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     };
   }
 
-  // --- Strictly load a single tenant's pricing context by companyId ---
-  async function loadCompanyPricingContext(companyId: string): Promise<{ ctx: CompanyPricingContext; compData: any }> {
+  // --- Strictly load a single tenant's pricing context by companyId (with linked manufacturer fallback) ---
+  function mergeNonZeroPriceMap(fallbackMap: any, ownMap: any): Record<string, number> {
+    const out: Record<string, number> = {};
+    if (fallbackMap && typeof fallbackMap === "object") {
+      for (const [k, v] of Object.entries(fallbackMap)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0) out[k] = n;
+      }
+    }
+    if (ownMap && typeof ownMap === "object") {
+      for (const [k, v] of Object.entries(ownMap)) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0) out[k] = n;
+        else if (!(k in out) && Number.isFinite(n)) out[k] = n;
+      }
+    }
+    return out;
+  }
+
+  async function loadCompanyPricingContext(
+    companyId: string,
+  ): Promise<{ ctx: CompanyPricingContext; compData: any; manufacturerId?: string }> {
     const [compData, generalDoc, prodDoc, pricesDoc] = await Promise.all([
       readDocJson(`companies/${companyId}`),
       readDocJson(`companies/${companyId}/settings/general`),
@@ -1493,16 +1528,57 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       readDocJson(`companies/${companyId}/settings/prices`),
     ]);
 
+    const manufacturerId = String(compData?.manufacturerId || prodDoc?.productionId || "").trim();
+    let mfgProdDoc: any = null;
+    let mfgPricesDoc: any = null;
+    if (manufacturerId && manufacturerId !== companyId) {
+      [mfgProdDoc, mfgPricesDoc] = await Promise.all([
+        readDocJson(`companies/${manufacturerId}/settings/production`),
+        readDocJson(`companies/${manufacturerId}/settings/prices`),
+      ]);
+    }
+
+    const mergedProduction: any = {
+      ...(mfgProdDoc && typeof mfgProdDoc === "object" ? mfgProdDoc : {}),
+      ...(prodDoc && typeof prodDoc === "object" ? prodDoc : {}),
+    };
+    if (
+      (!Array.isArray(prodDoc?.ldspBrands) || prodDoc.ldspBrands.length === 0) &&
+      Array.isArray(mfgProdDoc?.ldspBrands) &&
+      mfgProdDoc.ldspBrands.length > 0
+    ) {
+      mergedProduction.ldspBrands = mfgProdDoc.ldspBrands;
+    }
+    if (
+      (!prodDoc?.facadeSettings || Object.keys(prodDoc.facadeSettings).length === 0) &&
+      mfgProdDoc?.facadeSettings
+    ) {
+      mergedProduction.facadeSettings = mfgProdDoc.facadeSettings;
+    }
+    if (
+      (!prodDoc?.enamelSettings || Object.keys(prodDoc.enamelSettings).length === 0) &&
+      mfgProdDoc?.enamelSettings
+    ) {
+      mergedProduction.enamelSettings = mfgProdDoc.enamelSettings;
+    }
+    if (
+      (!Array.isArray(prodDoc?.extraFacadeTypes) || prodDoc.extraFacadeTypes.length === 0) &&
+      Array.isArray(mfgProdDoc?.extraFacadeTypes) &&
+      mfgProdDoc.extraFacadeTypes.length > 0
+    ) {
+      mergedProduction.extraFacadeTypes = mfgProdDoc.extraFacadeTypes;
+    }
+
     const ctx: CompanyPricingContext = {
       companyId,
       companyName: compData?.name || generalDoc?.companyInfo?.name || "Мебельная компания",
       companyType: compData?.type || "Мебельное производство",
       general: generalDoc || {},
-      production: prodDoc || {},
-      prices: pricesDoc?.prices || {},
-      edgePrices: pricesDoc?.edgePrices || {},
+      production: mergedProduction,
+      prices: mergeNonZeroPriceMap(mfgPricesDoc?.prices, pricesDoc?.prices),
+      edgePrices: mergeNonZeroPriceMap(mfgPricesDoc?.edgePrices, pricesDoc?.edgePrices),
     };
-    return { ctx, compData: compData || {} };
+    return { ctx, compData: compData || {}, manufacturerId: manufacturerId || undefined };
   }
 
   // --- Verify JWT and resolve user's authorized companyId ---
@@ -1922,7 +1998,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       `- default_price_profile: "${params.defaultPriceProfile}"`,
       `- default_calc_method: "${params.defaultCalcMethod}"`,
       `- Формат ответа: пиши чистым текстом БЕЗ Markdown-звездочек (** / * / ### / \`). При расчете озвучивай все 3 комплектации (Базовый, Оптима, Премиум) из результата calculate_furniture. Никогда не упоминай в тексте клиенту CRM, Битрикс24, ID сделок, ID проектов или закупочные цены.`,
-      `- РАСЧЕТ КУХНИ ПО ФОТО (3D-СЦЕНА): при вызове calculate_furniture для кухни обязательно передавай layout_type ("straight" | "l_left" | "l_right" | "u_shape"), длины стен (wall_center_length, wall_left_length, wall_right_length в мм) и массив modules[] распознанных с фото шкафов строго слева направо вдоль каждой стены (wall: "center"|"left"|"right", category: "lower"|"upper"|"tall"|"anthresole", width_mm и точный template_code из схемы: угловые L-1000-CORNER / L-900-CORNER-SINK / U-600-CORNER, пеналы T-600-FRIDGE / T-600-OVEN-MW-2D / T-450-PANTRY, антресоли A-600-LIFT / A-600-UPPER, нижние L-600-SINK / L-600-3DR / L-800-2DR / L-600-OVEN / L-600-DW / L-600-2D / L-450-1D / L-200-BOTTLE, верхние U-600-DRYER / U-600-HOOD / U-600-2D / U-450-1D / U-800-LIFT).`,
+      `- РАСЧЕТ КУХНИ ПО ФОТО (3D-СЦЕНА): при вызове calculate_furniture для кухни ОБЯЗАТЕЛЬНО точно определяй форму кухни по фото или описанию клиента и НЕ передавай "straight", если кухня угловая или П-образная! Передавай layout_type ("straight" — прямая | "l_left" — угловая с крылом слева | "l_right" — угловая с крылом справа | "u_shape" — П-образная), длины всех стен в мм (wall_center_length, wall_left_length, wall_right_length) и массив modules[] распознанных с фото шкафов строго слева направо вдоль каждой стены (wall: "center"|"left"|"right", category: "lower"|"upper"|"tall"|"anthresole", width_mm и точный template_code: угловые L-1000-CORNER / L-900-CORNER-SINK / U-600-CORNER, пеналы T-600-FRIDGE / T-600-OVEN-MW-2D / T-450-PANTRY, антресоли A-600-LIFT / A-600-UPPER, нижние L-600-SINK / L-600-3DR / L-800-2DR / L-600-OVEN / L-600-DW / L-600-2D / L-450-1D / L-200-BOTTLE, верхние U-600-DRYER / U-600-HOOD / U-600-2D / U-450-1D / U-800-LIFT).`,
     ];
     if (params.isSandbox) {
       systemContextLines.push(`- РЕЖИМ ПЕСОЧНИЦЫ: это тестовый чат владельца компании в личном кабинете для проверки расчетов по его прайсам.`);
@@ -2417,6 +2493,13 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             const msgId = String(msg?.id || "");
             if (!peerId || !msgId) return;
 
+            // Ignore `message_reply` emitted during/right after our own bot's `messages.send` (10s window)
+            const lockKey = `${integration.vkGroupId}_${peerId}`;
+            const lastBotSendTs = botSendingTimestamps.get(lockKey);
+            if (lastBotSendTs && Date.now() - lastBotSendTs < 10_000) {
+              return;
+            }
+
             const isOurBot = await wasMessageSentByOurBot(integration.vkGroupId, msgId);
             if (!isOurBot) {
               // Cancel any pending debounce buffer for this peer so bot doesn't talk over the manager!
@@ -2845,36 +2928,73 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         if (toolName === "calculate_furniture") {
           const parsedModules = Array.isArray(args.modules)
             ? args.modules
-                .filter((m: any) => m && typeof m === "object" && m.template_code)
-                .map((m: any) => ({
-                  wall: (["center", "left", "right"].includes(String(m.wall || "").toLowerCase())
-                    ? String(m.wall).toLowerCase()
-                    : "center") as "center" | "left" | "right",
-                  category: (["lower", "upper", "tall", "anthresole"].includes(String(m.category || "").toLowerCase())
-                    ? String(m.category).toLowerCase()
-                    : "lower") as "lower" | "upper" | "tall" | "anthresole",
-                  template_code: String(m.template_code).trim().toUpperCase(),
-                  ...(m.width_mm !== undefined && Number(m.width_mm) > 0 ? { width_mm: Number(m.width_mm) } : {}),
-                }))
+                .filter((m: any) => m && typeof m === "object" && (m.template_code || m.templateCode))
+                .map((m: any) => {
+                  const rawCode = String(m.template_code || m.templateCode || "").trim().toUpperCase();
+                  const rawWall = String(m.wall || "").trim().toLowerCase();
+                  const rawCat = String(m.category || "").trim().toLowerCase();
+                  const inferredCat: "lower" | "upper" | "tall" | "anthresole" =
+                    rawCat === "lower" || rawCat === "upper" || rawCat === "tall" || rawCat === "anthresole"
+                      ? (rawCat as "lower" | "upper" | "tall" | "anthresole")
+                      : rawCode.startsWith("U-")
+                        ? "upper"
+                        : rawCode.startsWith("T-")
+                          ? "tall"
+                          : rawCode.startsWith("A-")
+                            ? "anthresole"
+                            : "lower";
+                  const rawWidth = m.width_mm ?? m.width;
+                  return {
+                    wall: (rawWall === "left" || rawWall === "right" ? rawWall : "center") as
+                      | "center"
+                      | "left"
+                      | "right",
+                    category: inferredCat,
+                    template_code: rawCode,
+                    ...(rawWidth !== undefined && Number(rawWidth) > 0 ? { width_mm: Number(rawWidth) } : {}),
+                  };
+                })
             : undefined;
 
-          const validLayoutType = ["straight", "l_left", "l_right", "u_shape"].includes(String(args.layout_type || ""))
-            ? (String(args.layout_type) as "straight" | "l_left" | "l_right" | "u_shape")
-            : undefined;
+          const wallCenterRaw = args.wall_center_length ?? args.wallCenterLength;
+          const wallLeftRaw = args.wall_left_length ?? args.wallLeftLength;
+          const wallRightRaw = args.wall_right_length ?? args.wallRightLength;
+          const wallCenterLen = wallCenterRaw !== undefined && Number(wallCenterRaw) > 0 ? Number(wallCenterRaw) : undefined;
+          const wallLeftLen = wallLeftRaw !== undefined && Number(wallLeftRaw) > 0 ? Number(wallLeftRaw) : undefined;
+          const wallRightLen = wallRightRaw !== undefined && Number(wallRightRaw) > 0 ? Number(wallRightRaw) : undefined;
+          const secondWallRaw = args.second_wall_mm ?? args.secondWallMm;
+          const thirdWallRaw = args.third_wall_mm ?? args.thirdWallMm;
+          const secondWallLen = secondWallRaw !== undefined && Number(secondWallRaw) > 0 ? Number(secondWallRaw) : undefined;
+          const thirdWallLen = thirdWallRaw !== undefined && Number(thirdWallRaw) > 0 ? Number(thirdWallRaw) : undefined;
 
-          const wallCenterLen = args.wall_center_length !== undefined ? Number(args.wall_center_length) : undefined;
-          const wallLeftLen = args.wall_left_length !== undefined ? Number(args.wall_left_length) : undefined;
-          const wallRightLen = args.wall_right_length !== undefined ? Number(args.wall_right_length) : undefined;
+          let validLayoutType =
+            normalizeKitchenLayoutType(args.layout_type ?? args.layoutType) ||
+            normalizeKitchenLayoutType(args.layout_shape ?? args.layoutShape);
+
+          const hasLeftMods = Boolean(parsedModules?.some((m) => m.wall === "left"));
+          const hasRightMods = Boolean(parsedModules?.some((m) => m.wall === "right"));
+          const hasCornerMod = Boolean(parsedModules?.some((m) => m.template_code.includes("CORNER")));
+
+          if (!validLayoutType || validLayoutType === "straight") {
+            if ((hasLeftMods && hasRightMods) || (wallLeftLen && wallRightLen) || (secondWallLen && thirdWallLen)) {
+              validLayoutType = "u_shape";
+            } else if (hasLeftMods || wallLeftLen) {
+              validLayoutType = "l_left";
+            } else if (hasRightMods || wallRightLen) {
+              validLayoutType = "l_right";
+            } else if (secondWallLen || hasCornerMod) {
+              validLayoutType = "l_left";
+            }
+          }
 
           const derivedLayoutShape: "straight" | "l_shaped" | "u_shaped" | undefined =
-            args.layout_shape ||
-            (validLayoutType === "u_shape"
+            validLayoutType === "u_shape"
               ? "u_shaped"
               : validLayoutType === "l_left" || validLayoutType === "l_right"
                 ? "l_shaped"
                 : validLayoutType === "straight"
                   ? "straight"
-                  : undefined);
+                  : args.layout_shape;
 
           const calcRequest: ParametricFurnitureRequest = {
             furniture_type: args.furniture_type || "custom",
@@ -2887,16 +3007,10 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             wall_right_length: wallRightLen,
             modules: parsedModules && parsedModules.length > 0 ? parsedModules : undefined,
             layout_shape: derivedLayoutShape,
-            second_wall_mm:
-              args.second_wall_mm !== undefined
-                ? Number(args.second_wall_mm)
-                : wallLeftLen || wallRightLen || undefined,
+            second_wall_mm: secondWallLen ?? wallLeftLen ?? wallRightLen ?? undefined,
             third_wall_mm:
-              args.third_wall_mm !== undefined
-                ? Number(args.third_wall_mm)
-                : validLayoutType === "u_shape"
-                  ? wallRightLen
-                  : undefined,
+              thirdWallLen ??
+              (validLayoutType === "u_shape" ? wallRightLen : undefined),
             upper_cabinets: args.upper_cabinets,
             anthresole: args.anthresole,
             carcass_brand: args.carcass_brand,
@@ -2965,15 +3079,36 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           const variantGroupId =
             session?.activeVariantGroupId || `vk_ai_${vkGroupId.replace(/\D+/g, "")}_${safePeerSlug}`;
 
-          // Load company's catalog products & existing projects to match real hardware/materials & preserve promoted status
-          const [rawCatalogProducts, existingProjectsList] = await Promise.all([
+          // Load company's + linked manufacturer's catalog products & existing projects to match real hardware/materials
+          const linkedMfgId = String(compData?.manufacturerId || (ctx.production as any)?.productionId || "").trim();
+          const [rawCatalogProducts, rawMfgCatalogProducts, existingProjectsList] = await Promise.all([
             readCollectionDocs(`companies/${tenantCompanyId}/products`),
+            linkedMfgId && linkedMfgId !== tenantCompanyId
+              ? readCollectionDocs(`companies/${linkedMfgId}/products`)
+              : Promise.resolve([]),
             readCollectionDocs(`companies/${tenantCompanyId}/projects`),
           ]);
-          const catalogProducts = rawCatalogProducts.map((entry) => ({
-            id: entry.id,
-            ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
-          }));
+          const seenProductIds = new Set<string>();
+          const catalogProducts: any[] = [];
+          for (const entry of rawCatalogProducts) {
+            if (!entry || !entry.id) continue;
+            seenProductIds.add(String(entry.id));
+            catalogProducts.push({
+              id: entry.id,
+              ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
+            });
+          }
+          for (const entry of rawMfgCatalogProducts) {
+            if (!entry || !entry.id || seenProductIds.has(String(entry.id))) continue;
+            seenProductIds.add(String(entry.id));
+            catalogProducts.push({
+              id: entry.id,
+              ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
+              isManufacturer: true,
+              fromProduction: true,
+              source: "manufacturer",
+            });
+          }
           const existingById: Record<string, any> = {};
           for (const entry of existingProjectsList) {
             if (entry && entry.id && entry.data) existingById[entry.id] = entry.data;
@@ -2997,6 +3132,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             preferredCallTime: session?.preferredCallTime || undefined,
             bitrixDealId: session?.activeBitrixDealId || undefined,
             catalogProducts,
+            ctx,
             existingById,
             lastMessageAt: session?.lastUserMessageAt || new Date().toISOString(),
           });

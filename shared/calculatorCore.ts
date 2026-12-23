@@ -1148,6 +1148,22 @@ export function resolveKitchenTemplateSpec(
   return w < 550 ? KITCHEN_TEMPLATE_SPECS["L-450-1D"] : KITCHEN_TEMPLATE_SPECS["L-600-2D"];
 }
 
+export function normalizeKitchenLayoutType(raw: any): KitchenLayoutType | null {
+  const s = String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[\s-]+/g, "_");
+  if (!s) return null;
+  if (s === "straight" || s === "прямая" || s === "линейная") return "straight";
+  if (s === "u_shape" || s === "u_shaped" || s === "u" || s === "п_образная" || s === "п") return "u_shape";
+  if (s === "l_left" || s === "corner_left" || s === "left_l" || s === "г_левая" || s === "угловая_левая") return "l_left";
+  if (s === "l_right" || s === "corner_right" || s === "right_l" || s === "г_правая" || s === "угловая_правая") return "l_right";
+  if (s === "l_shaped" || s === "l_shape" || s === "l" || s === "corner" || s === "угловая" || s === "г_образная" || s === "г") {
+    return "l_left";
+  }
+  return null;
+}
+
 export function resolveKitchenLayoutParams(req: ParametricFurnitureRequest): {
   layoutType: KitchenLayoutType;
   layoutShape: "straight" | "l_shaped" | "u_shaped";
@@ -1156,22 +1172,53 @@ export function resolveKitchenLayoutParams(req: ParametricFurnitureRequest): {
   wallRightMm: number;
 } {
   const mods = Array.isArray(req.modules) ? req.modules : [];
-  const hasLeftMods = mods.some((m) => m?.wall === "left");
-  const hasRightMods = mods.some((m) => m?.wall === "right");
+  const hasLeftMods = mods.some((m) => String(m?.wall || "").toLowerCase() === "left");
+  const hasRightMods = mods.some((m) => String(m?.wall || "").toLowerCase() === "right");
+  const hasCornerMod = mods.some((m) => String(m?.template_code || "").toUpperCase().includes("CORNER"));
+  const rawLeftLen = Number(req.wall_left_length) || 0;
+  const rawRightLen = Number(req.wall_right_length) || 0;
+  const rawSecondLen = Number(req.second_wall_mm) || 0;
+  const rawThirdLen = Number(req.third_wall_mm) || 0;
+
+  const normalizedExplicit = normalizeKitchenLayoutType(req.layout_type);
+  const rawLayoutTypeStr = String(req.layout_type || "").trim().toLowerCase().replace(/[\s-]+/g, "_");
+  const isGenericCorner = ["l_shaped", "l_shape", "l", "corner", "угловая", "г_образная", "г"].includes(rawLayoutTypeStr);
 
   let layoutType: KitchenLayoutType = "straight";
-  if (req.layout_type === "straight" || req.layout_type === "l_left" || req.layout_type === "l_right" || req.layout_type === "u_shape") {
-    layoutType = req.layout_type;
+  if (normalizedExplicit && normalizedExplicit !== "straight") {
+    if (isGenericCorner) {
+      layoutType =
+        (hasRightMods && !hasLeftMods) || (rawRightLen > 0 && rawLeftLen <= 0)
+          ? "l_right"
+          : hasLeftMods && hasRightMods
+            ? "u_shape"
+            : "l_left";
+    } else {
+      layoutType = normalizedExplicit;
+    }
   } else if (hasLeftMods && hasRightMods) {
     layoutType = "u_shape";
   } else if (hasLeftMods) {
     layoutType = "l_left";
   } else if (hasRightMods) {
     layoutType = "l_right";
-  } else if (req.layout_shape === "u_shaped") {
+  } else if (rawLeftLen > 0 && rawRightLen > 0) {
     layoutType = "u_shape";
-  } else if (req.layout_shape === "l_shaped") {
-    layoutType = Number(req.wall_right_length) > 0 && !(Number(req.wall_left_length) > 0) ? "l_right" : "l_left";
+  } else if (rawLeftLen > 0) {
+    layoutType = "l_left";
+  } else if (rawRightLen > 0) {
+    layoutType = "l_right";
+  } else if (req.layout_shape === "u_shaped" || rawThirdLen > 0) {
+    layoutType = "u_shape";
+  } else if (req.layout_shape === "l_shaped" || rawSecondLen > 0 || hasCornerMod) {
+    layoutType = rawRightLen > 0 && rawLeftLen <= 0 ? "l_right" : "l_left";
+  } else if (normalizedExplicit === "straight") {
+    layoutType = "straight";
+  }
+
+  // Even if explicit layout_type was l_left/l_right, upgrade to u_shape if BOTH wings have modules or lengths
+  if ((layoutType === "l_left" || layoutType === "l_right") && ((hasLeftMods && hasRightMods) || (rawLeftLen > 0 && rawRightLen > 0))) {
+    layoutType = "u_shape";
   }
 
   const layoutShape: "straight" | "l_shaped" | "u_shaped" =
@@ -1185,7 +1232,7 @@ export function resolveKitchenLayoutParams(req: ParametricFurnitureRequest): {
   const hasRightWing = layoutType === "l_right" || layoutType === "u_shape";
 
   const wallLeftMm = hasLeftWing
-    ? Math.max(1000, Math.min(8000, Math.round(Number(req.wall_left_length) || Number(req.second_wall_mm) || 1600)))
+    ? Math.max(1000, Math.min(8000, Math.round(rawLeftLen || rawSecondLen || 1600)))
     : 0;
   const wallRightMm = hasRightWing
     ? Math.max(
@@ -1193,8 +1240,8 @@ export function resolveKitchenLayoutParams(req: ParametricFurnitureRequest): {
         Math.min(
           8000,
           Math.round(
-            Number(req.wall_right_length) ||
-              (layoutType === "u_shape" ? Number(req.third_wall_mm) || Number(req.second_wall_mm) : Number(req.second_wall_mm)) ||
+            rawRightLen ||
+              (layoutType === "u_shape" ? rawThirdLen || rawSecondLen : rawSecondLen) ||
               1600,
           ),
         ),
@@ -1854,7 +1901,17 @@ function makeDetail(
       ? (2 * (w + h)) / 1000
       : edgeSidesCount === 2
         ? (w + h) / 1000
-        : w / 1000;
+        : edgeSidesCount === 1
+          ? w / 1000
+          : 0;
+  const edgeSides =
+    edgeSidesCount >= 4
+      ? { top: true, bottom: true, left: true, right: true }
+      : edgeSidesCount === 2
+        ? { top: true, bottom: false, left: true, right: false }
+        : edgeSidesCount === 1
+          ? { top: true, bottom: false, left: false, right: false }
+          : { top: false, bottom: false, left: false, right: false };
   return {
     id,
     type,
@@ -1867,6 +1924,7 @@ function makeDetail(
     area,
     edgeProc: "",
     edgeLength,
+    edgeSides,
   };
 }
 
@@ -2576,6 +2634,24 @@ function getCatalogItemNumericPrice(item: any): number {
     const n = Number(c);
     if (Number.isFinite(n) && n > 0) return n;
   }
+  if (Array.isArray(item?.variations)) {
+    for (const v of item.variations) {
+      const vp = Number(v?.price) || Number(v?.purchasePrice) || Number(v?.sellingPrice) || 0;
+      if (Number.isFinite(vp) && vp > 0) return vp;
+    }
+  }
+  return 0;
+}
+
+function getCatalogItemPurchasePrice(item: any): number {
+  const direct = Number(item?.purchasePrice);
+  if (Number.isFinite(direct) && direct > 0) return direct;
+  if (Array.isArray(item?.variations)) {
+    for (const v of item.variations) {
+      const vp = Number(v?.purchasePrice);
+      if (Number.isFinite(vp) && vp > 0) return vp;
+    }
+  }
   return 0;
 }
 
@@ -2584,31 +2660,70 @@ function pickCatalogProductForTier(
   tierKey: "basic" | "optimal" | "premium",
   keywords: string[],
   excludeKeywords: string[] = [],
+  preferCategories: string[] = [],
   preferTierKeywords: Record<"basic" | "optimal" | "premium", string[]> = {
-    basic: ["эконом", "стандарт", "без довод", "boyаrd", "boyard", "gtv", "роликов"],
-    optimal: ["доводчик", "комфорт", "firmax", "gtv", "boyard", "скрытого"],
-    premium: ["blum", "hettich", "блюм", "хеттих", "legrabox", "tandembox", "компакт", "камень", "кварц"],
+    basic: ["эконом", "стандарт", "без довод", "boyard", "gtv", "роликов", "шариков"],
+    optimal: ["доводчик", "комфорт", "средн", "firmax", "gtv", "boyard", "скрытого"],
+    premium: ["blum", "hettich", "блюм", "хеттих", "премиум", "legrabox", "tandembox", "компакт", "камень", "кварц"],
   },
 ): any | null {
   if (!Array.isArray(catalogProducts) || catalogProducts.length === 0) return null;
 
-  const matches = catalogProducts.filter((item) => {
-    if (!item || item.isDeleted || item.archived) return false;
-    const hay = normalizeSearchStr(
-      `${item.name || ""} ${item.category || ""} ${item.subcategory || ""} ${item.brand || ""} ${item.description || ""}`,
-    );
-    if (!hay) return false;
-    if (excludeKeywords.some((ex) => hay.includes(ex))) return false;
-    return keywords.some((kw) => hay.includes(kw));
-  });
+  const normCats = preferCategories.map(normalizeSearchStr).filter(Boolean);
+
+  // Only select real catalog items with strictly positive price (> 0)
+  const pricedCatalog = catalogProducts.filter(
+    (item) => item && !item.isDeleted && !item.archived && getCatalogItemNumericPrice(item) > 0,
+  );
+  if (pricedCatalog.length === 0) return null;
+
+  const isExcluded = (hay: string) => excludeKeywords.some((ex) => hay.includes(ex));
+
+  // 1. Prefer exact category matches first (with optional keyword refinement)
+  let matches: any[] = [];
+  if (normCats.length > 0) {
+    const byCat = pricedCatalog.filter((item) => {
+      const catNorm = normalizeSearchStr(item.category);
+      if (!catNorm) return false;
+      if (!normCats.some((c) => catNorm === c || catNorm.includes(c))) return false;
+      const hay = normalizeSearchStr(
+        `${item.name || ""} ${item.subcategory || ""} ${item.brand || ""} ${item.description || ""}`,
+      );
+      return !isExcluded(hay);
+    });
+    if (byCat.length > 0) {
+      const refined = byCat.filter((item) => {
+        const hay = normalizeSearchStr(
+          `${item.name || ""} ${item.category || ""} ${item.subcategory || ""} ${item.brand || ""} ${item.description || ""}`,
+        );
+        return keywords.some((kw) => hay.includes(kw));
+      });
+      matches = refined.length > 0 ? refined : byCat;
+    }
+  }
+
+  // 2. Fallback to keyword scan across entire catalog
+  if (matches.length === 0) {
+    matches = pricedCatalog.filter((item) => {
+      const hay = normalizeSearchStr(
+        `${item.name || ""} ${item.category || ""} ${item.subcategory || ""} ${item.brand || ""} ${item.description || ""}`,
+      );
+      if (!hay) return false;
+      if (isExcluded(hay)) return false;
+      return keywords.some((kw) => hay.includes(kw));
+    });
+  }
 
   if (matches.length === 0) return null;
 
-  // Prefer products matching tier-specific brand/feature keywords first
+  // Prefer products matching tier segment or tier-specific brand/feature keywords
   const tierHints = preferTierKeywords[tierKey] || [];
+  const segTarget = tierKey === "premium" ? "премиум" : tierKey === "basic" ? "эконом" : "средн";
   const hinted = matches.filter((item) => {
-    const hay = normalizeSearchStr(`${item.name || ""} ${item.brand || ""} ${item.description || ""}`);
-    return tierHints.some((h) => hay.includes(h));
+    const hay = normalizeSearchStr(
+      `${item.name || ""} ${item.brand || ""} ${item.segment || ""} ${item.priceSegment || ""} ${item.description || ""}`,
+    );
+    return hay.includes(segTarget) || tierHints.some((h) => hay.includes(h));
   });
 
   const pool = hinted.length > 0 ? hinted : matches;
@@ -2629,16 +2744,40 @@ function makeAddedProductEntry(
   qty: number,
 ): Record<string, any> {
   const safeQty = Math.max(1, Math.round(qty));
+  const safeFallbackPrice = Math.max(1, Math.round(Number(fallbackUnitPrice) || 100));
   if (matched) {
-    const price = getCatalogItemNumericPrice(matched) || fallbackUnitPrice;
+    let resolvedPrice = getCatalogItemNumericPrice(matched);
+    let resolvedPurchase = getCatalogItemPurchasePrice(matched);
+    let resolvedName = String(matched.name || fallbackName);
+
+    // Unwrap priced variation if base product stores price inside variations[]
+    if (
+      (!Number(matched.price) || Number(matched.price) <= 0) &&
+      (!Number(matched.purchasePrice) || Number(matched.purchasePrice) <= 0) &&
+      Array.isArray(matched.variations)
+    ) {
+      const bestVar = matched.variations.find(
+        (v: any) => (Number(v?.price) || 0) > 0 || (Number(v?.purchasePrice) || 0) > 0,
+      );
+      if (bestVar) {
+        resolvedPrice = Number(bestVar.price) || Number(bestVar.purchasePrice) || resolvedPrice;
+        resolvedPurchase = Number(bestVar.purchasePrice) || resolvedPurchase;
+        if (bestVar.name && !resolvedName.includes(String(bestVar.name))) {
+          resolvedName = `${resolvedName} (${bestVar.name})`;
+        }
+      }
+    }
+
+    const finalPrice = resolvedPrice > 0 ? resolvedPrice : safeFallbackPrice;
     const itemId = String(matched.id || matched.key || fallbackId);
     return {
       ...matched,
       id: itemId,
       key: itemId,
-      name: String(matched.name || fallbackName),
+      name: resolvedName,
       category: String(matched.category || fallbackCategory),
-      price,
+      price: finalPrice,
+      ...(resolvedPurchase > 0 ? { purchasePrice: resolvedPurchase } : {}),
       unit: matched.unit || unit,
       qty: safeQty,
       quantity: safeQty,
@@ -2650,7 +2789,7 @@ function makeAddedProductEntry(
     key: fallbackId,
     name: fallbackName,
     category: fallbackCategory,
-    price: fallbackUnitPrice,
+    price: safeFallbackPrice,
     unit,
     qty: safeQty,
     quantity: safeQty,
@@ -2666,6 +2805,7 @@ function buildCatalogProductsAndServicesForTier(params: {
   moduleCount: number;
   doorsCount: number;
   drawersCount: number;
+  liftsCount?: number;
   totalLinearMeters: number;
   breakdown: FurnitureEstimateBreakdownItem[];
 }): { addedProducts: any[]; addedServices: any[] } {
@@ -2676,6 +2816,7 @@ function buildCatalogProductsAndServicesForTier(params: {
     moduleCount,
     doorsCount,
     drawersCount,
+    liftsCount = 0,
     totalLinearMeters,
     breakdown,
   } = params;
@@ -2686,14 +2827,13 @@ function buildCatalogProductsAndServicesForTier(params: {
 
   // 1. Hinges or Sliding System
   if (isSliding) {
-    const slidingMatch = pickCatalogProductForTier(catalogProducts, tierKey, [
-      "система купе",
-      "шкаф-купе",
-      "профиль купе",
-      "направляющая верхняя",
-      "ролик купе",
-      "двери купе",
-    ]);
+    const slidingMatch = pickCatalogProductForTier(
+      catalogProducts,
+      tierKey,
+      ["система купе", "шкаф-купе", "профиль купе", "направляющая верхняя", "ролик купе", "двери купе"],
+      [],
+      ["Системы купе", "Раздвижные системы"],
+    );
     const fallbackUnit = tierKey === "premium" ? 14500 : tierKey === "optimal" ? 9500 : 6200;
     addedProducts.push(
       makeAddedProductEntry(
@@ -2715,8 +2855,9 @@ function buildCatalogProductsAndServicesForTier(params: {
     const hingeMatch = pickCatalogProductForTier(
       catalogProducts,
       tierKey,
-      ["петля", "петли"],
-      ["вешал", "ручк"],
+      ["петля", "петли", "накладн"],
+      ["вешал", "ручк", "заглуш", "огранич", "демпфер", "ответн"],
+      ["Петли"],
     );
     const fallbackUnit = tierKey === "premium" ? 580 : tierKey === "optimal" ? 260 : 120;
     addedProducts.push(
@@ -2738,15 +2879,13 @@ function buildCatalogProductsAndServicesForTier(params: {
 
   // 2. Drawer Slides / Boxes
   if (drawersCount > 0) {
-    const drawerMatch = pickCatalogProductForTier(catalogProducts, tierKey, [
-      "направляющ",
-      "тандем",
-      "tandem",
-      "legrabox",
-      "метабокс",
-      "ящик выдвиж",
-      "шариков",
-    ]);
+    const drawerMatch = pickCatalogProductForTier(
+      catalogProducts,
+      tierKey,
+      ["направляющ", "тандем", "tandem", "legrabox", "метабокс", "ящик", "шариков", "скрытого", "телескоп"],
+      ["вешал", "купе", "верхняя направляющая"],
+      ["Системы выдвижения", "Выдвижные механизмы"],
+    );
     const fallbackUnit = tierKey === "premium" ? 4900 : tierKey === "optimal" ? 1950 : 750;
     addedProducts.push(
       makeAddedProductEntry(
@@ -2757,7 +2896,7 @@ function buildCatalogProductsAndServicesForTier(params: {
           : tierKey === "optimal"
             ? "Направляющие скрытого монтажа с доводчиком"
             : "Направляющие шариковые полного выдвижения",
-        "Выдвижные механизмы",
+        "Системы выдвижения",
         fallbackUnit,
         "компл.",
         drawersCount,
@@ -2767,12 +2906,13 @@ function buildCatalogProductsAndServicesForTier(params: {
 
   // 3. Handles
   const handlesQty = Math.max(2, doorsCount + drawersCount);
-  const handleMatch = pickCatalogProductForTier(catalogProducts, tierKey, [
-    "ручка",
-    "ручки",
-    "профиль gola",
-    "gola",
-  ]);
+  const handleMatch = pickCatalogProductForTier(
+    catalogProducts,
+    tierKey,
+    ["ручка", "ручки", "профиль gola", "gola", "скоб", "кнопк"],
+    ["крючок", "вешал", "заглуш", "соединит"],
+    ["Ручки и крючки", "Ручки", "Лицевая фурнитура"],
+  );
   addedProducts.push(
     makeAddedProductEntry(
       handleMatch,
@@ -2782,24 +2922,34 @@ function buildCatalogProductsAndServicesForTier(params: {
         : tierKey === "optimal"
           ? "Ручка мебельная торцевая / скоба"
           : "Ручка мебельная стандарт",
-      "Ручки",
+      "Ручки и крючки",
       tierKey === "premium" ? 950 : tierKey === "optimal" ? 390 : 180,
       "шт.",
       handlesQty,
     ),
   );
 
-  // 4. Kitchen-specific: Countertop, Dish Dryer, Plinth/Legs
+  // 4. Kitchen-specific: Countertop, Dish Dryer, Plinth/Legs, Lift mechanisms
   if (isKitchen) {
     if (req.has_countertop !== false) {
       const countertopKeywords =
         tierKey === "premium"
           ? ["компакт", "камень", "кварц", "акрил", "столешниц"]
-          : ["столешниц", "пластик 38", "постформинг"];
-      const ctMatch = pickCatalogProductForTier(catalogProducts, tierKey, countertopKeywords, ["вырез", "стык", "планк"]);
+          : ["столешниц", "пластик", "постформинг", "слотекс", "кедр", "egger"];
+      const ctMatch = pickCatalogProductForTier(
+        catalogProducts,
+        tierKey,
+        countertopKeywords,
+        ["стеновая", "стеновой", "фартук", "вырез", "стык", "планк", "плинтус", "кромк", "заглуш", "угол"],
+        ["Столешницы и стеновые", "Столешницы"],
+      );
       const ctQty = Math.max(1, Math.ceil(totalLinearMeters / 3));
       const ctBreakdown = breakdown.find((b) => normalizeSearchStr(b.title).includes("столешниц"));
-      const ctUnitPrice = ctBreakdown ? Math.round(ctBreakdown.clientPriceRub / ctQty) : tierKey === "premium" ? 28000 : 11500;
+      const ctUnitPrice = ctBreakdown && ctBreakdown.clientPriceRub > 0
+        ? Math.round(ctBreakdown.clientPriceRub / ctQty)
+        : tierKey === "premium"
+          ? 28000
+          : 11500;
       addedProducts.push(
         makeAddedProductEntry(
           ctMatch,
@@ -2807,7 +2957,7 @@ function buildCatalogProductsAndServicesForTier(params: {
           tierKey === "premium"
             ? "Столешница компакт-плита / искусственный камень"
             : "Столешница влагостойкая 38 мм",
-          "Столешницы",
+          "Столешницы и стеновые",
           ctUnitPrice,
           "шт.",
           ctQty,
@@ -2815,7 +2965,13 @@ function buildCatalogProductsAndServicesForTier(params: {
       );
     }
 
-    const dryerMatch = pickCatalogProductForTier(catalogProducts, tierKey, ["сушк", "посудосуш"]);
+    const dryerMatch = pickCatalogProductForTier(
+      catalogProducts,
+      tierKey,
+      ["сушил", "посудосуш", "сушк"],
+      ["поддон отдельно", "держатель"],
+      ["Оснащение шкафов", "Сушилки", "Посудосушители", "Кухонное наполнение"],
+    );
     addedProducts.push(
       makeAddedProductEntry(
         dryerMatch,
@@ -2823,34 +2979,69 @@ function buildCatalogProductsAndServicesForTier(params: {
         tierKey === "premium"
           ? "Посудосушитель из нержавеющей стали (премиум)"
           : "Посудосушитель двухуровневый в базу 600 мм",
-        "Кухонное наполнение",
+        "Оснащение шкафов",
         tierKey === "premium" ? 5400 : tierKey === "optimal" ? 2900 : 1650,
         "шт.",
         1,
       ),
     );
 
-    const legsMatch = pickCatalogProductForTier(catalogProducts, tierKey, ["опора кухон", "цокол", "ножка кухон"]);
+    const legsMatch = pickCatalogProductForTier(
+      catalogProducts,
+      tierKey,
+      ["опора", "ножк", "цокол"],
+      ["клипса отдельно", "заглуш"],
+      ["Крепежные элементы и цоколь", "Опоры", "Комплектующие"],
+    );
     addedProducts.push(
       makeAddedProductEntry(
         legsMatch,
         `ai_cat_legs_${tierKey}`,
         "Опоры кухонные регулируемые + цоколь ПВХ",
-        "Комплектующие",
+        "Крепежные элементы и цоколь",
         240,
         "компл.",
         Math.max(4, moduleCount * 2),
       ),
     );
+
+    if (liftsCount > 0) {
+      const liftMatch = pickCatalogProductForTier(
+        catalogProducts,
+        tierKey,
+        ["подъем", "подъём", "газлифт", "aventos", "авентос", "лифт"],
+        ["выдвиж", "бутылоч"],
+        ["Подъёмные механизмы", "Подъемные механизмы"],
+      );
+      addedProducts.push(
+        makeAddedProductEntry(
+          liftMatch,
+          `ai_cat_lifts_${tierKey}`,
+          tierKey === "premium"
+            ? "Подъёмный механизм Blum Aventos"
+            : "Подъёмный механизм / газлифт мебельный",
+          "Подъёмные механизмы",
+          tierKey === "premium" ? 4500 : tierKey === "optimal" ? 950 : 350,
+          "компл.",
+          liftsCount,
+        ),
+      );
+    }
   } else {
     // Wardrobe rod
-    const rodMatch = pickCatalogProductForTier(catalogProducts, tierKey, ["штанга", "пантограф", "вешал"]);
+    const rodMatch = pickCatalogProductForTier(
+      catalogProducts,
+      tierKey,
+      ["штанга", "пантограф", "вешал"],
+      [],
+      ["Оснащение шкафов", "Наполнение шкафов"],
+    );
     addedProducts.push(
       makeAddedProductEntry(
         rodMatch,
         `ai_cat_rod_${tierKey}`,
         tierKey === "premium" ? "Штанга овальная / пантограф Премиум" : "Штанга мебельная хром + фланцы",
-        "Наполнение шкафов",
+        "Оснащение шкафов",
         tierKey === "premium" ? 3200 : 650,
         "компл.",
         Math.max(1, Math.floor(moduleCount / 2)),
@@ -2861,7 +3052,9 @@ function buildCatalogProductsAndServicesForTier(params: {
   // 5. Assembly / Installation service
   if (req.include_assembly !== false) {
     const assemblyRow = breakdown.find((b) => normalizeSearchStr(b.title).includes("сборк"));
-    const assemblyPrice = assemblyRow ? assemblyRow.clientPriceRub : Math.round(totalLinearMeters * 4500);
+    const assemblyPrice = assemblyRow && assemblyRow.clientPriceRub > 0
+      ? assemblyRow.clientPriceRub
+      : Math.max(4000, Math.round(totalLinearMeters * 4500));
     addedServices.push({
       id: `ai_srv_assembly_${tierKey}`,
       name: "Сборка и монтаж изделия",
@@ -2874,6 +3067,322 @@ function buildCatalogProductsAndServicesForTier(params: {
   }
 
   return { addedProducts, addedServices };
+}
+
+function pickRealCarcassDecorAndPrice(
+  ctx: CompanyPricingContext | undefined,
+  brandHint: string | undefined,
+  thicknessMm: number,
+  tierKey: "basic" | "optimal" | "premium",
+): { decorKey: string; brandName: string; price: number; sheetW: number; sheetH: number } {
+  const allPrices = { ...(ctx?.production?.prices || {}), ...(ctx?.prices || {}) };
+  const brands = ctx?.production?.ldspBrands || [];
+  const lowerHint = normalizeSearchStr(brandHint);
+  const thickStr = String(thicknessMm || 16);
+
+  const matchedBrandMeta =
+    brands.find((b) => lowerHint && normalizeSearchStr(b.brand).includes(lowerHint)) ||
+    brands.find((b) => (b.type || "ЛДСП") === "ЛДСП") ||
+    brands[0];
+
+  const sheetW = Number(matchedBrandMeta?.width) || 2800;
+  const sheetH = Number(matchedBrandMeta?.height) || 2070;
+
+  type PriceCand = { rawKey: string; baseDecor: string; brand: string; price: number; thickMatches: boolean; brandMatches: boolean };
+  const candidates: PriceCand[] = [];
+
+  for (const [k, rawVal] of Object.entries(allPrices)) {
+    const val = Number(rawVal);
+    if (!Number.isFinite(val) || val < 700 || val > 60000) continue;
+    const lk = normalizeSearchStr(k);
+    if (
+      lk.startsWith("manual_") ||
+      lk.startsWith("edgeprice_") ||
+      lk.includes("хдф") ||
+      lk.includes("hdf") ||
+      lk.includes("двп") ||
+      lk.includes("распил") ||
+      lk.includes("обработка") ||
+      lk.includes("радиус") ||
+      lk.includes("кромк") ||
+      lk.includes("столешниц")
+    ) {
+      continue;
+    }
+
+    const parts = k.split("|");
+    const lastPart = parts[parts.length - 1]?.trim() || "";
+    const hasNumericThickSuffix = /^\d{1,2}$/.test(lastPart) && parts.length >= 2;
+    const keyThick = hasNumericThickSuffix ? lastPart : "16";
+    const baseDecor = hasNumericThickSuffix ? parts.slice(0, -1).join("|") : k;
+    const brand = parts[0]?.trim() || matchedBrandMeta?.brand || "ЛДСП";
+    const thickMatches = keyThick === thickStr;
+    const brandMatches = Boolean(
+      (lowerHint && lk.includes(lowerHint)) ||
+        (!lowerHint && matchedBrandMeta?.brand && lk.includes(normalizeSearchStr(matchedBrandMeta.brand))),
+    );
+    candidates.push({ rawKey: k, baseDecor, brand, price: val, thickMatches, brandMatches });
+  }
+
+  const pickFrom = (arr: PriceCand[]): PriceCand | null => {
+    if (arr.length === 0) return null;
+    const sorted = [...arr].sort((a, b) => a.price - b.price);
+    if (tierKey === "basic") return sorted[0];
+    if (tierKey === "premium") return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.75))];
+    return sorted[Math.floor(sorted.length / 2)];
+  };
+
+  const chosen =
+    pickFrom(candidates.filter((c) => c.brandMatches && c.thickMatches)) ||
+    pickFrom(candidates.filter((c) => c.thickMatches)) ||
+    pickFrom(candidates.filter((c) => c.brandMatches)) ||
+    pickFrom(candidates);
+
+  if (chosen) {
+    return {
+      decorKey: chosen.baseDecor,
+      brandName: chosen.brand,
+      price: chosen.price,
+      sheetW,
+      sheetH,
+    };
+  }
+
+  const fallbackBrand = matchedBrandMeta?.brand || brandHint || (tierKey === "basic" ? "ЛДСП Стандарт" : "Egger");
+  return {
+    decorKey: `${fallbackBrand}|Белый базовый`,
+    brandName: fallbackBrand,
+    price: tierKey === "premium" ? 5200 : tierKey === "optimal" ? 4100 : 3200,
+    sheetW,
+    sheetH,
+  };
+}
+
+function pickRealHdfDecorAndPrice(
+  ctx: CompanyPricingContext | undefined,
+): { decorKey: string; price: number } {
+  const allPrices = { ...(ctx?.production?.prices || {}), ...(ctx?.prices || {}) };
+  const hdfCands: Array<{ baseDecor: string; price: number; isWhite: boolean }> = [];
+
+  for (const [k, rawVal] of Object.entries(allPrices)) {
+    const val = Number(rawVal);
+    if (!Number.isFinite(val) || val < 200 || val > 15000) continue;
+    const lk = normalizeSearchStr(k);
+    if (!lk.includes("хдф") && !lk.includes("hdf") && !lk.includes("двп")) continue;
+    if (lk.startsWith("manual_") || lk.includes("распил")) continue;
+    const parts = k.split("|");
+    const lastPart = parts[parts.length - 1]?.trim() || "";
+    const baseDecor = /^\d+$/.test(lastPart) && parts.length >= 2 ? parts.slice(0, -1).join("|") : k;
+    hdfCands.push({ baseDecor, price: val, isWhite: lk.includes("бел") || lk.includes("white") });
+  }
+
+  const chosen = hdfCands.find((c) => c.isWhite) || hdfCands[0];
+  if (chosen) {
+    return { decorKey: chosen.baseDecor, price: chosen.price };
+  }
+  return { decorKey: "ХДФ|Белый", price: 1100 };
+}
+
+function pickRealFacadeDetailsForProject(params: {
+  ctx: CompanyPricingContext | undefined;
+  facadeTypeInput: string | undefined;
+  categoryHint: string | undefined;
+  millingHint: string | undefined;
+  thicknessMm: number;
+  tierKey: "basic" | "optimal" | "premium";
+  carcassMat: { decorKey: string; brandName: string; price: number; sheetW: number; sheetH: number };
+}): {
+  isSheetFacade: boolean;
+  displayLabel: string;
+  decorKey: string;
+  customTypeDisplayName: string;
+  categoryName: string;
+  millingName: string;
+  basePrice: number;
+  sheetW: number;
+  sheetH: number;
+} {
+  const { ctx, facadeTypeInput, categoryHint, millingHint, thicknessMm, tierKey, carcassMat } = params;
+  const rawType = normalizeSearchStr(facadeTypeInput);
+  const isSheet = tierKey === "basic" || !rawType || rawType === "ldsp" || rawType.includes("лдсп");
+
+  if (isSheet) {
+    const sheetMat = pickRealCarcassDecorAndPrice(ctx, undefined, thicknessMm, tierKey);
+    const chosen = sheetMat.price > 0 ? sheetMat : carcassMat;
+    return {
+      isSheetFacade: true,
+      displayLabel: `ЛДСП (${chosen.decorKey.replace(/\|/g, " ")})`,
+      decorKey: chosen.decorKey,
+      customTypeDisplayName: "sheet",
+      categoryName: "",
+      millingName: "",
+      basePrice: chosen.price,
+      sheetW: chosen.sheetW,
+      sheetH: chosen.sheetH,
+    };
+  }
+
+  // Match company's real custom facade settings (so App.tsx resolves exact settings & grid price!)
+  const candidates: Array<{ displayName: string; settings?: SharedFacadeSettings }> = [];
+  if (ctx?.production?.facadeSettings) {
+    candidates.push({
+      displayName: ctx.production.facadeSettings.displayName || "Пленка",
+      settings: ctx.production.facadeSettings,
+    });
+  }
+  if (ctx?.production?.enamelSettings) {
+    candidates.push({
+      displayName: ctx.production.enamelSettings.displayName || "Эмаль",
+      settings: ctx.production.enamelSettings,
+    });
+  }
+  for (const extra of ctx?.production?.extraFacadeTypes || []) {
+    if (extra?.displayName) {
+      candidates.push({ displayName: extra.displayName, settings: extra.settings });
+    }
+  }
+
+  const isEnamelHint = tierKey === "premium" || rawType.includes("эмал") || rawType.includes("enamel") || rawType.includes("краш");
+  let selected = candidates.find((c) => rawType && normalizeSearchStr(c.displayName).includes(rawType));
+  if (!selected && isEnamelHint) {
+    selected = candidates.find((c) => normalizeSearchStr(c.displayName).includes("эмал")) || candidates[1] || candidates[0];
+  }
+  if (!selected) {
+    selected = candidates.find((c) => normalizeSearchStr(c.displayName).includes("плен")) || candidates[0];
+  }
+
+  const customTypeDisplayName = selected?.displayName || (isEnamelHint ? "Эмаль" : "Пленка");
+  const settings = selected?.settings;
+
+  let matchedCat: { id: string; name: string } | undefined;
+  let matchedMill: { id: string; name: string } | undefined;
+  let gridPrice = 0;
+
+  if (settings && settings.priceGrid && Object.keys(settings.priceGrid).length > 0) {
+    const categories = settings.categories || [];
+    const millings = settings.millings || [];
+    const catLower = normalizeSearchStr(categoryHint);
+    const millLower = normalizeSearchStr(millingHint);
+
+    // Try hinted pair first
+    const hintCat = categories.find(
+      (c) => catLower && (normalizeSearchStr(c.name).includes(catLower) || normalizeSearchStr(c.id) === catLower),
+    );
+    const hintMill = millings.find(
+      (m) => millLower && (normalizeSearchStr(m.name).includes(millLower) || normalizeSearchStr(m.id) === millLower),
+    );
+    if (hintCat && hintMill) {
+      const p =
+        (Number(settings.priceGrid[`${hintCat.id}:${hintMill.id}`]) || 0) +
+        (Number(settings.thicknessGrid?.[`${thicknessMm}:${hintMill.id}`]) || 0);
+      if (p > 0) {
+        matchedCat = hintCat;
+        matchedMill = hintMill;
+        gridPrice = p;
+      }
+    }
+
+    // Otherwise scan for ANY valid (cat, mill) pair with gridPrice > 0!
+    if (gridPrice <= 0) {
+      const pricedPairs: Array<{ cat: { id: string; name: string }; mill: { id: string; name: string }; price: number }> = [];
+      for (const c of categories) {
+        for (const m of millings) {
+          const base = Number(settings.priceGrid[`${c.id}:${m.id}`]) || 0;
+          if (base > 0) {
+            const surcharge = Number(settings.thicknessGrid?.[`${thicknessMm}:${m.id}`]) || 0;
+            pricedPairs.push({ cat: c, mill: m, price: base + surcharge });
+          }
+        }
+      }
+      if (pricedPairs.length > 0) {
+        pricedPairs.sort((a, b) => a.price - b.price);
+        const picked =
+          tierKey === "premium"
+            ? pricedPairs[Math.min(pricedPairs.length - 1, Math.floor(pricedPairs.length * 0.65))]
+            : pricedPairs[0];
+        matchedCat = picked.cat;
+        matchedMill = picked.mill;
+        gridPrice = picked.price;
+      }
+    }
+  }
+
+  const fallbackPrice = isEnamelHint ? 11500 : rawType.includes("пласт") || rawType.includes("agt") ? 8500 : 6200;
+  const finalBasePrice = gridPrice > 0 ? gridPrice : fallbackPrice;
+
+  return {
+    isSheetFacade: false,
+    displayLabel: customTypeDisplayName,
+    decorKey: `${customTypeDisplayName}|Матовый`,
+    customTypeDisplayName,
+    categoryName: matchedCat?.name || categoryHint || "",
+    millingName: matchedMill?.name || millingHint || "",
+    basePrice: finalBasePrice,
+    sheetW: 2800,
+    sheetH: 2070,
+  };
+}
+
+function pickRealEdgeDecorAndPrice(
+  ctx: CompanyPricingContext | undefined,
+  catalogProducts: any[],
+  carcassBrand: string,
+): { edgeDecor: string; carcassThickness: string; facadeThickness: string; price: number } {
+  const normBrand = normalizeSearchStr(carcassBrand);
+
+  // 1. Real edge products from company catalog (category === "Кромочные материалы", price > 0)
+  const edgeProds = (catalogProducts || []).filter(
+    (p) =>
+      p &&
+      !p.isDeleted &&
+      !p.archived &&
+      normalizeSearchStr(p.category).includes("кромоч") &&
+      getCatalogItemNumericPrice(p) > 0,
+  );
+  if (edgeProds.length > 0) {
+    const matched =
+      edgeProds.find((p) => normBrand && normalizeSearchStr(`${p.decor || ""} ${p.name || ""}`).includes(normBrand)) ||
+      edgeProds[0];
+    const thickRaw = String(matched.thickness || "0.4").replace(" мм", "").trim();
+    const normThick = thickRaw === "1" ? "1.0" : thickRaw === "2" ? "2.0" : thickRaw || "0.4";
+    return {
+      edgeDecor: String(matched.decor || matched.name || "ПВХ в цвет корпуса"),
+      carcassThickness: normThick,
+      facadeThickness: normThick === "0.4" ? "1.0" : normThick,
+      price: getCatalogItemNumericPrice(matched),
+    };
+  }
+
+  // 2. Real non-zero entries from company's ctx.edgePrices
+  for (const [k, rawVal] of Object.entries(ctx?.edgePrices || {})) {
+    const val = Number(rawVal);
+    if (!Number.isFinite(val) || val <= 0 || val > 2000) continue;
+    const m = k.match(/^edgePrice_(.+)_([0-9.]+)$/);
+    if (m) {
+      const dec = m[1];
+      const th = m[2] === "1" ? "1.0" : m[2] === "2" ? "2.0" : m[2];
+      return {
+        edgeDecor: dec,
+        carcassThickness: th,
+        facadeThickness: th === "0.4" ? "1.0" : th,
+        price: val,
+      };
+    }
+    return {
+      edgeDecor: `${carcassBrand} ПВХ`,
+      carcassThickness: "0.4",
+      facadeThickness: "1.0",
+      price: val,
+    };
+  }
+
+  // 3. Sensible non-zero fallback so App.tsx never gets 0 ₽ edge price
+  return {
+    edgeDecor: `${carcassBrand} ПВХ`,
+    carcassThickness: "0.4",
+    facadeThickness: "1.0",
+    price: 45,
+  };
 }
 
 function buildConfigSlug(req: ParametricFurnitureRequest): string {
@@ -2904,6 +3413,7 @@ export function buildDraftProjectFromEstimate(params: {
   bitrixDealId?: string;
   existingProject?: any;
   catalogProducts?: any[];
+  ctx?: CompanyPricingContext;
   variantGroupId?: string;
   tier?: FurnitureTierSummary;
   lastMessageAt?: string;
@@ -2923,6 +3433,7 @@ export function buildDraftProjectFromEstimate(params: {
     bitrixDealId,
     existingProject,
     catalogProducts = [],
+    ctx,
     variantGroupId,
     tier,
     lastMessageAt,
@@ -2956,10 +3467,23 @@ export function buildDraftProjectFromEstimate(params: {
   const depthMm = Math.max(250, Math.min(900, Math.round(Number(effectiveReq.depth_mm) || 600)));
   const thickness = Number(effectiveReq.carcass_thickness_mm) || 16;
   const facadeThickness = Number(effectiveReq.facade_thickness_mm) || (effectiveTierKey === "basic" ? 16 : 18);
-  const carcassBrand = (
-    effectiveReq.carcass_brand || (effectiveTierKey === "basic" ? "ЛДСП Стандарт" : "Egger")
-  ).trim();
-  const facadeLabel = (tier?.facadeLabel || effectiveReq.facade_type || "МДФ Пленка").trim();
+
+  // Pick REAL company decor keys & non-zero prices so App.tsx never hits 0 ₽ / «Заполните все цены»
+  const realCarcass = pickRealCarcassDecorAndPrice(ctx, effectiveReq.carcass_brand, thickness, effectiveTierKey);
+  const realHdf = pickRealHdfDecorAndPrice(ctx);
+  const realFacade = pickRealFacadeDetailsForProject({
+    ctx,
+    facadeTypeInput: effectiveReq.facade_type || tier?.facadeLabel,
+    categoryHint: effectiveReq.facade_category,
+    millingHint: effectiveReq.facade_milling,
+    thicknessMm: facadeThickness,
+    tierKey: effectiveTierKey,
+    carcassMat: realCarcass,
+  });
+  const realEdge = pickRealEdgeDecorAndPrice(ctx, catalogProducts, realCarcass.brandName);
+
+  const carcassBrand = realCarcass.brandName;
+  const facadeLabel = realFacade.displayLabel;
 
   // Build real panel details so the Cutting / Summary tab renders immediately
   const carcassDetails: SharedDetail[] = [];
@@ -3086,6 +3610,10 @@ export function buildDraftProjectFromEstimate(params: {
     },
   };
 
+  const liftsCount = kitchenModules.filter(
+    (m) => m.category === "anthresole" || m.fillingType === "upper_lift_2",
+  ).length;
+
   const { addedProducts, addedServices } = buildCatalogProductsAndServicesForTier({
     req: effectiveReq,
     tierKey: effectiveTierKey,
@@ -3094,6 +3622,7 @@ export function buildDraftProjectFromEstimate(params: {
     moduleCount,
     doorsCount,
     drawersCount,
+    liftsCount,
     totalLinearMeters,
     breakdown: effectiveBreakdown,
   });
@@ -3242,9 +3771,54 @@ export function buildDraftProjectFromEstimate(params: {
     vkDialogUrl,
   };
 
-  const isSheetFacade = facadeLabel.toLowerCase().includes("лдсп");
-  const isEnamelFacade = facadeLabel.toLowerCase().includes("эмал");
-  const facadeCustomTypeVal = isSheetFacade ? "sheet" : isEnamelFacade ? "enamel" : "film";
+  const isSheetFacade = realFacade.isSheetFacade;
+
+  // Build complete non-zero prices & edgePrices maps so App.tsx loadProject() NEVER zeros out rows!
+  const projectPrices: Record<string, number> = {
+    ...(ctx?.production?.prices || {}),
+    ...(ctx?.prices || {}),
+  };
+  const setMatPrice = (decor: string, th: number, priceVal: number) => {
+    const p = Math.max(1, Math.round(priceVal));
+    if (String(th) === "16") {
+      projectPrices[decor] = p;
+      projectPrices[decor.replace(/ /g, "|")] = p;
+    } else {
+      projectPrices[`${decor}|${th}`] = p;
+      projectPrices[`${decor.replace(/ /g, "|")}|${th}`] = p;
+      if (!projectPrices[decor]) projectPrices[decor] = p;
+    }
+  };
+  setMatPrice(realCarcass.decorKey, thickness, realCarcass.price);
+  projectPrices[carcassKey] = realCarcass.price;
+  projectPrices[`manual_${carcassKey}`] = realCarcass.price;
+
+  setMatPrice(realHdf.decorKey, 3, realHdf.price);
+  projectPrices[hdfKey] = realHdf.price;
+  projectPrices[`manual_${hdfKey}`] = realHdf.price;
+
+  if (isSheetFacade) {
+    setMatPrice(realFacade.decorKey, facadeThickness, realFacade.basePrice);
+  } else {
+    projectPrices[realFacade.decorKey] = realFacade.basePrice;
+    projectPrices[`${realFacade.decorKey}|${facadeThickness}`] = realFacade.basePrice;
+  }
+  projectPrices[facadeKey] = realFacade.basePrice;
+  projectPrices[`manual_${facadeKey}`] = realFacade.basePrice;
+
+  const projectEdgePrices: Record<string, number> = {
+    ...(ctx?.edgePrices || {}),
+    [carcassKey]: realEdge.price,
+    [`edgePrice_${realEdge.edgeDecor}_${realEdge.carcassThickness}`]: realEdge.price,
+    [`edgePrice_Не указан_${realEdge.carcassThickness}`]: realEdge.price,
+    ...(isSheetFacade
+      ? {
+          [facadeKey]: realEdge.price,
+          [`edgePrice_${realEdge.edgeDecor}_${realEdge.facadeThickness}`]: realEdge.price,
+          [`edgePrice_Не указан_${realEdge.facadeThickness}`]: realEdge.price,
+        }
+      : {}),
+  };
 
   return {
     ...(existingProject || {}),
@@ -3301,6 +3875,16 @@ export function buildDraftProjectFromEstimate(params: {
       activeSegment: effectiveTierKey === "premium" ? "Премиум" : effectiveTierKey === "basic" ? "Эконом" : "Средний",
       calcMode: estimate.calcMethodUsed,
       results,
+      prices: projectPrices,
+      edgePrices: projectEdgePrices,
+      edgeDecor: {
+        [carcassKey]: realEdge.edgeDecor,
+        ...(isSheetFacade ? { [facadeKey]: realEdge.edgeDecor } : {}),
+      },
+      edgeThickness: {
+        [carcassKey]: realEdge.carcassThickness,
+        ...(isSheetFacade ? { [facadeKey]: realEdge.facadeThickness } : {}),
+      },
       addedProducts,
       addedServices,
       summaryRows,
@@ -3311,26 +3895,30 @@ export function buildDraftProjectFromEstimate(params: {
       },
       aiRequestParams: effectiveReq,
       selectedDecor: {
-        [carcassKey]: carcassBrand,
-        [hdfKey]: "ХДФ|Белый",
-        [facadeKey]: facadeLabel,
+        [carcassKey]: realCarcass.decorKey,
+        [hdfKey]: realHdf.decorKey,
+        [facadeKey]: realFacade.decorKey,
       },
       facadeType: {
         [facadeKey]: isSheetFacade ? "sheet" : "custom",
       },
-      facadeCustomType: {
-        [facadeKey]: facadeCustomTypeVal,
-      },
-      facadeCategory: effectiveReq.facade_category
-        ? { [facadeKey]: effectiveReq.facade_category }
-        : {},
-      facadeMilling: effectiveReq.facade_milling
-        ? { [facadeKey]: effectiveReq.facade_milling }
-        : {},
+      facadeCustomType: isSheetFacade
+        ? {}
+        : {
+            [facadeKey]: realFacade.customTypeDisplayName,
+          },
+      facadeCategory:
+        !isSheetFacade && realFacade.categoryName
+          ? { [facadeKey]: realFacade.categoryName }
+          : {},
+      facadeMilling:
+        !isSheetFacade && realFacade.millingName
+          ? { [facadeKey]: realFacade.millingName }
+          : {},
       sheetConfigs: {
-        [carcassKey]: { width: 2800, height: 2070, name: carcassBrand },
+        [carcassKey]: { width: realCarcass.sheetW, height: realCarcass.sheetH, name: realCarcass.brandName },
         [hdfKey]: { width: 2440, height: 1830, name: "ХДФ" },
-        [facadeKey]: { width: 2800, height: 2070, name: facadeLabel },
+        [facadeKey]: { width: realFacade.sheetW, height: realFacade.sheetH, name: realFacade.displayLabel },
       },
     },
   };
@@ -3350,6 +3938,7 @@ export function buildThreeTierVariantProjects(params: {
   preferredCallTime?: string;
   bitrixDealId?: string;
   catalogProducts?: any[];
+  ctx?: CompanyPricingContext;
   existingById?: Record<string, any>;
   lastMessageAt?: string;
 }): Array<{ projectId: string; doc: Record<string, any> }> {
@@ -3367,6 +3956,7 @@ export function buildThreeTierVariantProjects(params: {
     preferredCallTime,
     bitrixDealId,
     catalogProducts = [],
+    ctx,
     existingById = {},
     lastMessageAt,
   } = params;
@@ -3393,6 +3983,7 @@ export function buildThreeTierVariantProjects(params: {
       bitrixDealId,
       existingProject,
       catalogProducts,
+      ctx,
       variantGroupId,
       tier,
       lastMessageAt,

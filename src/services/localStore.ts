@@ -71,9 +71,11 @@ interface LocalStoreData {
   edgeConfig: EdgeSyncConfig;
 }
 
-const DATA_DIR = process.env.ERP_DATA_DIR
-  ? path.resolve(process.env.ERP_DATA_DIR)
-  : path.resolve(process.cwd(), "data");
+const DATA_DIR = process.env.DATA_DIR
+  ? path.resolve(process.env.DATA_DIR)
+  : process.env.ERP_DATA_DIR
+    ? path.resolve(process.env.ERP_DATA_DIR)
+    : "/tmp/mebel-plan-data";
 const STORE_FILE = path.join(DATA_DIR, "db_fallback.json");
 const BACKUP_FILE = path.join(DATA_DIR, "db_fallback.bak.json");
 
