@@ -13,7 +13,7 @@ export interface KitchenModuleThumbnailProps {
   onDragEnd?: () => void;
 }
 
-export const KitchenModuleThumbnail: React.FC<KitchenModuleThumbnailProps> = ({
+const KitchenModuleThumbnailComponent: React.FC<KitchenModuleThumbnailProps> = ({
   template,
   tpl,
   facadeColor = '#E2E8F0',
@@ -401,3 +401,5 @@ export const KitchenModuleThumbnail: React.FC<KitchenModuleThumbnailProps> = ({
     </div>
   );
 };
+
+export const KitchenModuleThumbnail = React.memo(KitchenModuleThumbnailComponent);

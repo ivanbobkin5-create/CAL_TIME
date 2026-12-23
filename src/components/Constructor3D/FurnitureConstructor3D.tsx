@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useDeferredValue, useRef } from 'react';
 import {
   Box,
   Download,
@@ -286,15 +286,17 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
     }
   }, [initialScene]);
 
-  // Live BOM & Worktop Cutting calculation
+  // Defer heavy BOM & worktop cutting recalculation so UI / 3D drags stay responsive
+  const deferredScene = useDeferredValue(scene);
+
   const bom = useMemo(
-    () => generateSceneBOM(scene, catalogProducts, constructorSettings),
-    [scene, catalogProducts, constructorSettings]
+    () => generateSceneBOM(deferredScene, catalogProducts, constructorSettings),
+    [deferredScene, catalogProducts, constructorSettings]
   );
 
   const worktopCutting = useMemo(
-    () => computeKitchenWorktopCut(scene),
-    [scene]
+    () => computeKitchenWorktopCut(deferredScene),
+    [deferredScene]
   );
 
   // Filtered Catalog Hardware Lists for Click-to-Replace
@@ -587,7 +589,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
   };
 
   // Move module or obstacle in 3D scene via direct pointer drag (including switching between walls)
-  const handleMoveItemIn3D = (
+  const handleMoveItemIn3D = useCallback((
     id: string,
     kind: 'module' | 'obstacle',
     newPositionX: number,
@@ -645,7 +647,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
         };
       }
     });
-  };
+  }, []);
 
   // Swap two modules in the same tier & wall (recalculates their X positions cleanly)
   const handleSwapTwoKitchenModules = (modIdA: string, modIdB: string) => {
@@ -1254,38 +1256,44 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
 
   // Export .B3D
   const handleDownloadB3D = () => {
-    downloadB3DFile(bom.panels, bom.hardware, scene.projectName || 'Проект_3D');
+    const freshBom = generateSceneBOM(scene, catalogProducts, constructorSettings);
+    downloadB3DFile(freshBom.panels, freshBom.hardware, scene.projectName || 'Проект_3D');
     showToast('Файл .B3D (формат XBS Базис) сформирован и скачан');
   };
 
   const handleDownloadBazisScript = () => {
-    downloadBazisScriptFile(bom.panels, bom.hardware, scene.projectName || 'Проект_3D');
+    const freshBom = generateSceneBOM(scene, catalogProducts, constructorSettings);
+    downloadBazisScriptFile(freshBom.panels, freshBom.hardware, scene.projectName || 'Проект_3D');
     showToast('3D-скрипт Базис-Мебельщик (.js) скачан');
   };
 
   // Apply to Calculator (including automatic worktopCutting for "Раскрой столешниц")
   const handleTransferToCalculator = () => {
     if (!onApplyToCalculator) return;
-    const rawData = buildBazisRawDataFromPanels(bom.panels, bom.hardware);
+    const freshBom = generateSceneBOM(scene, catalogProducts, constructorSettings);
+    const freshWorktop = computeKitchenWorktopCut(scene);
+    const rawData = buildBazisRawDataFromPanels(freshBom.panels, freshBom.hardware);
     onApplyToCalculator({
       rawData,
-      panels: bom.panels,
-      hardware: bom.hardware,
+      panels: freshBom.panels,
+      hardware: freshBom.hardware,
       scene,
-      worktopCutting,
+      worktopCutting: freshWorktop,
     });
   };
 
   // Direct Save Project
   const handleSaveProject = () => {
     if (!onSaveProjectDirect) return;
-    const rawData = buildBazisRawDataFromPanels(bom.panels, bom.hardware);
+    const freshBom = generateSceneBOM(scene, catalogProducts, constructorSettings);
+    const freshWorktop = computeKitchenWorktopCut(scene);
+    const rawData = buildBazisRawDataFromPanels(freshBom.panels, freshBom.hardware);
     onSaveProjectDirect({
       rawData,
-      panels: bom.panels,
-      hardware: bom.hardware,
+      panels: freshBom.panels,
+      hardware: freshBom.hardware,
       scene,
-      worktopCutting,
+      worktopCutting: freshWorktop,
     });
     setLastAutoSavedAt(new Date().toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' }));
     showToast('3D проект сохранен в «Проекты»');
@@ -1300,7 +1308,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
         rawData,
         panels: bom.panels,
         hardware: bom.hardware,
-        scene,
+        scene: deferredScene,
         worktopCutting,
       });
       setLastAutoSavedAt(
@@ -1314,7 +1322,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
       window.clearTimeout(debounceTimer);
       window.clearInterval(fiveMinInterval);
     };
-  }, [scene, bom, worktopCutting, isWidgetMode, onAutoSaveProject]);
+  }, [deferredScene, bom, worktopCutting, isWidgetMode, onAutoSaveProject]);
 
   // B2C Widget Submit
   const handleWidgetSubmit = async (e: React.FormEvent) => {
@@ -1322,7 +1330,8 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
     if (!clientName.trim() || !clientPhone.trim()) return;
     setWidgetSubmitting(true);
     try {
-      const rawData = buildBazisRawDataFromPanels(bom.panels, bom.hardware);
+      const freshBom = generateSceneBOM(scene, catalogProducts, constructorSettings);
+      const rawData = buildBazisRawDataFromPanels(freshBom.panels, freshBom.hardware);
       const res = await fetch(`/api/widget/constructor/${companyId}/submit`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1332,11 +1341,11 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
           clientComment: clientComment.trim(),
           projectName: scene.projectName || `Заявка с сайта (${clientName.trim()})`,
           scene,
-          panels: bom.panels,
-          hardware: bom.hardware,
+          panels: freshBom.panels,
+          hardware: freshBom.hardware,
           rawData,
-          totalAreaM2: bom.totalAreaM2,
-          facadeAreaM2: bom.facadeAreaM2,
+          totalAreaM2: freshBom.totalAreaM2,
+          facadeAreaM2: freshBom.facadeAreaM2,
         }),
       });
       if (res.ok) {
@@ -1353,6 +1362,141 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
 
   const widgetUrl = `${window.location.origin}/widget/constructor/${companyId}`;
   const iframeSnippet = `<iframe src="${widgetUrl}" width="100%" height="780" style="border:none;border-radius:16px;box-shadow:0 10px 30px rgba(0,0,0,0.08);" allow="fullscreen"></iframe>`;
+
+  // Stable callbacks for React.memo(SceneViewport3D)
+  const viewportHandlersRef = useRef({
+    onSelect: (
+      id: string | null,
+      kind?: 'module' | 'obstacle' | 'section',
+      screenPos?: { x: number; y: number },
+      ctrlKey?: boolean
+    ) => {
+      if (id && kind === 'module' && ctrlKey) {
+        setRadialMenuPos(null);
+        setMultiSelectedIds((prev) => {
+          const base = prev.length > 0 ? prev : selectedId && selectedKind === 'module' ? [selectedId] : [];
+          if (base.includes(id)) {
+            return base.filter((item) => item !== id);
+          }
+          const next = [...base, id];
+          showToast(`Выделено модулей: ${next.length}. Нажмите «Выровнять» в верхней панели`);
+          return next;
+        });
+        if (!selectedId) {
+          setSelectedId(id);
+          setSelectedKind('module');
+        }
+        return;
+      }
+
+      setSelectedId(id);
+      if (kind) setSelectedKind(kind);
+      if (id && kind === 'module') {
+        setMultiSelectedIds([id]);
+      } else {
+        setMultiSelectedIds([]);
+      }
+      if (id && kind === 'module' && screenPos) {
+        setRadialMenuPos({ ...screenPos, modId: id });
+      } else if (id && kind === 'obstacle') {
+        setRadialMenuPos(null);
+        setIsInspectorOpen(true);
+      } else if (!id) {
+        setRadialMenuPos(null);
+        setIsMoveHudActive(false);
+      }
+    },
+    onDoubleClickItem: (id: string, kind?: 'module' | 'obstacle' | 'section') => {
+      setSelectedId(id);
+      if (kind) setSelectedKind(kind);
+      setRadialMenuPos(null);
+      setIsInspectorOpen(true);
+      showToast('Свойства открыты в инспекторе справа');
+    },
+    onDropLibraryItem: (posX: number, elevY: number, wall: 'center' | 'left' | 'right') => {
+      if (!draggedLibraryPayload) return;
+      if (draggedLibraryPayload.kind === 'module') {
+        handleAddKitchenModule(draggedLibraryPayload.tpl, posX, wall);
+      } else {
+        handleAddObstacle(draggedLibraryPayload.tpl, posX, elevY, wall);
+      }
+      setDraggedLibraryPayload(null);
+    },
+  });
+  viewportHandlersRef.current = {
+    onSelect: (id, kind, screenPos, ctrlKey) => {
+      if (id && kind === 'module' && ctrlKey) {
+        setRadialMenuPos(null);
+        setMultiSelectedIds((prev) => {
+          const base = prev.length > 0 ? prev : selectedId && selectedKind === 'module' ? [selectedId] : [];
+          if (base.includes(id)) {
+            return base.filter((item) => item !== id);
+          }
+          const next = [...base, id];
+          showToast(`Выделено модулей: ${next.length}. Нажмите «Выровнять» в верхней панели`);
+          return next;
+        });
+        if (!selectedId) {
+          setSelectedId(id);
+          setSelectedKind('module');
+        }
+        return;
+      }
+
+      setSelectedId(id);
+      if (kind) setSelectedKind(kind);
+      if (id && kind === 'module') {
+        setMultiSelectedIds([id]);
+      } else {
+        setMultiSelectedIds([]);
+      }
+      if (id && kind === 'module' && screenPos) {
+        setRadialMenuPos({ ...screenPos, modId: id });
+      } else if (id && kind === 'obstacle') {
+        setRadialMenuPos(null);
+        setIsInspectorOpen(true);
+      } else if (!id) {
+        setRadialMenuPos(null);
+        setIsMoveHudActive(false);
+      }
+    },
+    onDoubleClickItem: (id, kind) => {
+      setSelectedId(id);
+      if (kind) setSelectedKind(kind);
+      setRadialMenuPos(null);
+      setIsInspectorOpen(true);
+      showToast('Свойства открыты в инспекторе справа');
+    },
+    onDropLibraryItem: (posX, elevY, wall) => {
+      if (!draggedLibraryPayload) return;
+      if (draggedLibraryPayload.kind === 'module') {
+        handleAddKitchenModule(draggedLibraryPayload.tpl, posX, wall);
+      } else {
+        handleAddObstacle(draggedLibraryPayload.tpl, posX, elevY, wall);
+      }
+      setDraggedLibraryPayload(null);
+    },
+  };
+
+  const handleViewportSelect = useCallback(
+    (
+      id: string | null,
+      kind?: 'module' | 'obstacle' | 'section',
+      screenPos?: { x: number; y: number },
+      ctrlKey?: boolean
+    ) => viewportHandlersRef.current.onSelect(id, kind, screenPos, ctrlKey),
+    []
+  );
+  const handleViewportDoubleClick = useCallback(
+    (id: string, kind?: 'module' | 'obstacle' | 'section') =>
+      viewportHandlersRef.current.onDoubleClickItem(id, kind),
+    []
+  );
+  const handleViewportDropLibraryItem = useCallback(
+    (posX: number, elevY: number, wall: 'center' | 'left' | 'right') =>
+      viewportHandlersRef.current.onDropLibraryItem(posX, elevY, wall),
+    []
+  );
 
   return (
     <div className="flex flex-col w-full h-full min-h-[740px] bg-slate-50 text-slate-900 rounded-2xl border border-slate-200 shadow-xl overflow-hidden">
@@ -3122,7 +3266,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
           {/* Floating Viewport Toolbar */}
           <div className="absolute top-3 left-3 right-3 z-10 flex flex-wrap items-center justify-between gap-2 pointer-events-none">
             {/* Camera View Presets */}
-            <div className="flex items-center gap-1 bg-white/90 backdrop-blur-md p-1 rounded-xl shadow-sm border border-slate-200/80 pointer-events-auto">
+            <div className="flex items-center gap-1 bg-white/95 p-1 rounded-xl shadow-sm border border-slate-200/80 pointer-events-auto">
               {(
                 [
                   { id: '3d', label: '3D Вид' },
@@ -3149,7 +3293,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
 
             {/* Quick Rotate Wall Floating Toolbar when a module is selected */}
             {scene.mode === 'kitchen' && selectedKitchenModule && (
-              <div className="flex items-center gap-1 bg-white/95 backdrop-blur-md p-1 rounded-xl shadow-md border border-amber-300 pointer-events-auto">
+              <div className="flex items-center gap-1 bg-white/95 p-1 rounded-xl shadow-md border border-amber-300 pointer-events-auto">
                 <span className="flex items-center gap-1 px-2 py-0.5 text-xs font-bold text-amber-900">
                   <RotateCcw className="w-3.5 h-3.5 text-amber-600" />
                   <span className="hidden xl:inline">Стена:</span>
@@ -3202,7 +3346,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
             )}
 
             {/* Interactive View Toggles (Open Doors / X-Ray / Photorealism / Multi-Align / Properties) */}
-            <div className="flex items-center gap-1.5 bg-white/90 backdrop-blur-md p-1 rounded-xl shadow-sm border border-slate-200/80 pointer-events-auto flex-wrap">
+            <div className="flex items-center gap-1.5 bg-white/95 p-1 rounded-xl shadow-sm border border-slate-200/80 pointer-events-auto flex-wrap">
               {multiSelectedIds.length >= 2 && (
                 <button
                   type="button"
@@ -3283,62 +3427,11 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
               scene={scene}
               selectedId={selectedId}
               multiSelectedIds={multiSelectedIds}
-              onSelect={(id, kind, screenPos, ctrlKey) => {
-                if (id && kind === 'module' && ctrlKey) {
-                  setRadialMenuPos(null);
-                  setMultiSelectedIds((prev) => {
-                    const base = prev.length > 0 ? prev : selectedId && selectedKind === 'module' ? [selectedId] : [];
-                    if (base.includes(id)) {
-                      return base.filter((item) => item !== id);
-                    }
-                    const next = [...base, id];
-                    showToast(
-                      `Выделено модулей: ${next.length}. Нажмите «Выровнять» в верхней панели`
-                    );
-                    return next;
-                  });
-                  if (!selectedId) {
-                    setSelectedId(id);
-                    setSelectedKind('module');
-                  }
-                  return;
-                }
-
-                setSelectedId(id);
-                if (kind) setSelectedKind(kind);
-                if (id && kind === 'module') {
-                  setMultiSelectedIds([id]);
-                } else {
-                  setMultiSelectedIds([]);
-                }
-                if (id && kind === 'module' && screenPos) {
-                  setRadialMenuPos({ ...screenPos, modId: id });
-                } else if (id && kind === 'obstacle') {
-                  setRadialMenuPos(null);
-                  setIsInspectorOpen(true);
-                } else if (!id) {
-                  setRadialMenuPos(null);
-                  setIsMoveHudActive(false);
-                }
-              }}
-              onDoubleClickItem={(id, kind) => {
-                setSelectedId(id);
-                if (kind) setSelectedKind(kind);
-                setRadialMenuPos(null);
-                setIsInspectorOpen(true);
-                showToast('Свойства открыты в инспекторе справа');
-              }}
+              onSelect={handleViewportSelect}
+              onDoubleClickItem={handleViewportDoubleClick}
               onMoveItem={handleMoveItemIn3D}
               draggedLibraryItem={draggedPreviewItem}
-              onDropLibraryItem={(posX, elevY, wall) => {
-                if (!draggedLibraryPayload) return;
-                if (draggedLibraryPayload.kind === 'module') {
-                  handleAddKitchenModule(draggedLibraryPayload.tpl, posX, wall);
-                } else {
-                  handleAddObstacle(draggedLibraryPayload.tpl, posX, elevY, wall);
-                }
-                setDraggedLibraryPayload(null);
-              }}
+              onDropLibraryItem={handleViewportDropLibraryItem}
               doorsOpen={doorsOpen}
               xrayMode={xrayMode}
               photorealMode={photorealMode}
@@ -3413,7 +3506,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
               scene.kitchen.obstacles.length === 0 &&
               !draggedLibraryPayload && (
                 <div className="absolute inset-x-0 bottom-6 flex justify-center pointer-events-none px-4">
-                  <div className="bg-white/95 backdrop-blur-md border border-slate-200/90 shadow-lg rounded-2xl px-4 py-3 flex flex-wrap items-center gap-3 pointer-events-auto max-w-xl">
+                  <div className="bg-white/95 border border-slate-200/90 shadow-lg rounded-2xl px-4 py-3 flex flex-wrap items-center gap-3 pointer-events-auto max-w-xl">
                     <div className="text-xs text-slate-700 flex-1 min-w-[220px]">
                       <div className="font-bold text-slate-900">
                         Стена готова к расстановке модулей
@@ -3436,7 +3529,7 @@ export const FurnitureConstructor3D: React.FC<FurnitureConstructor3DProps> = ({
 
           {/* Bottom Quick Module Strip with Drag-to-Reorder & Left/Right Swap (for Kitchen mode) */}
           {scene.mode === 'kitchen' && scene.kitchen.modules.length > 0 && (
-            <div className="bg-white/95 backdrop-blur-md border-t border-slate-200 px-3 py-2 flex items-center gap-2 overflow-x-auto">
+            <div className="bg-white/95 border-t border-slate-200 px-3 py-2 flex items-center gap-2 overflow-x-auto">
               <span className="text-[11px] font-bold text-slate-400 uppercase shrink-0">
                 Порядок модулей (перетащите или меняйте местами):
               </span>

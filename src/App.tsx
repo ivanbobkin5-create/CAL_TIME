@@ -25,6 +25,12 @@ import { motion, AnimatePresence } from "motion/react";
 import * as ReactDOM from "react-dom";
 import { formatPhoneNumber, transliterate } from "./lib/utils";
 import { buildProjectsSummary } from "./lib/projectSummary";
+import {
+  resolveMaterialPrice,
+  getCleanCategoryName,
+  getCleanMillingName,
+  packDetails,
+} from "../shared/calculatorCore";
 
 import Papa from "papaparse";
 import * as XLSX from "xlsx";
@@ -260,71 +266,7 @@ const switchLayout = (text: string) => {
   return [text.toLowerCase(), switchedEn, switchedRu];
 };
 
-const resolveMaterialPrice = (decor: string, thickness: string | number, prices: any) => {
-  if (!decor || !prices) return 0;
-  const thickStr = String(thickness || "16");
-
-  if (thickStr === "16") {
-    const keysToCheck = [
-      decor,
-      decor.replace(" ", "|"),
-      decor.replace(/ /g, "|"),
-    ];
-    for (const key of keysToCheck) {
-      if (prices[key] !== undefined && prices[key] !== null && prices[key] !== 0) {
-        return prices[key];
-      }
-    }
-    return 0;
-  }
-
-  const keysToCheck = [
-    `${decor}|${thickStr}`,
-    `${decor.replace(" ", "|")}|${thickStr}`,
-    `${decor.replace(/ /g, "|")}|${thickStr}`,
-  ];
-  for (const key of keysToCheck) {
-    if (prices[key] !== undefined && prices[key] !== null && prices[key] !== 0) {
-      return prices[key];
-    }
-  }
-  return 0;
-};
-
-const getCleanCategoryName = (category: string) => {
-  if (!category) return "";
-  const cat = category.toLowerCase().trim();
-  if (cat === "c1" || cat === "e1" || cat === "1") return "Категория 1";
-  if (cat === "c2" || cat === "e2" || cat === "2") return "Категория 2";
-  if (cat === "c3" || cat === "e3" || cat === "3") return "Категория 3";
-  if (cat === "c4" || cat === "4") return "Категория 4";
-  if (cat === "c5" || cat === "5") return "Категория 5";
-  if (/^[ce]\d+$/i.test(category)) {
-    return `Категория ${category.replace(/^[ceCE]/, "")}`;
-  }
-  return category;
-};
-
-const getCleanMillingName = (milling: string) => {
-  if (!milling) return "";
-  const mill = milling.toLowerCase().trim();
-  if (mill === "m1" || mill === "em1" || mill === "мыло") return "Фрезеровка мыло";
-  if (mill === "m2" || mill === "em2" || mill === "фрезеровка тип 1") return "Фрезеровка тип 1";
-  if (mill === "m3" || mill === "фрезеровка тип 2") return "Фрезеровка тип 2";
-  if (mill === "m4" || mill === "фрезеровка тип 3") return "Фрезеровка тип 3";
-  if (mill === "m5" || mill === "фрезеровка тип 4") return "Фрезеровка тип 4";
-  if (/^[em]\d+$/i.test(milling)) {
-    const numPart = milling.replace(/^[a-zA-Z]+/, "");
-    if (numPart === "1") {
-      return "Фрезеровка мыло";
-    }
-    return `Фрезеровка ТИП ${numPart}`;
-  }
-  if (!/^фрезеровка/i.test(mill)) {
-    return `Фрезеровка ${milling}`;
-  }
-  return milling;
-};
+// resolveMaterialPrice, getCleanCategoryName, getCleanMillingName are imported from ../shared/calculatorCore
 
 import {
   RegistrationForm,
@@ -346,6 +288,7 @@ import { ERPEdgeConsoleView } from "./components/ERP/views/ERPEdgeConsoleView";
 import { PublicPackageView } from "./components/PublicPackageView";
 import { ERPSettingsTab } from "./components/Settings/ERPSettingsTab";
 import { Constructor3DSettingsTab } from "./components/Constructor3D/Constructor3DSettingsTab";
+import { VkAiBotSettingsTab } from "./components/Settings/VkAiBotSettingsTab";
 import { Supplier, ProcurementSettings } from "./types";
 import { SuppliersSettings } from "./components/Admin/SuppliersSettings";
 import { ProcurementView } from "./components/Procurement/ProcurementView";
@@ -484,7 +427,8 @@ import {
   RussianRuble,
   Boxes,
   Box,
-  KeyRound
+  KeyRound,
+  Bot
 } from "lucide-react";
 
 // --- START OF OFFLINE CACHE AND SYNC ENGINE ---
@@ -4678,435 +4622,7 @@ const findBrandConfig = (searchName: string) => {
   };
 };
 
-// Optimized Packing Algorithm with 'First Fit' across all sheets
-const packDetails = (
-  details: Detail[],
-  sheetWidth: number,
-  sheetHeight: number,
-  kerf: number = 4,
-  allowRotation: boolean = false,
-  mode: "nesting" | "saw" = "saw",
-  isTextureAligned: boolean = false,
-) => {
-  const sheets: Detail[][] = [];
-
-  // Preserve real part dimensions (never silently clamp oversized parts like 2700 -> 2044).
-  // When "Умная текстура" (isTextureAligned) is not enabled and the part is not manually rotated,
-  // orient the longer side along the sheet's longer axis (e.g. 2800 mm instead of 2070 mm).
-  const isSheetLandscape = sheetWidth >= sheetHeight;
-  const preprocessedDetails = details.map((d) => {
-    const base: Detail = {
-      ...d,
-      origWidth: d.origWidth ?? d.width,
-      origHeight: d.origHeight ?? d.height,
-    };
-    const isLongAxisMismatch =
-      (isSheetLandscape && base.height > base.width) ||
-      (!isSheetLandscape && base.width > base.height);
-    if (!isTextureAligned && !base.manuallyRotated && isLongAxisMismatch) {
-      return {
-        ...base,
-        width: base.height,
-        height: base.width,
-        rotated: !base.rotated,
-      };
-    }
-    return base;
-  });
-
-  // Sort by area descending for better packing, tie-break by max dimension
-  const sortedDetails = [...preprocessedDetails].sort((a, b) => {
-    const areaA = a.width * a.height;
-    const areaB = b.width * b.height;
-    if (areaB !== areaA) return areaB - areaA;
-    const maxDimA = Math.max(a.width, a.height);
-    const maxDimB = Math.max(b.width, b.height);
-    return maxDimB - maxDimA;
-  });
-
-  if (mode === "saw") {
-    // Saw Center: Shelf packing with First Fit across sheets
-    interface Shelf {
-      y: number;
-      height: number;
-      usedX: number;
-    }
-    const sheetShelves: Shelf[][] = [];
-
-    for (const detail of sortedDetails) {
-      let placed = false;
-      const lockTextureDirection = Boolean(isTextureAligned);
-      const physicallyMustRotate = (detail.width + kerf > sheetWidth || detail.height + kerf > sheetHeight) &&
-        (detail.height + kerf <= sheetWidth && detail.width + kerf <= sheetHeight);
-      const canRotateDetail = physicallyMustRotate || (detail.manuallyRotated ? false : (lockTextureDirection ? false : (allowRotation || detail.canRotate)));
-
-      // 1. Try to fit on ANY existing shelf on existing sheets
-      for (let sIdx = 0; sIdx < sheets.length; sIdx++) {
-        const shelves = sheetShelves[sIdx];
-        for (const shelf of shelves) {
-          const normalFits = detail.height <= shelf.height && shelf.usedX + detail.width + kerf <= sheetWidth;
-          if (normalFits) {
-            sheets[sIdx].push({
-              ...detail,
-              width: detail.width,
-              height: detail.height,
-              packedX: shelf.usedX,
-              packedY: shelf.y,
-              label: `${detail.width}x${detail.height}`,
-              rotated: Boolean(detail.rotated),
-            });
-            shelf.usedX += detail.width + kerf;
-            placed = true;
-            break;
-          }
-
-          const rotatedFits = canRotateDetail && detail.width <= shelf.height && shelf.usedX + detail.height + kerf <= sheetWidth;
-          if (rotatedFits) {
-            sheets[sIdx].push({
-              ...detail,
-              width: detail.height,
-              height: detail.width,
-              packedX: shelf.usedX,
-              packedY: shelf.y,
-              label: `${detail.height}x${detail.width}`,
-              rotated: !detail.rotated,
-            });
-            shelf.usedX += detail.height + kerf;
-            placed = true;
-            break;
-          }
-        }
-        if (placed) break;
-
-        // 2. Try creating a NEW shelf on this sheet
-        const lastShelf = shelves[shelves.length - 1];
-        const nextY = lastShelf ? lastShelf.y + lastShelf.height + kerf : 0;
-
-        const normalFitsNew = nextY + detail.height + kerf <= sheetHeight && detail.width + kerf <= sheetWidth;
-        if (normalFitsNew) {
-          const newShelf = { y: nextY, height: detail.height, usedX: detail.width + kerf };
-          shelves.push(newShelf);
-          sheets[sIdx].push({
-            ...detail,
-            width: detail.width,
-            height: detail.height,
-            packedX: 0,
-            packedY: nextY,
-            label: `${detail.width}x${detail.height}`,
-            rotated: Boolean(detail.rotated),
-          });
-          placed = true;
-          break;
-        }
-
-        const rotatedFitsNew = canRotateDetail && nextY + detail.width + kerf <= sheetHeight && detail.height + kerf <= sheetWidth;
-        if (rotatedFitsNew) {
-          const newShelf = { y: nextY, height: detail.width, usedX: detail.height + kerf };
-          shelves.push(newShelf);
-          sheets[sIdx].push({
-            ...detail,
-            width: detail.height,
-            height: detail.width,
-            packedX: 0,
-            packedY: nextY,
-            label: `${detail.height}x${detail.width}`,
-            rotated: !detail.rotated,
-          });
-          placed = true;
-          break;
-        }
-      }
-
-      // 3. Create a NEW sheet if not placed
-      if (!placed) {
-        const normalFitsNewSheet = detail.width + kerf <= sheetWidth && detail.height + kerf <= sheetHeight;
-        if (normalFitsNewSheet) {
-          sheets.push([
-            {
-              ...detail,
-              width: detail.width,
-              height: detail.height,
-              packedX: 0,
-              packedY: 0,
-              label: `${detail.width}x${detail.height}`,
-              rotated: Boolean(detail.rotated),
-            },
-          ]);
-          sheetShelves.push([{ y: 0, height: detail.height, usedX: detail.width + kerf }]);
-          placed = true;
-        } else {
-          const rotatedFitsNewSheet = canRotateDetail && detail.height + kerf <= sheetWidth && detail.width + kerf <= sheetHeight;
-          if (rotatedFitsNewSheet) {
-            sheets.push([
-              {
-                ...detail,
-                width: detail.height,
-                height: detail.width,
-                packedX: 0,
-                packedY: 0,
-                label: `${detail.height}x${detail.width}`,
-                rotated: !detail.rotated,
-              },
-            ]);
-            sheetShelves.push([{ y: 0, height: detail.width, usedX: detail.height + kerf }]);
-            placed = true;
-          }
-        }
-        // Oversized part that cannot fit on any sheet even rotated: keep real dims on dedicated sheet
-        if (!placed) {
-          const flipOversized =
-            !isTextureAligned &&
-            !detail.manuallyRotated &&
-            ((isSheetLandscape && detail.height > detail.width) ||
-              (!isSheetLandscape && detail.width > detail.height));
-          const ovW = flipOversized ? detail.height : detail.width;
-          const ovH = flipOversized ? detail.width : detail.height;
-          sheets.push([
-            {
-              ...detail,
-              width: ovW,
-              height: ovH,
-              packedX: 0,
-              packedY: 0,
-              label: `${ovW}x${ovH}`,
-              rotated: flipOversized ? !detail.rotated : Boolean(detail.rotated),
-              oversized: true,
-            },
-          ]);
-          sheetShelves.push([{ y: 0, height: ovH, usedX: ovW + kerf }]);
-          placed = true;
-        }
-      }
-    }
-  } else {
-    // Nesting: 2D Bin Packing using Maximal Rectangles (MaxRects) with Best Short Side Fit (BSSF)
-    interface Rect {
-      x: number;
-      y: number;
-      w: number;
-      h: number;
-    }
-
-    const pruneFreeList = (freeRects: Rect[]) => {
-      for (let i = 0; i < freeRects.length; i++) {
-        for (let j = i + 1; j < freeRects.length; j++) {
-          const a = freeRects[i];
-          const b = freeRects[j];
-          // If b is completely contained in a, prune b
-          if (b.x >= a.x && b.y >= a.y && b.x + b.w <= a.x + a.w && b.y + b.h <= a.y + a.h) {
-            freeRects.splice(j, 1);
-            j--;
-          } else if (a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h) {
-            // If a is completely contained in b, prune a
-            freeRects.splice(i, 1);
-            i--;
-            break;
-          }
-        }
-      }
-    };
-
-    const splitFreeRect = (freeRects: Rect[], placed: Rect): Rect[] => {
-      const newRects: Rect[] = [];
-      for (let i = 0; i < freeRects.length; i++) {
-        const r = freeRects[i];
-        // Check intersection with placed rectangle
-        if (
-          placed.x < r.x + r.w &&
-          placed.x + placed.w > r.x &&
-          placed.y < r.y + r.h &&
-          placed.y + placed.h > r.y
-        ) {
-          // Left portion
-          if (placed.x > r.x && placed.x < r.x + r.w) {
-            newRects.push({ x: r.x, y: r.y, w: placed.x - r.x, h: r.h });
-          }
-          // Right portion
-          if (placed.x + placed.w < r.x + r.w) {
-            newRects.push({
-              x: placed.x + placed.w,
-              y: r.y,
-              w: r.x + r.w - (placed.x + placed.w),
-              h: r.h,
-            });
-          }
-          // Top portion
-          if (placed.y > r.y && placed.y < r.y + r.h) {
-            newRects.push({ x: r.x, y: r.y, w: r.w, h: placed.y - r.y });
-          }
-          // Bottom portion (spans full width of r!)
-          if (placed.y + placed.h < r.y + r.h) {
-            newRects.push({
-              x: r.x,
-              y: placed.y + placed.h,
-              w: r.w,
-              h: r.y + r.h - (placed.y + placed.h),
-            });
-          }
-        } else {
-          newRects.push(r);
-        }
-      }
-      pruneFreeList(newRects);
-      return newRects;
-    };
-
-    const sheetFreeRects: Rect[][] = [];
-
-    for (const detail of sortedDetails) {
-      let placed = false;
-      const lockTextureDirection = Boolean(isTextureAligned);
-      const physicallyMustRotate =
-        (detail.width + kerf > sheetWidth || detail.height + kerf > sheetHeight) &&
-        detail.height + kerf <= sheetWidth &&
-        detail.width + kerf <= sheetHeight;
-      const canRotateDetail =
-        physicallyMustRotate ||
-        (detail.manuallyRotated
-          ? false
-          : lockTextureDirection
-            ? false
-            : allowRotation || detail.canRotate);
-
-      // 1. Try to fit in ANY free rectangle on existing sheets (First Fit across sheets with Best Short Side Fit)
-      for (let sIdx = 0; sIdx < sheets.length; sIdx++) {
-        const freeRects = sheetFreeRects[sIdx];
-        let bestRect: Rect | null = null;
-        let bestRotated = false;
-        let bestShortSide = Infinity;
-        let bestLongSide = Infinity;
-
-        for (let i = 0; i < freeRects.length; i++) {
-          const r = freeRects[i];
-
-          // Check normal orientation
-          if (detail.width + kerf <= r.w && detail.height + kerf <= r.h) {
-            const remW = r.w - (detail.width + kerf);
-            const remH = r.h - (detail.height + kerf);
-            const shortSide = Math.min(remW, remH);
-            const longSide = Math.max(remW, remH);
-            if (
-              shortSide < bestShortSide ||
-              (shortSide === bestShortSide && longSide < bestLongSide) ||
-              (shortSide === bestShortSide &&
-                longSide === bestLongSide &&
-                (r.y < (bestRect?.y ?? Infinity) ||
-                  (r.y === (bestRect?.y ?? Infinity) && r.x < (bestRect?.x ?? Infinity))))
-            ) {
-              bestShortSide = shortSide;
-              bestLongSide = longSide;
-              bestRect = r;
-              bestRotated = false;
-            }
-          }
-
-          // Check rotated orientation
-          if (canRotateDetail && detail.height + kerf <= r.w && detail.width + kerf <= r.h) {
-            const remW = r.w - (detail.height + kerf);
-            const remH = r.h - (detail.width + kerf);
-            const shortSide = Math.min(remW, remH);
-            const longSide = Math.max(remW, remH);
-            if (
-              shortSide < bestShortSide ||
-              (shortSide === bestShortSide && longSide < bestLongSide) ||
-              (shortSide === bestShortSide &&
-                longSide === bestLongSide &&
-                (r.y < (bestRect?.y ?? Infinity) ||
-                  (r.y === (bestRect?.y ?? Infinity) && r.x < (bestRect?.x ?? Infinity))))
-            ) {
-              bestShortSide = shortSide;
-              bestLongSide = longSide;
-              bestRect = r;
-              bestRotated = true;
-            }
-          }
-        }
-
-        if (bestRect) {
-          const w = bestRotated ? detail.height : detail.width;
-          const h = bestRotated ? detail.width : detail.height;
-
-          sheets[sIdx].push({
-            ...detail,
-            width: w,
-            height: h,
-            packedX: bestRect.x,
-            packedY: bestRect.y,
-            label: `${w}x${h}`,
-            rotated: bestRotated ? !detail.rotated : Boolean(detail.rotated),
-          });
-
-          const occW = Math.min(w + kerf, sheetWidth - bestRect.x);
-          const occH = Math.min(h + kerf, sheetHeight - bestRect.y);
-          sheetFreeRects[sIdx] = splitFreeRect(sheetFreeRects[sIdx], {
-            x: bestRect.x,
-            y: bestRect.y,
-            w: occW,
-            h: occH,
-          });
-          placed = true;
-          break;
-        }
-      }
-
-      // 2. Create a NEW sheet if not placed on any existing sheet
-      if (!placed) {
-        const normalFitsSheet = detail.width + kerf <= sheetWidth && detail.height + kerf <= sheetHeight;
-        const rotatedFitsSheet = canRotateDetail && detail.height + kerf <= sheetWidth && detail.width + kerf <= sheetHeight;
-
-        if (normalFitsSheet || rotatedFitsSheet) {
-          const useRotated = !normalFitsSheet ? true : false;
-          const w = useRotated ? detail.height : detail.width;
-          const h = useRotated ? detail.width : detail.height;
-
-          sheets.push([
-            {
-              ...detail,
-              width: w,
-              height: h,
-              packedX: 0,
-              packedY: 0,
-              label: `${w}x${h}`,
-              rotated: useRotated ? !detail.rotated : Boolean(detail.rotated),
-            },
-          ]);
-
-          let free: Rect[] = [{ x: 0, y: 0, w: sheetWidth, h: sheetHeight }];
-          const occW = Math.min(w + kerf, sheetWidth);
-          const occH = Math.min(h + kerf, sheetHeight);
-          free = splitFreeRect(free, { x: 0, y: 0, w: occW, h: occH });
-          sheetFreeRects.push(free);
-          placed = true;
-        } else {
-          // Oversized part that cannot fit on any sheet even rotated: keep real dims on dedicated sheet
-          const flipOversized =
-            !isTextureAligned &&
-            !detail.manuallyRotated &&
-            ((isSheetLandscape && detail.height > detail.width) ||
-              (!isSheetLandscape && detail.width > detail.height));
-          const ovW = flipOversized ? detail.height : detail.width;
-          const ovH = flipOversized ? detail.width : detail.height;
-          sheets.push([
-            {
-              ...detail,
-              width: ovW,
-              height: ovH,
-              packedX: 0,
-              packedY: 0,
-              label: `${ovW}x${ovH}`,
-              rotated: flipOversized ? !detail.rotated : Boolean(detail.rotated),
-              oversized: true,
-            },
-          ]);
-          sheetFreeRects.push([]);
-          placed = true;
-        }
-      }
-    }
-  }
-
-  return sheets;
-};
+// packDetails is imported from ../shared/calculatorCore so both frontend and MCP backend share the exact same sheet packing engine.
 
 const FacadePriceGrid = ({
   title,
@@ -20767,12 +20283,12 @@ const SettingsView = ({
   const canUseConstructor3D = Boolean(isConstructor3DAllowed ?? (companyData?.id === "e5om9lzxh"));
   const [newCategory, setNewCategory] = useState("");
   const [activeSubTab, setActiveSubTabState] = useState<
-    "general" | "services" | "production" | "erp" | "account" | "facades" | "bitrix24" | "promotions" | "suppliers" | "specification" | "landing" | "catalog" | "products" | "mapping" | "constructor3d"
+    "general" | "services" | "production" | "erp" | "account" | "facades" | "bitrix24" | "vk_ai_bot" | "promotions" | "suppliers" | "specification" | "landing" | "catalog" | "products" | "mapping" | "constructor3d"
   >(() => {
     try {
       const saved = localStorage.getItem("meb_settings_subtab");
       const allowed = [
-        "general", "services", "production", "erp", "account", "facades", "bitrix24", "promotions", "suppliers", "specification", "landing", "catalog", "products", "mapping",
+        "general", "services", "production", "erp", "account", "facades", "bitrix24", "vk_ai_bot", "promotions", "suppliers", "specification", "landing", "catalog", "products", "mapping",
         ...(canUseConstructor3D ? ["constructor3d"] : []),
       ];
       if (saved && allowed.includes(saved)) return saved as any;
@@ -21587,6 +21103,7 @@ const SettingsView = ({
           { id: "products", label: "Товары", icon: Package },
           { id: "catalog", label: "Готовая мебель (Меню)", icon: Layers },
           { id: "bitrix24", label: "Bitrix24", icon: Link },
+          { id: "vk_ai_bot", label: "Бот ВКонтакте (ИИ)", icon: Bot },
           { id: "suppliers", label: "Поставщики", icon: Database },
           { id: "mapping", label: "Соответствие учета", icon: ArrowLeftRight },
           ...(canUseConstructor3D ? [{ id: "constructor3d", label: "3D Конструктор и Виджет", icon: Box }] : []),
@@ -21610,6 +21127,13 @@ const SettingsView = ({
       </div>
 
       <div className="bg-white rounded-3xl border border-gray-100 shadow-sm p-8 space-y-12">
+        {activeSubTab === "vk_ai_bot" && (
+          <VkAiBotSettingsTab
+            companyId={companyData?.id}
+            companyData={companyData}
+            showAlert={showAlert}
+          />
+        )}
         {activeSubTab === "constructor3d" && canUseConstructor3D && (
           <Constructor3DSettingsTab
             companyData={companyData}
@@ -21644,6 +21168,7 @@ const SettingsView = ({
             companyData={companyData}
             setCompanyData={setCompanyData}
             productCategories={productCategories}
+            catalogProducts={catalogProducts}
             onSaveSettings={() => onSaveSettings(false)}
             showAlert={showAlert}
           />

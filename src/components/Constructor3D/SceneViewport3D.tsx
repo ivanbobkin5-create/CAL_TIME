@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 import {
   ConstructorSceneData,
   KitchenModuleItem,
@@ -59,18 +60,84 @@ const MM_TO_M = 0.001; // 1000mm = 1.0 unit in Three.js
 
 let GLOBAL_SUPPRESS_EDGES = false;
 
-function createEdgeLines(geometry: THREE.BufferGeometry, color = 0x1e242b, opacity = 0.32) {
-  const effectiveOpacity = GLOBAL_SUPPRESS_EDGES ? 0 : opacity;
-  const edges = new THREE.EdgesGeometry(geometry);
-  const line = new THREE.LineSegments(
-    edges,
-    new THREE.LineBasicMaterial({
+// Shared immutable unit geometries reused across all boxes & edge contours
+const UNIT_BOX_GEOMETRY = new THREE.BoxGeometry(1, 1, 1);
+UNIT_BOX_GEOMETRY.userData = { shared: true };
+
+const UNIT_BOX_EDGES_GEOMETRY = new THREE.EdgesGeometry(UNIT_BOX_GEOMETRY);
+(UNIT_BOX_EDGES_GEOMETRY as any).userData = { shared: true };
+
+const EDGE_MATERIAL_POOL = new Map<string, THREE.LineBasicMaterial>();
+const STD_MATERIAL_POOL = new Map<string, THREE.MeshStandardMaterial>();
+
+function getSharedEdgeMaterial(color = 0x1e242b, opacity = 0.32): THREE.LineBasicMaterial {
+  const qOpacity = Math.round(opacity * 100) / 100;
+  const visible = qOpacity > 0.001;
+  const key = `${color}_${qOpacity}_${visible ? 1 : 0}`;
+  let mat = EDGE_MATERIAL_POOL.get(key);
+  if (!mat) {
+    mat = new THREE.LineBasicMaterial({
       color,
       transparent: true,
-      opacity: effectiveOpacity,
-      visible: effectiveOpacity > 0.001,
-    })
-  );
+      opacity: qOpacity,
+      visible,
+    });
+    mat.userData = { pooled: true };
+    EDGE_MATERIAL_POOL.set(key, mat);
+  }
+  return mat;
+}
+
+function getPooledStdMaterial(opts: {
+  color: string | number;
+  roughness?: number;
+  metalness?: number;
+  transparent?: boolean;
+  opacity?: number;
+  depthWrite?: boolean;
+  emissive?: string | number;
+  emissiveIntensity?: number;
+}): THREE.MeshStandardMaterial {
+  const cHex =
+    typeof opts.color === 'number'
+      ? `#${opts.color.toString(16).padStart(6, '0')}`
+      : String(opts.color).toLowerCase();
+  const rough = Math.round((opts.roughness ?? 0.5) * 100) / 100;
+  const metal = Math.round((opts.metalness ?? 0.05) * 100) / 100;
+  const opac = Math.round((opts.opacity ?? 1) * 100) / 100;
+  const transp = Boolean(opts.transparent || opac < 1);
+  const dWrite = opts.depthWrite ?? !transp;
+  const emHex =
+    opts.emissive !== undefined
+      ? typeof opts.emissive === 'number'
+        ? `#${opts.emissive.toString(16).padStart(6, '0')}`
+        : String(opts.emissive).toLowerCase()
+      : '#000000';
+  const emInt = Math.round((opts.emissiveIntensity ?? 0) * 100) / 100;
+  const key = `${cHex}|${rough}|${metal}|${transp ? 1 : 0}|${opac}|${dWrite ? 1 : 0}|${emHex}|${emInt}`;
+  let mat = STD_MATERIAL_POOL.get(key);
+  if (!mat) {
+    mat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color(opts.color as any),
+      roughness: rough,
+      metalness: metal,
+      transparent: transp,
+      opacity: opac,
+      depthWrite: dWrite,
+      emissive: new THREE.Color(emHex),
+      emissiveIntensity: emInt,
+    });
+    mat.userData = { pooled: true };
+    STD_MATERIAL_POOL.set(key, mat);
+  }
+  return mat;
+}
+
+function createEdgeLines(geometry: THREE.BufferGeometry, color = 0x1e242b, opacity = 0.32) {
+  const effectiveOpacity = GLOBAL_SUPPRESS_EDGES ? 0 : opacity;
+  const edges =
+    geometry === UNIT_BOX_GEOMETRY ? UNIT_BOX_EDGES_GEOMETRY : new THREE.EdgesGeometry(geometry);
+  const line = new THREE.LineSegments(edges, getSharedEdgeMaterial(color, effectiveOpacity));
   // Prevent Three.js raycaster from matching LineSegments with large world-unit threshold
   line.userData.ignoreRaycast = true;
   line.raycast = () => {};
@@ -87,25 +154,191 @@ function createBoxWithEdges(
   ignoreRaycast = false
 ): THREE.Group {
   const group = new THREE.Group();
-  const geom = new THREE.BoxGeometry(
-    Math.max(1, wMm) * MM_TO_M,
-    Math.max(1, hMm) * MM_TO_M,
-    Math.max(1, dMm) * MM_TO_M
-  );
-  const mesh = new THREE.Mesh(geom, material);
-  mesh.castShadow = true;
-  mesh.receiveShadow = true;
+  const sx = Math.max(1, wMm) * MM_TO_M;
+  const sy = Math.max(1, hMm) * MM_TO_M;
+  const sz = Math.max(1, dMm) * MM_TO_M;
+
+  const mesh = new THREE.Mesh(UNIT_BOX_GEOMETRY, material);
+  mesh.scale.set(sx, sy, sz);
+  mesh.castShadow = false;
+  mesh.receiveShadow = false;
   if (ignoreRaycast) {
     mesh.userData.ignoreRaycast = true;
   }
   group.add(mesh);
   if (!GLOBAL_SUPPRESS_EDGES && edgeOpacity > 0.001) {
-    group.add(createEdgeLines(geom, edgeColor, edgeOpacity));
+    const edgeLine = createEdgeLines(UNIT_BOX_GEOMETRY, edgeColor, edgeOpacity);
+    edgeLine.scale.set(sx, sy, sz);
+    group.add(edgeLine);
   }
   if (ignoreRaycast) {
     group.userData.ignoreRaycast = true;
   }
   return group;
+}
+
+/**
+ * Merges static Mesh and LineSegments descendants inside a local module/room group by material
+ * so each module renders in ~3-6 draw calls instead of 60-120 draw calls.
+ * Respects `userData.mergeBoundary` (stops recursion at sub-selectables) and `userData.noMerge`.
+ */
+function mergeStaticGroupChildren(root: THREE.Group) {
+  root.updateMatrixWorld(true);
+  const invRoot = new THREE.Matrix4().copy(root.matrixWorld).invert();
+
+  const meshBuckets = new Map<
+    string,
+    { material: THREE.Material; ignoreRaycast: boolean; sources: THREE.Mesh[]; geoms: THREE.BufferGeometry[] }
+  >();
+  const lineBuckets = new Map<
+    string,
+    { material: THREE.Material; sources: THREE.LineSegments[]; geoms: THREE.BufferGeometry[] }
+  >();
+  const removableContainers: THREE.Object3D[] = [];
+
+  const collect = (node: THREE.Object3D, isRoot: boolean) => {
+    if (!isRoot && node.userData?.mergeBoundary) {
+      return;
+    }
+    if (!isRoot && node.userData?.noMerge) {
+      return;
+    }
+    if (node instanceof THREE.Mesh) {
+      const mat = node.material;
+      if (
+        !Array.isArray(mat) &&
+        node.visible !== false &&
+        (mat as any)?.opacity !== 0 &&
+        node.geometry
+      ) {
+        const ign = Boolean(node.userData?.ignoreRaycast || node.parent?.userData?.ignoreRaycast);
+        const key = `${mat.uuid}__${ign ? 1 : 0}`;
+        let bucket = meshBuckets.get(key);
+        if (!bucket) {
+          bucket = { material: mat, ignoreRaycast: ign, sources: [], geoms: [] };
+          meshBuckets.set(key, bucket);
+        }
+        const relMat = new THREE.Matrix4().multiplyMatrices(invRoot, node.matrixWorld);
+        let g = node.geometry.index ? node.geometry.toNonIndexed() : node.geometry.clone();
+        // Keep consistent attributes across all geometries (position + normal)
+        for (const attrName of Object.keys(g.attributes)) {
+          if (attrName !== 'position' && attrName !== 'normal') {
+            g.deleteAttribute(attrName);
+          }
+        }
+        if (!g.attributes.normal) {
+          g.computeVertexNormals();
+        }
+        g.applyMatrix4(relMat);
+        bucket.sources.push(node);
+        bucket.geoms.push(g);
+      }
+      return;
+    }
+    if (node instanceof THREE.LineSegments) {
+      const mat = node.material;
+      if (
+        !Array.isArray(mat) &&
+        node.visible !== false &&
+        mat.visible !== false &&
+        node.geometry
+      ) {
+        const key = mat.uuid;
+        let bucket = lineBuckets.get(key);
+        if (!bucket) {
+          bucket = { material: mat, sources: [], geoms: [] };
+          lineBuckets.set(key, bucket);
+        }
+        const relMat = new THREE.Matrix4().multiplyMatrices(invRoot, node.matrixWorld);
+        let g = node.geometry.index ? node.geometry.toNonIndexed() : node.geometry.clone();
+        for (const attrName of Object.keys(g.attributes)) {
+          if (attrName !== 'position') {
+            g.deleteAttribute(attrName);
+          }
+        }
+        g.applyMatrix4(relMat);
+        bucket.sources.push(node);
+        bucket.geoms.push(g);
+      }
+      return;
+    }
+    if (!isRoot && node.children.length === 0) {
+      removableContainers.push(node);
+      return;
+    }
+    // Traverse children copy because array might mutate later
+    const childrenCopy = [...node.children];
+    childrenCopy.forEach((c) => collect(c, false));
+    if (!isRoot) {
+      removableContainers.push(node);
+    }
+  };
+
+  collect(root, true);
+
+  meshBuckets.forEach((bucket) => {
+    if (bucket.geoms.length === 0) return;
+    try {
+      const mergedGeom =
+        bucket.geoms.length === 1 ? bucket.geoms[0] : mergeGeometries(bucket.geoms, false);
+      if (!mergedGeom) {
+        bucket.geoms.forEach((g) => g.dispose());
+        return;
+      }
+      if (bucket.geoms.length > 1) {
+        bucket.geoms.forEach((g) => g.dispose());
+      }
+      bucket.sources.forEach((src) => {
+        if (src.geometry && !src.geometry.userData?.shared) {
+          src.geometry.dispose();
+        }
+        src.parent?.remove(src);
+      });
+      const mergedMesh = new THREE.Mesh(mergedGeom, bucket.material);
+      mergedMesh.castShadow = false;
+      mergedMesh.receiveShadow = false;
+      if (bucket.ignoreRaycast) {
+        mergedMesh.userData.ignoreRaycast = true;
+      }
+      root.add(mergedMesh);
+    } catch {
+      bucket.geoms.forEach((g) => g.dispose());
+    }
+  });
+
+  lineBuckets.forEach((bucket) => {
+    if (bucket.geoms.length === 0) return;
+    try {
+      const mergedGeom =
+        bucket.geoms.length === 1 ? bucket.geoms[0] : mergeGeometries(bucket.geoms, false);
+      if (!mergedGeom) {
+        bucket.geoms.forEach((g) => g.dispose());
+        return;
+      }
+      if (bucket.geoms.length > 1) {
+        bucket.geoms.forEach((g) => g.dispose());
+      }
+      bucket.sources.forEach((src) => {
+        if (src.geometry && !(src.geometry as any).userData?.shared) {
+          src.geometry.dispose();
+        }
+        src.parent?.remove(src);
+      });
+      const mergedLine = new THREE.LineSegments(mergedGeom, bucket.material);
+      mergedLine.userData.ignoreRaycast = true;
+      mergedLine.raycast = () => {};
+      root.add(mergedLine);
+    } catch {
+      bucket.geoms.forEach((g) => g.dispose());
+    }
+  });
+
+  // Prune now-empty intermediate wrapper groups
+  removableContainers.forEach((c) => {
+    if (c.parent && c.children.length === 0 && !c.userData?.selectableId && !c.userData?.noMerge) {
+      c.parent.remove(c);
+    }
+  });
 }
 
 /**
@@ -300,8 +533,8 @@ function buildFacadeHandle3D(params: {
     handleColorHex.toLowerCase() === '#cbd5e1' ||
     handleColorHex.toLowerCase() === '#d4af37';
 
-  const handleMat = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(handleColorHex),
+  const handleMat = getPooledStdMaterial({
+    color: handleColorHex,
     roughness: isLightChrome ? 0.25 : 0.42,
     metalness: isLightChrome ? 0.85 : 0.45,
   });
@@ -497,7 +730,7 @@ function buildFacadeHandle3D(params: {
   targetGroup.add(handleGroup);
 }
 
-export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
+const SceneViewport3DComponent: React.FC<SceneViewport3DProps> = ({
   scene,
   selectedId,
   multiSelectedIds = [],
@@ -517,20 +750,72 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
   const cameraRef = useRef<THREE.PerspectiveCamera | null>(null);
   const controlsRef = useRef<OrbitControls | null>(null);
   const contentGroupRef = useRef<THREE.Group | null>(null);
+  const roomGroupRef = useRef<THREE.Group | null>(null);
+  const wardrobeGroupRef = useRef<THREE.Group | null>(null);
+  const kitchenModulesGroupRef = useRef<THREE.Group | null>(null);
+  const kitchenObstaclesGroupRef = useRef<THREE.Group | null>(null);
+  const worktopsGroupRef = useRef<THREE.Group | null>(null);
+  const selectionGroupRef = useRef<THREE.Group | null>(null);
   const dragPreviewGroupRef = useRef<THREE.Group | null>(null);
   const requestRenderRef = useRef<(() => void) | null>(null);
   const raycasterRef = useRef<THREE.Raycaster>(new THREE.Raycaster());
   const pointerDownPosRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const ensureEnvTexRef = useRef<((enabled: boolean) => void) | null>(null);
+
+  // Structural cache refs so selection, camera movement, and drag never rebuild unrelated meshes
+  const lastRoomSigRef = useRef<string>('');
+  const lastWardrobeSigRef = useRef<string>('');
+  const lastWorktopSigRef = useRef<string>('');
+  const moduleCacheRef = useRef<
+    Map<
+      string,
+      {
+        sig: string;
+        group: THREE.Group;
+        width: number;
+        height: number;
+        depth: number;
+        elevY: number;
+        positionZ: number;
+      }
+    >
+  >(new Map());
+  const obstacleCacheRef = useRef<
+    Map<
+      string,
+      {
+        sig: string;
+        group: THREE.Group;
+        width: number;
+        height: number;
+        depth: number;
+        initialElevationY: number;
+        positionZ: number;
+      }
+    >
+  >(new Map());
+  const syncSelectionHighlightsRef = useRef<
+    ((override?: {
+      id: string;
+      wall: 'center' | 'left' | 'right';
+      positionX: number;
+      elevationY?: number;
+    }) => void) | null
+  >(null);
 
   const disposeObject3D = (root: THREE.Object3D | null | undefined) => {
     if (!root) return;
     root.traverse((obj: any) => {
-      if (obj.geometry && typeof obj.geometry.dispose === 'function') {
+      if (
+        obj.geometry &&
+        !obj.geometry.userData?.shared &&
+        typeof obj.geometry.dispose === 'function'
+      ) {
         obj.geometry.dispose();
       }
       const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
       mats.forEach((m: any) => {
-        if (!m) return;
+        if (!m || m.userData?.pooled) return;
         const texKeys = [
           'map',
           'normalMap',
@@ -571,6 +856,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     grabOffsetAlongWallMm: number;
     currentPositionX: number;
     currentElevationY: number;
+    initialElevationY: number;
   } | null>(null);
 
   const onMoveItemRef = useRef(onMoveItem);
@@ -620,7 +906,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     const renderer = new THREE.WebGLRenderer({
       antialias: true,
       powerPreference: 'high-performance',
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
     });
     const glCtx = renderer.getContext();
     const dbgRenderInfo = glCtx.getExtension('WEBGL_debug_renderer_info');
@@ -630,26 +916,35 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     const isSoftwareGl = /SwiftShader|llvmpipe|Software|Microsoft Basic Render/i.test(glRendererStr);
 
     renderer.setSize(width, height);
-    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
-    renderer.shadowMap.enabled = !isSoftwareGl;
-    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    // Cap pixel ratio cleanly to cut GPU fill-rate on HiDPI laptops while keeping uniform sharp visuals
+    renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.25));
+    renderer.shadowMap.enabled = false;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.08;
 
-    // Studio IBL environment map for realistic PBR reflections in Photoreal mode
-    const pmremGenerator = new THREE.PMREMGenerator(renderer);
-    pmremGenerator.compileEquirectangularShader();
-    const envTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
-    threeScene.environment = envTex;
-    pmremGenerator.dispose();
+    // Lazy studio IBL environment map: generated only if photorealMode is toggled on
+    let envTex: THREE.Texture | null = null;
+    ensureEnvTexRef.current = (enableEnv: boolean) => {
+      if (enableEnv) {
+        if (!envTex) {
+          const pmremGenerator = new THREE.PMREMGenerator(renderer);
+          pmremGenerator.compileEquirectangularShader();
+          envTex = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+          pmremGenerator.dispose();
+        }
+        threeScene.environment = envTex;
+      } else {
+        threeScene.environment = null;
+      }
+    };
 
     container.innerHTML = '';
     container.appendChild(renderer.domElement);
     rendererRef.current = renderer;
 
     const controls = new OrbitControls(camera, renderer.domElement);
-    controls.enableDamping = true;
-    controls.dampingFactor = 0.08;
+    controls.enableDamping = !isSoftwareGl;
+    controls.dampingFactor = 0.1;
     controls.target.set(0, 1.05, 0);
     controls.minDistance = 0.8;
     controls.maxDistance = 12;
@@ -657,36 +952,48 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     controls.update();
     controlsRef.current = controls;
 
-    // Studio Lighting
-    const ambientLight = new THREE.AmbientLight(0xffffff, 0.72);
+    // Lightweight uniform studio lighting (zero shadow-map passes)
+    const ambientLight = new THREE.AmbientLight(0xffffff, 0.85);
     threeScene.add(ambientLight);
 
-    const hemiLight = new THREE.HemisphereLight(0xf8fafc, 0xcbd5e1, 0.45);
+    const hemiLight = new THREE.HemisphereLight(0xf8fafc, 0xcbd5e1, 0.55);
     hemiLight.position.set(0, 4, 0);
     threeScene.add(hemiLight);
 
-    const dirLight = new THREE.DirectionalLight(0xfffbeb, 0.95);
+    const dirLight = new THREE.DirectionalLight(0xfffbeb, 0.9);
     dirLight.position.set(3.2, 4.8, 4.2);
-    dirLight.castShadow = !isSoftwareGl;
-    dirLight.shadow.mapSize.width = 2048;
-    dirLight.shadow.mapSize.height = 2048;
-    dirLight.shadow.camera.near = 0.5;
-    dirLight.shadow.camera.far = 15;
-    const d = 3.5;
-    dirLight.shadow.camera.left = -d;
-    dirLight.shadow.camera.right = d;
-    dirLight.shadow.camera.top = d;
-    dirLight.shadow.camera.bottom = -d;
-    dirLight.shadow.bias = -0.0005;
+    dirLight.castShadow = false;
     threeScene.add(dirLight);
 
-    const fillLight = new THREE.DirectionalLight(0xe0f2fe, 0.4);
+    const fillLight = new THREE.DirectionalLight(0xe0f2fe, 0.42);
     fillLight.position.set(-3.0, 2.2, 2.5);
     threeScene.add(fillLight);
 
     const contentGroup = new THREE.Group();
     threeScene.add(contentGroup);
     contentGroupRef.current = contentGroup;
+
+    const roomGroup = new THREE.Group();
+    const wardrobeGroup = new THREE.Group();
+    const kitchenModulesGroup = new THREE.Group();
+    const kitchenObstaclesGroup = new THREE.Group();
+    const worktopsGroup = new THREE.Group();
+    const selectionGroup = new THREE.Group();
+    selectionGroup.userData.ignoreRaycast = true;
+    contentGroup.add(
+      roomGroup,
+      wardrobeGroup,
+      kitchenModulesGroup,
+      kitchenObstaclesGroup,
+      worktopsGroup,
+      selectionGroup
+    );
+    roomGroupRef.current = roomGroup;
+    wardrobeGroupRef.current = wardrobeGroup;
+    kitchenModulesGroupRef.current = kitchenModulesGroup;
+    kitchenObstaclesGroupRef.current = kitchenObstaclesGroup;
+    worktopsGroupRef.current = worktopsGroup;
+    selectionGroupRef.current = selectionGroup;
 
     const dragPreviewGroup = new THREE.Group();
     dragPreviewGroup.visible = false;
@@ -699,6 +1006,8 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     let renderDirty = false;
     let pendingRafId = 0;
     let pendingTimeoutId: ReturnType<typeof setTimeout> | null = null;
+    const prevCamPos = new THREE.Vector3();
+    const prevCtrlTarget = new THREE.Vector3();
 
     const finishDraw = () => {
       pendingRafId = 0;
@@ -726,9 +1035,14 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
         return;
       }
       renderBusy = true;
+      prevCamPos.copy(camera.position);
+      prevCtrlTarget.copy(controls.target);
       const dampingChanged = controls.update();
       renderer.render(threeScene, camera);
-      if (dampingChanged) {
+      const movedSq =
+        camera.position.distanceToSquared(prevCamPos) +
+        controls.target.distanceToSquared(prevCtrlTarget);
+      if (dampingChanged && movedSq > 1e-8) {
         renderDirty = true;
       }
       scheduleAfterDraw();
@@ -770,13 +1084,19 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       if (pendingRafId) cancelAnimationFrame(pendingRafId);
       if (pendingTimeoutId) clearTimeout(pendingTimeoutId);
       requestRenderRef.current = null;
+      ensureEnvTexRef.current = null;
       controls.removeEventListener('change', requestRender);
       resizeObserver.disconnect();
       disposeObject3D(contentGroup);
       contentGroup.clear();
       disposeObject3D(dragPreviewGroup);
       dragPreviewGroup.clear();
-      envTex.dispose();
+      moduleCacheRef.current.clear();
+      obstacleCacheRef.current.clear();
+      lastRoomSigRef.current = '';
+      lastWardrobeSigRef.current = '';
+      lastWorktopSigRef.current = '';
+      if (envTex) envTex.dispose();
       controls.dispose();
       renderer.dispose();
       if (renderer.domElement && renderer.domElement.parentNode === container) {
@@ -787,6 +1107,12 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       sceneRef.current = null;
       cameraRef.current = null;
       contentGroupRef.current = null;
+      roomGroupRef.current = null;
+      wardrobeGroupRef.current = null;
+      kitchenModulesGroupRef.current = null;
+      kitchenObstaclesGroupRef.current = null;
+      worktopsGroupRef.current = null;
+      selectionGroupRef.current = null;
       dragPreviewGroupRef.current = null;
     };
   }, []);
@@ -815,23 +1141,32 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     requestRenderRef.current?.();
   }, [cameraPreset, scene.mode]);
 
-  // Rebuild 3D meshes whenever scene, selection, doorsOpen, xrayMode, or photorealMode changes
+  // Rebuild structural 3D layers incrementally (NEVER triggered by selection changes)
   useEffect(() => {
-    const group = contentGroupRef.current;
-    if (!group) return;
+    const roomGroup = roomGroupRef.current;
+    const wardrobeGroup = wardrobeGroupRef.current;
+    const kitchenModulesGroup = kitchenModulesGroupRef.current;
+    const kitchenObstaclesGroup = kitchenObstaclesGroupRef.current;
+    const worktopsGroup = worktopsGroupRef.current;
+    if (
+      !roomGroup ||
+      !wardrobeGroup ||
+      !kitchenModulesGroup ||
+      !kitchenObstaclesGroup ||
+      !worktopsGroup
+    ) {
+      return;
+    }
 
     GLOBAL_SUPPRESS_EDGES = Boolean(photorealMode && !xrayMode);
+    ensureEnvTexRef.current?.(Boolean(photorealMode));
     if (sceneRef.current) {
       sceneRef.current.background = new THREE.Color(photorealMode ? 0xe5e7eb : 0xf1f5f9);
-      (sceneRef.current as any).environmentIntensity = photorealMode ? 0.85 : 0.35;
+      (sceneRef.current as any).environmentIntensity = photorealMode ? 0.75 : 0;
     }
     if (rendererRef.current) {
-      rendererRef.current.toneMappingExposure = photorealMode ? 1.15 : 1.06;
+      rendererRef.current.toneMappingExposure = photorealMode ? 1.12 : 1.06;
     }
-
-    // Dispose old geometries, materials & textures
-    disposeObject3D(group);
-    group.clear();
 
     const matCfg = scene.materials;
 
@@ -839,41 +1174,38 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       hex: string,
       roughness = 0.5,
       metalness = 0.05,
-      isHighlighted = false,
+      _isHighlighted = false,
       forceOpacity?: number
     ) => {
       const transparent = xrayMode || (forceOpacity !== undefined && forceOpacity < 1);
       const opacity = forceOpacity !== undefined ? forceOpacity : xrayMode ? 0.22 : 1.0;
       const effectiveRoughness = photorealMode ? Math.max(0.14, roughness * 0.68) : roughness;
-      return new THREE.MeshStandardMaterial({
-        color: new THREE.Color(hex),
+      return getPooledStdMaterial({
+        color: hex,
         roughness: effectiveRoughness,
         metalness,
         transparent,
         opacity,
         depthWrite: !transparent,
-        emissive:
-          isHighlighted && !photorealMode ? new THREE.Color('#2563eb') : new THREE.Color('#000000'),
-        emissiveIntensity: isHighlighted && !photorealMode ? 0.18 : 0,
       });
     };
 
-    const chromeMat = new THREE.MeshStandardMaterial({
+    const chromeMat = getPooledStdMaterial({
       color: 0xd8dee9,
       roughness: 0.16,
       metalness: 0.9,
     });
-    const darkMetalMat = new THREE.MeshStandardMaterial({
+    const darkMetalMat = getPooledStdMaterial({
       color: 0x1f242b,
       roughness: 0.3,
       metalness: 0.8,
     });
-    const glassMat = new THREE.MeshStandardMaterial({
+    const glassMat = getPooledStdMaterial({
       color: 0x0b0f19,
       roughness: 0.08,
       metalness: 0.35,
     });
-    const mirrorMat = new THREE.MeshStandardMaterial({
+    const mirrorMat = getPooledStdMaterial({
       color: 0xe2e8f0,
       roughness: 0.04,
       metalness: 0.95,
@@ -899,77 +1231,179 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
         ? scene.kitchen.wallRightLength || 2000
         : 1200;
     const roomD = Math.max(2400, leftWallLen + 400, rightWallLen + 400);
-
-    const floorGeom = new THREE.PlaneGeometry((roomW + 1000) * MM_TO_M, roomD * MM_TO_M);
-    const floorMat = new THREE.MeshStandardMaterial({
-      color: photorealMode ? 0xd6d3d1 : 0xe2e8f0,
-      roughness: photorealMode ? 0.45 : 0.85,
-      metalness: photorealMode ? 0.06 : 0.02,
-    });
-    const floorMesh = new THREE.Mesh(floorGeom, floorMat);
-    floorMesh.rotation.x = -Math.PI / 2;
-    floorMesh.position.set(0, -0.001, (roomD * MM_TO_M) / 2);
-    floorMesh.receiveShadow = true;
-    floorMesh.userData.ignoreRaycast = true;
-    group.add(floorMesh);
-
-    if (!photorealMode) {
-      const grid = new THREE.GridHelper(
-        Math.max(4, (roomW + 1000) * MM_TO_M),
-        Math.round(Math.max(4, (roomW + 1000) * MM_TO_M) * 2),
-        0x94a3b8,
-        0xcbd5e1
-      );
-      grid.position.set(0, 0, (roomD * MM_TO_M) / 2);
-      grid.userData.ignoreRaycast = true;
-      grid.raycast = () => {};
-      group.add(grid);
-    }
-
-    // Back Wall aligned flush along z = 0 (rear boundary of reference grid)
     const backWallZ = 0; // mm
     const startX = -roomW / 2;
 
-    const wallMat = new THREE.MeshStandardMaterial({
-      color: 0xf8fafc,
-      roughness: 0.9,
-      metalness: 0.0,
-    });
-    const backWall = createBoxWithEdges(roomW + 200, roomH, 40, wallMat, 0x94a3b8, 0.25, true);
-    backWall.position.set(0, (roomH / 2) * MM_TO_M, -0.02);
-    group.add(backWall);
+    const roomSig = JSON.stringify([
+      scene.mode,
+      roomW,
+      roomH,
+      roomD,
+      scene.mode === 'kitchen' ? scene.kitchen.layoutType : 'wardrobe',
+      leftWallLen,
+      rightWallLen,
+      Boolean(photorealMode),
+      Boolean(xrayMode),
+      scene.mode === 'kitchen' ? Boolean(scene.kitchen.hasBacksplash) : false,
+      scene.mode === 'kitchen' ? matCfg.backsplashColor : '',
+      scene.mode === 'kitchen' ? scene.kitchen.plinthHeight : 0,
+      scene.mode === 'kitchen' ? scene.kitchen.worktopThickness : 0,
+      scene.mode === 'kitchen' ? scene.kitchen.upperElevation : 0,
+    ]);
 
-    // Left Wall if L-left or U-shape
-    if (
-      scene.mode === 'kitchen' &&
-      (scene.kitchen.layoutType === 'l_left' || scene.kitchen.layoutType === 'u_shape')
-    ) {
-      const lLen = scene.kitchen.wallLeftLength || 2000;
-      const leftWall = createBoxWithEdges(40, roomH, lLen, wallMat, 0x94a3b8, 0.25, true);
-      leftWall.position.set(
-        (startX - 20) * MM_TO_M,
-        (roomH / 2) * MM_TO_M,
-        (backWallZ + lLen / 2) * MM_TO_M
-      );
-      group.add(leftWall);
-    }
+    if (roomSig !== lastRoomSigRef.current) {
+      lastRoomSigRef.current = roomSig;
+      disposeObject3D(roomGroup);
+      roomGroup.clear();
 
-    // Right Wall if L-right or U-shape
-    if (
-      scene.mode === 'kitchen' &&
-      (scene.kitchen.layoutType === 'l_right' || scene.kitchen.layoutType === 'u_shape')
-    ) {
-      const rLen = scene.kitchen.wallRightLength || 2000;
-      const rightWall = createBoxWithEdges(40, roomH, rLen, wallMat, 0x94a3b8, 0.25, true);
-      rightWall.position.set(
-        (startX + roomW + 20) * MM_TO_M,
-        (roomH / 2) * MM_TO_M,
-        (backWallZ + rLen / 2) * MM_TO_M
-      );
-      group.add(rightWall);
+      const floorGeom = new THREE.PlaneGeometry((roomW + 1000) * MM_TO_M, roomD * MM_TO_M);
+      const floorMat = getPooledStdMaterial({
+        color: photorealMode ? 0xd6d3d1 : 0xe2e8f0,
+        roughness: photorealMode ? 0.45 : 0.85,
+        metalness: photorealMode ? 0.06 : 0.02,
+      });
+      const floorMesh = new THREE.Mesh(floorGeom, floorMat);
+      floorMesh.rotation.x = -Math.PI / 2;
+      floorMesh.position.set(0, -0.001, (roomD * MM_TO_M) / 2);
+      floorMesh.receiveShadow = false;
+      floorMesh.userData.ignoreRaycast = true;
+      floorMesh.userData.noMerge = true;
+      roomGroup.add(floorMesh);
+
+      if (!photorealMode) {
+        const grid = new THREE.GridHelper(
+          Math.max(4, (roomW + 1000) * MM_TO_M),
+          Math.round(Math.max(4, (roomW + 1000) * MM_TO_M) * 2),
+          0x94a3b8,
+          0xcbd5e1
+        );
+        grid.position.set(0, 0, (roomD * MM_TO_M) / 2);
+        grid.userData.ignoreRaycast = true;
+        grid.userData.noMerge = true;
+        grid.raycast = () => {};
+        roomGroup.add(grid);
+      }
+
+      const wallMat = getPooledStdMaterial({
+        color: 0xf8fafc,
+        roughness: 0.9,
+        metalness: 0.0,
+      });
+      const backWall = createBoxWithEdges(roomW + 200, roomH, 40, wallMat, 0x94a3b8, 0.25, true);
+      backWall.position.set(0, (roomH / 2) * MM_TO_M, -0.02);
+      roomGroup.add(backWall);
+
+      if (
+        scene.mode === 'kitchen' &&
+        (scene.kitchen.layoutType === 'l_left' || scene.kitchen.layoutType === 'u_shape')
+      ) {
+        const lLen = scene.kitchen.wallLeftLength || 2000;
+        const leftWall = createBoxWithEdges(40, roomH, lLen, wallMat, 0x94a3b8, 0.25, true);
+        leftWall.position.set(
+          (startX - 20) * MM_TO_M,
+          (roomH / 2) * MM_TO_M,
+          (backWallZ + lLen / 2) * MM_TO_M
+        );
+        roomGroup.add(leftWall);
+      }
+
+      if (
+        scene.mode === 'kitchen' &&
+        (scene.kitchen.layoutType === 'l_right' || scene.kitchen.layoutType === 'u_shape')
+      ) {
+        const rLen = scene.kitchen.wallRightLength || 2000;
+        const rightWall = createBoxWithEdges(40, roomH, rLen, wallMat, 0x94a3b8, 0.25, true);
+        rightWall.position.set(
+          (startX + roomW + 20) * MM_TO_M,
+          (roomH / 2) * MM_TO_M,
+          (backWallZ + rLen / 2) * MM_TO_M
+        );
+        roomGroup.add(rightWall);
+      }
+
+      if (scene.mode === 'kitchen' && scene.kitchen.hasBacksplash) {
+        const k = scene.kitchen;
+        const plinthH = k.plinthHeight || 100;
+        const wtThick = k.worktopThickness || 38;
+        const bsHeight = Math.max(450, k.upperElevation - (plinthH + 720 + wtThick));
+        const bsCenterY = plinthH + 720 + wtThick + bsHeight / 2;
+        const bsMat = makeMaterial(matCfg.backsplashColor, 0.25, 0.08);
+
+        const bsCenter = createBoxWithEdges(roomW, bsHeight, 8, bsMat, 0x94a3b8, 0.3, true);
+        bsCenter.position.set(0, bsCenterY * MM_TO_M, (backWallZ + 4) * MM_TO_M);
+        bsCenter.userData = {
+          selectableId: 'backsplash',
+          selectableKind: 'backsplash',
+          ignoreRaycast: true,
+        };
+        roomGroup.add(bsCenter);
+
+        if (k.layoutType === 'l_left' || k.layoutType === 'u_shape') {
+          const lLen = k.wallLeftLength || 2000;
+          const bsLeft = createBoxWithEdges(8, bsHeight, lLen, bsMat, 0x94a3b8, 0.3, true);
+          bsLeft.position.set(
+            (startX + 4) * MM_TO_M,
+            bsCenterY * MM_TO_M,
+            (backWallZ + lLen / 2) * MM_TO_M
+          );
+          bsLeft.userData = {
+            selectableId: 'backsplash',
+            selectableKind: 'backsplash',
+            ignoreRaycast: true,
+          };
+          roomGroup.add(bsLeft);
+        }
+
+        if (k.layoutType === 'l_right' || k.layoutType === 'u_shape') {
+          const rLen = k.wallRightLength || 2000;
+          const bsRight = createBoxWithEdges(8, bsHeight, rLen, bsMat, 0x94a3b8, 0.3, true);
+          bsRight.position.set(
+            (startX + roomW - 4) * MM_TO_M,
+            bsCenterY * MM_TO_M,
+            (backWallZ + rLen / 2) * MM_TO_M
+          );
+          bsRight.userData = {
+            selectableId: 'backsplash',
+            selectableKind: 'backsplash',
+            ignoreRaycast: true,
+          };
+          roomGroup.add(bsRight);
+        }
+      }
+
+      mergeStaticGroupChildren(roomGroup);
     }
 
     if (scene.mode === 'wardrobe') {
+      // Clear kitchen caches when in wardrobe mode
+      if (moduleCacheRef.current.size > 0 || obstacleCacheRef.current.size > 0) {
+        disposeObject3D(kitchenModulesGroup);
+        kitchenModulesGroup.clear();
+        disposeObject3D(kitchenObstaclesGroup);
+        kitchenObstaclesGroup.clear();
+        disposeObject3D(worktopsGroup);
+        worktopsGroup.clear();
+        moduleCacheRef.current.clear();
+        obstacleCacheRef.current.clear();
+        lastWorktopSigRef.current = '';
+      }
+
+      const wardrobeSig = JSON.stringify([
+        scene.wardrobe,
+        matCfg.carcassColor,
+        matCfg.facadeLowerColor,
+        Boolean(doorsOpen),
+        Boolean(xrayMode),
+        Boolean(photorealMode),
+      ]);
+      if (wardrobeSig === lastWardrobeSigRef.current) {
+        requestRenderRef.current?.();
+        return;
+      }
+      lastWardrobeSigRef.current = wardrobeSig;
+      disposeObject3D(wardrobeGroup);
+      wardrobeGroup.clear();
+      const group = wardrobeGroup;
       // ============================================================
       // WARDROBE / DRESSING ROOM 3D BUILDER
       // ============================================================
@@ -1066,29 +1500,16 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       const internalDepth = w.depth - (w.doorType === 'sliding' ? 95 : 15);
 
       w.sections.forEach((sec: WardrobeSection, idx: number) => {
-        const isSelected = selectedId === sec.id;
-        const secMat = makeMaterial(matCfg.carcassColor, 0.5, 0.04, isSelected);
+        const secMat = makeMaterial(matCfg.carcassColor, 0.5, 0.04, false);
         const secGroup = new THREE.Group();
-        secGroup.userData = { selectableId: sec.id, selectableKind: 'section' };
+        secGroup.userData = {
+          selectableId: sec.id,
+          selectableKind: 'section',
+          mergeBoundary: true,
+        };
 
         const secW = sec.width;
         const secCenterX = cursorX + secW / 2;
-
-        // Selection highlight frame for section
-        if (isSelected) {
-          const hlGeom = new THREE.BoxGeometry(
-            secW * MM_TO_M,
-            secH * MM_TO_M,
-            internalDepth * MM_TO_M
-          );
-          const hlEdges = createEdgeLines(hlGeom, 0x2563eb, 0.95);
-          hlEdges.position.set(
-            secCenterX * MM_TO_M,
-            (secBottomY + secH / 2) * MM_TO_M,
-            (wStartZ + internalDepth / 2) * MM_TO_M
-          );
-          secGroup.add(hlEdges);
-        }
 
         // Drawers stack at bottom of section
         const drCount = sec.drawersCount || 0;
@@ -1103,7 +1524,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
             secW - 6,
             drH - 6,
             internalDepth - 30,
-            makeMaterial(matCfg.facadeLowerColor, 0.45, 0.05, isSelected)
+            makeMaterial(matCfg.facadeLowerColor, 0.45, 0.05, false)
           );
           drBox.position.set(
             secCenterX * MM_TO_M,
@@ -1202,24 +1623,23 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
         }
 
         // Invisible clickable proxy for selecting section easily
-        const hitGeom = new THREE.BoxGeometry(
-          secW * MM_TO_M,
-          secH * MM_TO_M,
-          internalDepth * MM_TO_M
-        );
-        const hitMat = new THREE.MeshBasicMaterial({
+        const hitMat = getPooledStdMaterial({
+          color: 0xffffff,
           transparent: true,
           opacity: 0,
           depthWrite: false,
         });
-        const hitMesh = new THREE.Mesh(hitGeom, hitMat);
+        const hitMesh = new THREE.Mesh(UNIT_BOX_GEOMETRY, hitMat);
+        hitMesh.scale.set(secW * MM_TO_M, secH * MM_TO_M, internalDepth * MM_TO_M);
         hitMesh.position.set(
           secCenterX * MM_TO_M,
           (secBottomY + secH / 2) * MM_TO_M,
           (wStartZ + internalDepth / 2) * MM_TO_M
         );
+        hitMesh.userData.noMerge = true;
         secGroup.add(hitMesh);
 
+        mergeStaticGroupChildren(secGroup);
         group.add(secGroup);
 
         cursorX += secW;
@@ -1308,9 +1728,15 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
           group.add(doorGroup);
         }
       }
+      mergeStaticGroupChildren(wardrobeGroup);
     } else {
+      if (lastWardrobeSigRef.current) {
+        lastWardrobeSigRef.current = '';
+        disposeObject3D(wardrobeGroup);
+        wardrobeGroup.clear();
+      }
       // ============================================================
-      // KITCHEN 3D BUILDER (Multi-Wall + 512mm Depth + Deep Sink + Handles)
+      // KITCHEN 3D BUILDER (Incremental Cached Modules + Merged Meshes)
       // ============================================================
       const k = scene.kitchen;
       const t = matCfg.carcassThickness || 16;
@@ -1321,49 +1747,44 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       const worktopDepth = k.worktopDepthMm ?? 600; // 600 mm worktop (gives 40mm overhang over 560mm carcass)
       const plinthSetback = k.plinthSetbackMm ?? 80; // 80 mm setback from front of lower modules
 
-      // Backsplash on active walls
-      if (k.hasBacksplash) {
-        const bsHeight = Math.max(450, k.upperElevation - (plinthH + 720 + wtThick));
-        const bsCenterY = plinthH + 720 + wtThick + bsHeight / 2;
-        const bsMat = makeMaterial(matCfg.backsplashColor, 0.25, 0.08);
-
-        const bsCenter = createBoxWithEdges(roomW, bsHeight, 8, bsMat, 0x94a3b8, 0.3, true);
-        bsCenter.position.set(0, bsCenterY * MM_TO_M, (backWallZ + 4) * MM_TO_M);
-        bsCenter.userData = { selectableId: 'backsplash', selectableKind: 'backsplash' };
-        group.add(bsCenter);
-
-        if (k.layoutType === 'l_left' || k.layoutType === 'u_shape') {
-          const lLen = k.wallLeftLength || 2000;
-          const bsLeft = createBoxWithEdges(8, bsHeight, lLen, bsMat, 0x94a3b8, 0.3, true);
-          bsLeft.position.set(
-            (startX + 4) * MM_TO_M,
-            bsCenterY * MM_TO_M,
-            (backWallZ + lLen / 2) * MM_TO_M
-          );
-          bsLeft.userData = { selectableId: 'backsplash', selectableKind: 'backsplash' };
-          group.add(bsLeft);
-        }
-
-        if (k.layoutType === 'l_right' || k.layoutType === 'u_shape') {
-          const rLen = k.wallRightLength || 2000;
-          const bsRight = createBoxWithEdges(8, bsHeight, rLen, bsMat, 0x94a3b8, 0.3, true);
-          bsRight.position.set(
-            (startX + roomW - 4) * MM_TO_M,
-            bsCenterY * MM_TO_M,
-            (backWallZ + rLen / 2) * MM_TO_M
-          );
-          bsRight.userData = { selectableId: 'backsplash', selectableKind: 'backsplash' };
-          group.add(bsRight);
-        }
-      }
-
-      // Render Room Obstacles (Gas boiler, Radiator, Window, Door, Vent shaft, Partition Wall, Column)
+      // Incremental Obstacles sync (rebuilds ONLY when structural params change; drag updates transform only)
+      const activeObstacleIds = new Set<string>();
       k.obstacles.forEach((obs: RoomObstacleItem) => {
-        const isSelected = selectedId === obs.id;
+        activeObstacleIds.add(obs.id);
+        const obsSig = JSON.stringify([
+          obs.type,
+          obs.width,
+          obs.height,
+          obs.depth,
+          obs.elevationY,
+          Boolean(xrayMode),
+          Boolean(photorealMode),
+        ]);
+        const cached = obstacleCacheRef.current.get(obs.id);
+        const obsWall = obs.wall || 'center';
+        if (cached && cached.sig === obsSig) {
+          placeGroupOnWall(
+            cached.group,
+            obsWall,
+            obs.positionX,
+            obs.width,
+            startX,
+            backWallZ,
+            roomW,
+            obs.positionZ || 0
+          );
+          cached.group.position.y = 0;
+          return;
+        }
+        if (cached) {
+          kitchenObstaclesGroup.remove(cached.group);
+          disposeObject3D(cached.group);
+        }
+
+        const isSelected = false;
         const obsGroup = new THREE.Group();
         obsGroup.userData = { selectableId: obs.id, selectableKind: 'obstacle' };
 
-        const obsWall = obs.wall || 'center';
         const localCenterX = obs.width / 2;
         const centerY = obs.elevationY + obs.height / 2;
         const localCenterZ = obs.depth / 2;
@@ -1416,7 +1837,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
             obs.width - 110,
             obs.height - 110,
             20,
-            new THREE.MeshStandardMaterial({
+            getPooledStdMaterial({
               color: 0xbae6fd,
               roughness: 0.1,
               metalness: 0.2,
@@ -1521,6 +1942,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
           obsGroup.add(box);
         }
 
+        mergeStaticGroupChildren(obsGroup);
         placeGroupOnWall(
           obsGroup,
           obsWall,
@@ -1531,18 +1953,37 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
           roomW,
           obs.positionZ || 0
         );
-        group.add(obsGroup);
+        kitchenObstaclesGroup.add(obsGroup);
+        obstacleCacheRef.current.set(obs.id, {
+          sig: obsSig,
+          group: obsGroup,
+          width: obs.width,
+          height: obs.height,
+          depth: obs.depth,
+          initialElevationY: obs.elevationY,
+          positionZ: obs.positionZ || 0,
+        });
       });
 
-      // Render Kitchen Modules on Center, Left, or Right Wall
-      k.modules.forEach((mod: KitchenModuleItem) => {
-        const isPrimarySelected = selectedId === mod.id;
-        const isMultiSelected = multiSelectedIds.includes(mod.id);
-        const isSelected = isPrimarySelected || isMultiSelected;
+      // Prune removed obstacles
+      for (const [id, entry] of obstacleCacheRef.current.entries()) {
+        if (!activeObstacleIds.has(id)) {
+          kitchenObstaclesGroup.remove(entry.group);
+          disposeObject3D(entry.group);
+          obstacleCacheRef.current.delete(id);
+        }
+      }
+
+      // Incremental Kitchen Modules sync (rebuilds ONLY when module structure/appearance changes)
+      const isGlobalGola =
+        scene.materials.defaultHandleType === 'gola' || Boolean(k.isGolaProfile);
+      const activeModuleIds = new Set<string>();
+
+      const buildSingleKitchenModule = (mod: KitchenModuleItem): THREE.Group => {
+        const isSelected = false;
         const modGroup = new THREE.Group();
         modGroup.userData = { selectableId: mod.id, selectableKind: 'module' };
 
-        const modWall = mod.wall || 'center';
         const modW = mod.width;
 
         const activeHandleType: HandleKind =
@@ -1569,22 +2010,6 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
           mod.category === 'lower' || mod.category === 'tall'
             ? plinthH + mod.elevationY
             : mod.elevationY;
-
-        // Multi-selection wireframe halo (when not in photoreal mode)
-        if (isMultiSelected && !isPrimarySelected && !photorealMode) {
-          const haloGeom = new THREE.BoxGeometry(
-            (modW + 8) * MM_TO_M,
-            (modH + 8) * MM_TO_M,
-            (modD + 8) * MM_TO_M
-          );
-          const haloEdges = createEdgeLines(haloGeom, 0x0284c7, 0.95);
-          haloEdges.position.set(
-            (modW / 2) * MM_TO_M,
-            (baseElevY + modH / 2) * MM_TO_M,
-            (modD / 2) * MM_TO_M
-          );
-          modGroup.add(haloEdges);
-        }
 
         // GOLA: lower wall gap is 63 mm (standard is 45 mm)
         const rearGapMm = mod.category === 'lower' ? (isGola ? 63 : wallGap) : 0;
@@ -1745,18 +2170,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
             }
           }
 
-          placeGroupOnWall(
-            modGroup,
-            modWall,
-            mod.positionX,
-            modW,
-            startX,
-            backWallZ,
-            roomW,
-            mod.positionZ || 0
-          );
-          group.add(modGroup);
-          return;
+          return modGroup;
         }
 
         // Back HDF (3 mm)
@@ -1857,8 +2271,8 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
         // GOLA aluminum profile channels under worktop (L-profile), between drawers (C-profile), and vertical on tall columns
         if (isGola && !xrayMode) {
           const golaColorHex = mod.golaProfileColor || '#1E242B';
-          const golaMat = new THREE.MeshStandardMaterial({
-            color: new THREE.Color(golaColorHex),
+          const golaMat = getPooledStdMaterial({
+            color: golaColorHex,
             roughness: 0.3,
             metalness: 0.78,
           });
@@ -1900,30 +2314,23 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
           }
         }
 
-        // Photorealistic warm under-cabinet LED light under upper modules
+        // Photorealistic warm under-cabinet LED strip under upper modules (emissive only, no heavy per-cabinet PointLights)
         if (photorealMode && mod.category === 'upper') {
           const ledStrip = new THREE.Mesh(
-            new THREE.BoxGeometry((modW - 40) * MM_TO_M, 0.004, 0.018),
-            new THREE.MeshStandardMaterial({
+            UNIT_BOX_GEOMETRY,
+            getPooledStdMaterial({
               color: 0xfffaeb,
               emissive: 0xfef08a,
               emissiveIntensity: 1.8,
             })
           );
+          ledStrip.scale.set((modW - 40) * MM_TO_M, 0.004, 0.018);
           ledStrip.position.set(
             localCenterX * MM_TO_M,
             (baseElevY - 2) * MM_TO_M,
             (modD * 0.55) * MM_TO_M
           );
           modGroup.add(ledStrip);
-
-          const underLight = new THREE.PointLight(0xfffbeb, 0.38, 0.95);
-          underLight.position.set(
-            localCenterX * MM_TO_M,
-            (baseElevY - 40) * MM_TO_M,
-            (modD * 0.55) * MM_TO_M
-          );
-          modGroup.add(underLight);
         }
 
         // Internal Shelves
@@ -2785,9 +3192,10 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
           handleGrip.position.set(localCenterX * MM_TO_M, (freeDwH - 70) * MM_TO_M, (carcassFrontZ + 10) * MM_TO_M);
           modGroup.add(handleGrip);
 
+          const modWall = mod.wall || 'center';
           placeGroupOnWall(modGroup, modWall, mod.positionX, modW, startX, backWallZ, roomW, mod.positionZ || 0);
           if (mod.rotationY) modGroup.rotation.y += (mod.rotationY * Math.PI) / 180;
-          group.add(modGroup);
+          kitchenModulesGroup.add(modGroup);
           return;
         } else if (
           mod.fillingType === 'freestanding_washer'
@@ -2843,9 +3251,10 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
           filterDoor.position.set((localCenterX + 180) * MM_TO_M, 40 * MM_TO_M, (appStartZ + appD + 4) * MM_TO_M);
           modGroup.add(filterDoor);
 
+          const modWall = mod.wall || 'center';
           placeGroupOnWall(modGroup, modWall, mod.positionX, modW, startX, backWallZ, roomW, mod.positionZ || 0);
           if (mod.rotationY) modGroup.rotation.y += (mod.rotationY * Math.PI) / 180;
-          group.add(modGroup);
+          kitchenModulesGroup.add(modGroup);
           return;
         } else if (
           mod.fillingType === 'corner_lower' ||
@@ -3380,60 +3789,234 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
           modGroup.add(hoodVisor);
         }
 
-        placeGroupOnWall(modGroup, modWall, mod.positionX, modW, startX, backWallZ, roomW, mod.positionZ || 0);
-        group.add(modGroup);
+        return modGroup;
+      };
+
+      k.modules.forEach((mod: KitchenModuleItem) => {
+        activeModuleIds.add(mod.id);
+        const modWall = mod.wall || 'center';
+        const modW = mod.width;
+        const activeHandleType: HandleKind =
+          mod.handleType || scene.materials.defaultHandleType || 'bar';
+        const isGola =
+          activeHandleType === 'gola' ||
+          scene.materials.defaultHandleType === 'gola' ||
+          Boolean(k.isGolaProfile);
+        const modH =
+          isGola && mod.category === 'lower' && (mod.height === 720 || !mod.height)
+            ? 780
+            : mod.height;
+        const modD =
+          isGola &&
+          (mod.category === 'tall' || (mod.category === 'anthresole' && mod.depth >= 550)) &&
+          mod.depth === 560
+            ? 578
+            : mod.depth;
+        const baseElevY =
+          mod.category === 'lower' || mod.category === 'tall'
+            ? plinthH + mod.elevationY
+            : mod.elevationY;
+
+        const modStructSig = JSON.stringify([
+          { ...mod, positionX: 0, positionZ: 0, wall: '' },
+          t,
+          plinthH,
+          wallGap,
+          hdfThick,
+          matCfg.carcassColor,
+          matCfg.facadeLowerColor,
+          matCfg.facadeUpperColor,
+          matCfg.defaultHandleType,
+          matCfg.defaultHandleColor,
+          matCfg.defaultHandleOrientation,
+          matCfg.defaultHandlePlacement,
+          matCfg.defaultFacadeOverhangMm,
+          isGlobalGola,
+          Boolean(doorsOpen),
+          Boolean(xrayMode),
+          Boolean(photorealMode),
+        ]);
+
+        const cached = moduleCacheRef.current.get(mod.id);
+        if (cached && cached.sig === modStructSig) {
+          cached.positionZ = mod.positionZ || 0;
+          placeGroupOnWall(
+            cached.group,
+            modWall,
+            mod.positionX,
+            modW,
+            startX,
+            backWallZ,
+            roomW,
+            mod.positionZ || 0
+          );
+          return;
+        }
+        if (cached) {
+          kitchenModulesGroup.remove(cached.group);
+          disposeObject3D(cached.group);
+        }
+
+        const builtGroup = buildSingleKitchenModule(mod);
+        mergeStaticGroupChildren(builtGroup);
+        placeGroupOnWall(
+          builtGroup,
+          modWall,
+          mod.positionX,
+          modW,
+          startX,
+          backWallZ,
+          roomW,
+          mod.positionZ || 0
+        );
+        kitchenModulesGroup.add(builtGroup);
+        moduleCacheRef.current.set(mod.id, {
+          sig: modStructSig,
+          group: builtGroup,
+          width: modW,
+          height: modH,
+          depth: modD,
+          elevY: baseElevY,
+          positionZ: mod.positionZ || 0,
+        });
       });
 
+      // Prune deleted modules
+      for (const [id, entry] of moduleCacheRef.current.entries()) {
+        if (!activeModuleIds.has(id)) {
+          kitchenModulesGroup.remove(entry.group);
+          disposeObject3D(entry.group);
+          moduleCacheRef.current.delete(id);
+        }
+      }
+
       // Unified Worktop & Plinth across Center, Left, and Right walls
-      // Seamless continuous worktop without visual cut lines between modules or around sink cutouts!
       const wtCutting = computeKitchenWorktopCut(scene);
-      const wtMat = makeMaterial(matCfg.worktopColor, 0.3, 0.08);
-      const plinthMat = makeMaterial(matCfg.facadeLowerColor, 0.42, 0.05);
+      const lowerSinkKey = k.modules
+        .filter((m) => m.category === 'lower' && m.hasSink)
+        .map((m) => `${m.id}:${m.wall || 'center'}:${m.positionX}:${m.width}`)
+        .join('|');
+      const worktopSig = JSON.stringify([
+        wtCutting.segments,
+        lowerSinkKey,
+        t,
+        plinthH,
+        wtThick,
+        wallGap,
+        hdfThick,
+        worktopDepth,
+        plinthSetback,
+        isGlobalGola,
+        matCfg.worktopColor,
+        matCfg.facadeLowerColor,
+        roomW,
+        Boolean(xrayMode),
+        Boolean(photorealMode),
+      ]);
 
-      const isGlobalGola = scene.materials.defaultHandleType === 'gola' || Boolean(k.isGolaProfile);
-      const lowerBodyH = isGlobalGola ? 780 : 720;
-      const lowerWallGap = isGlobalGola ? 63 : wallGap;
-      const wtCenterY = plinthH + lowerBodyH + wtThick / 2;
+      if (worktopSig !== lastWorktopSigRef.current) {
+        lastWorktopSigRef.current = worktopSig;
+        disposeObject3D(worktopsGroup);
+        worktopsGroup.clear();
 
-      // Plinth stands strictly IN FRONT of front adjustable legs (front legs are at carcassFrontZ - 85 = 475mm; plinth is at carcassFrontZ - 35 = 525mm)
-      const lowerFrontFromWallMm = lowerWallGap + hdfThick + 512;
-      const plinthZFromWallMm = lowerFrontFromWallMm - Math.min(35, plinthSetback);
+        const wtMat = makeMaterial(matCfg.worktopColor, 0.3, 0.08);
+        const plinthMat = makeMaterial(matCfg.facadeLowerColor, 0.42, 0.05);
+        const lowerBodyH = isGlobalGola ? 780 : 720;
+        const lowerWallGap = isGlobalGola ? 63 : wallGap;
+        const wtCenterY = plinthH + lowerBodyH + wtThick / 2;
+        const lowerFrontFromWallMm = lowerWallGap + hdfThick + 512;
+        const plinthZFromWallMm = lowerFrontFromWallMm - Math.min(35, plinthSetback);
 
-      wtCutting.segments.forEach((seg) => {
-        const wallGroup = new THREE.Group();
-        wallGroup.userData.ignoreRaycast = true;
+        wtCutting.segments.forEach((seg) => {
+          const wallGroup = new THREE.Group();
+          wallGroup.userData.ignoreRaycast = true;
 
-        // Find sink modules on this wall to leave a real cutout opening in the worktop mesh
-        const sinkModsOnWall = k.modules
-          .filter(
-            (m) =>
-              m.category === 'lower' &&
-              m.hasSink &&
-              (m.wall || 'center') === seg.wall &&
-              m.positionX + m.width > seg.startMm &&
-              m.positionX < seg.endMm
-          )
-          .sort((a, b) => a.positionX - b.positionX);
+          const sinkModsOnWall = k.modules
+            .filter(
+              (m) =>
+                m.category === 'lower' &&
+                m.hasSink &&
+                (m.wall || 'center') === seg.wall &&
+                m.positionX + m.width > seg.startMm &&
+                m.positionX < seg.endMm
+            )
+            .sort((a, b) => a.positionX - b.positionX);
 
-        let cursorMm = seg.startMm;
-        sinkModsOnWall.forEach((sinkMod) => {
-          const sinkOuterW = Math.min(540, sinkMod.width - 50);
-          const bowlW = sinkOuterW - 70;
-          const bowlD = 380;
-          const holeStartMm = Math.max(
-            seg.startMm,
-            sinkMod.positionX + sinkMod.width / 2 - bowlW / 2
-          );
-          const holeEndMm = Math.min(
-            seg.endMm,
-            sinkMod.positionX + sinkMod.width / 2 + bowlW / 2
-          );
+          let cursorMm = seg.startMm;
+          sinkModsOnWall.forEach((sinkMod) => {
+            const sinkOuterW = Math.min(540, sinkMod.width - 50);
+            const bowlW = sinkOuterW - 70;
+            const bowlD = 380;
+            const holeStartMm = Math.max(
+              seg.startMm,
+              sinkMod.positionX + sinkMod.width / 2 - bowlW / 2
+            );
+            const holeEndMm = Math.min(
+              seg.endMm,
+              sinkMod.positionX + sinkMod.width / 2 + bowlW / 2
+            );
 
-          if (holeStartMm > cursorMm + 5) {
-            const leftPieceLen = holeStartMm - cursorMm;
-            // edgeOpacity = 0 so there are NO visual seams on the continuous worktop!
-            const piece = createBoxWithEdges(
-              leftPieceLen,
+            if (holeStartMm > cursorMm + 5) {
+              const leftPieceLen = holeStartMm - cursorMm;
+              const piece = createBoxWithEdges(
+                leftPieceLen,
+                wtThick,
+                worktopDepth,
+                wtMat,
+                0x1e242b,
+                0,
+                true
+              );
+              piece.position.set(
+                (cursorMm - seg.startMm + leftPieceLen / 2) * MM_TO_M,
+                wtCenterY * MM_TO_M,
+                (worktopDepth / 2) * MM_TO_M
+              );
+              wallGroup.add(piece);
+            }
+
+            const holeW = Math.max(50, holeEndMm - holeStartMm);
+            const sinkCenterZ = worktopDepth / 2 + 10;
+            const backBridgeD = Math.max(30, sinkCenterZ - bowlD / 2);
+            const frontBridgeD = Math.max(30, worktopDepth - (sinkCenterZ + bowlD / 2));
+
+            const backBridge = createBoxWithEdges(
+              holeW,
+              wtThick,
+              backBridgeD,
+              wtMat,
+              0x1e242b,
+              0,
+              true
+            );
+            backBridge.position.set(
+              (holeStartMm - seg.startMm + holeW / 2) * MM_TO_M,
+              wtCenterY * MM_TO_M,
+              (backBridgeD / 2) * MM_TO_M
+            );
+            const frontBridge = createBoxWithEdges(
+              holeW,
+              wtThick,
+              frontBridgeD,
+              wtMat,
+              0x1e242b,
+              0,
+              true
+            );
+            frontBridge.position.set(
+              (holeStartMm - seg.startMm + holeW / 2) * MM_TO_M,
+              wtCenterY * MM_TO_M,
+              (worktopDepth - frontBridgeD / 2) * MM_TO_M
+            );
+            wallGroup.add(backBridge, frontBridge);
+
+            cursorMm = holeEndMm;
+          });
+
+          if (seg.endMm > cursorMm + 5) {
+            const tailLen = seg.endMm - cursorMm;
+            const tailPiece = createBoxWithEdges(
+              tailLen,
               wtThick,
               worktopDepth,
               wtMat,
@@ -3441,121 +4024,217 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
               0,
               true
             );
-            piece.position.set(
-              (cursorMm - seg.startMm + leftPieceLen / 2) * MM_TO_M,
+            tailPiece.position.set(
+              (cursorMm - seg.startMm + tailLen / 2) * MM_TO_M,
               wtCenterY * MM_TO_M,
               (worktopDepth / 2) * MM_TO_M
             );
-            wallGroup.add(piece);
+            wallGroup.add(tailPiece);
           }
 
-          // Front & Back worktop bridges around the sink cutout (edgeOpacity = 0 for seamless surface)
-          const holeW = Math.max(50, holeEndMm - holeStartMm);
-          const sinkCenterZ = worktopDepth / 2 + 10;
-          const backBridgeD = Math.max(30, sinkCenterZ - bowlD / 2);
-          const frontBridgeD = Math.max(30, worktopDepth - (sinkCenterZ + bowlD / 2));
+          if (!photorealMode) {
+            const outerWtEdges = createEdgeLines(UNIT_BOX_GEOMETRY, 0x1e242b, 0.28);
+            outerWtEdges.scale.set(
+              seg.netLengthMm * MM_TO_M,
+              wtThick * MM_TO_M,
+              worktopDepth * MM_TO_M
+            );
+            outerWtEdges.position.set(
+              (seg.netLengthMm / 2) * MM_TO_M,
+              wtCenterY * MM_TO_M,
+              (worktopDepth / 2) * MM_TO_M
+            );
+            wallGroup.add(outerWtEdges);
+          }
 
-          const backBridge = createBoxWithEdges(
-            holeW,
-            wtThick,
-            backBridgeD,
-            wtMat,
-            0x1e242b,
-            0,
-            true
-          );
-          backBridge.position.set(
-            (holeStartMm - seg.startMm + holeW / 2) * MM_TO_M,
-            wtCenterY * MM_TO_M,
-            (backBridgeD / 2) * MM_TO_M
-          );
-          const frontBridge = createBoxWithEdges(
-            holeW,
-            wtThick,
-            frontBridgeD,
-            wtMat,
-            0x1e242b,
-            0,
-            true
-          );
-          frontBridge.position.set(
-            (holeStartMm - seg.startMm + holeW / 2) * MM_TO_M,
-            wtCenterY * MM_TO_M,
-            (worktopDepth - frontBridgeD / 2) * MM_TO_M
-          );
-          wallGroup.add(backBridge, frontBridge);
+          if (plinthH > 0) {
+            const plinthBar = createBoxWithEdges(
+              seg.netLengthMm,
+              plinthH,
+              t,
+              plinthMat,
+              0x1e242b,
+              0.25,
+              true
+            );
+            plinthBar.position.set(
+              (seg.netLengthMm / 2) * MM_TO_M,
+              (plinthH / 2) * MM_TO_M,
+              plinthZFromWallMm * MM_TO_M
+            );
+            wallGroup.add(plinthBar);
+          }
 
-          cursorMm = holeEndMm;
-        });
-
-        if (seg.endMm > cursorMm + 5) {
-          const tailLen = seg.endMm - cursorMm;
-          const tailPiece = createBoxWithEdges(
-            tailLen,
-            wtThick,
-            worktopDepth,
-            wtMat,
-            0x1e242b,
-            0,
-            true
-          );
-          tailPiece.position.set(
-            (cursorMm - seg.startMm + tailLen / 2) * MM_TO_M,
-            wtCenterY * MM_TO_M,
-            (worktopDepth / 2) * MM_TO_M
-          );
-          wallGroup.add(tailPiece);
-        }
-
-        // Single outer perimeter contour for the entire worktop run on this wall (zero internal module seams!)
-        if (!photorealMode) {
-          const outerWtContourGeom = new THREE.BoxGeometry(
-            seg.netLengthMm * MM_TO_M,
-            wtThick * MM_TO_M,
-            worktopDepth * MM_TO_M
-          );
-          const outerWtEdges = createEdgeLines(outerWtContourGeom, 0x1e242b, 0.28);
-          outerWtEdges.position.set(
-            (seg.netLengthMm / 2) * MM_TO_M,
-            wtCenterY * MM_TO_M,
-            (worktopDepth / 2) * MM_TO_M
-          );
-          wallGroup.add(outerWtEdges);
-        }
-
-        // Plinth strip under lower modules on this wall (placed in front of adjustable legs)
-        if (plinthH > 0) {
-          const plinthBar = createBoxWithEdges(
+          mergeStaticGroupChildren(wallGroup);
+          placeGroupOnWall(
+            wallGroup,
+            seg.wall,
+            seg.startMm,
             seg.netLengthMm,
-            plinthH,
-            t,
-            plinthMat,
-            0x1e242b,
-            0.25,
-            true
+            startX,
+            backWallZ,
+            roomW
           );
-          plinthBar.position.set(
-            (seg.netLengthMm / 2) * MM_TO_M,
-            (plinthH / 2) * MM_TO_M,
-            plinthZFromWallMm * MM_TO_M
-          );
-          wallGroup.add(plinthBar);
-        }
-
-        placeGroupOnWall(
-          wallGroup,
-          seg.wall,
-          seg.startMm,
-          seg.netLengthMm,
-          startX,
-          backWallZ,
-          roomW
-        );
-        group.add(wallGroup);
-      });
+          worktopsGroup.add(wallGroup);
+        });
+      }
     }
     requestRenderRef.current?.();
-  }, [scene, selectedId, multiSelectedIds, doorsOpen, xrayMode, photorealMode]);
+  }, [scene, doorsOpen, xrayMode, photorealMode]);
+
+  // Lightweight Selection Highlight Effect (<0.1ms, zero mesh/geometry rebuilds)
+  useEffect(() => {
+    const syncHighlights = (override?: {
+      id: string;
+      wall: 'center' | 'left' | 'right';
+      positionX: number;
+      elevationY?: number;
+    }) => {
+      const selGroup = selectionGroupRef.current;
+      if (!selGroup) return;
+      disposeObject3D(selGroup);
+      selGroup.clear();
+
+      if (photorealMode) {
+        requestRenderRef.current?.();
+        return;
+      }
+
+      if (scene.mode === 'wardrobe') {
+        if (!selectedId) {
+          requestRenderRef.current?.();
+          return;
+        }
+        const w = scene.wardrobe;
+        const t = w.thickness || 16;
+        const wStartX = -w.width / 2;
+        let cursorX = wStartX + (w.hasLeftSide ? t : 0);
+        const secBottomY = w.plinthHeight + (w.hasBottom ? t : 0);
+        const secTopY = w.height - (w.hasRoof ? t : 0);
+        const secH = Math.max(200, secTopY - secBottomY);
+        const internalDepth = w.depth - (w.doorType === 'sliding' ? 95 : 15);
+        for (let idx = 0; idx < w.sections.length; idx++) {
+          const sec = w.sections[idx];
+          const secCenterX = cursorX + sec.width / 2;
+          if (sec.id === selectedId) {
+            const hl = createEdgeLines(UNIT_BOX_GEOMETRY, 0x2563eb, 0.98);
+            hl.scale.set(
+              (sec.width + 6) * MM_TO_M,
+              (secH + 6) * MM_TO_M,
+              (internalDepth + 6) * MM_TO_M
+            );
+            hl.position.set(
+              secCenterX * MM_TO_M,
+              (secBottomY + secH / 2) * MM_TO_M,
+              (internalDepth / 2) * MM_TO_M
+            );
+            selGroup.add(hl);
+            break;
+          }
+          cursorX += sec.width + t;
+        }
+        requestRenderRef.current?.();
+        return;
+      }
+
+      const k = scene.kitchen;
+      const roomW = k.wallCenterLength;
+      const startX = -roomW / 2;
+      const backWallZ = 0;
+      const idsToHighlight = new Set<string>();
+      if (selectedId) idsToHighlight.add(selectedId);
+      multiSelectedIds.forEach((id) => idsToHighlight.add(id));
+
+      idsToHighlight.forEach((id) => {
+        const isPrimary = id === selectedId;
+        const color = isPrimary ? 0x2563eb : 0x0284c7;
+        const modEntry = moduleCacheRef.current.get(id);
+        const modData = k.modules.find((m) => m.id === id);
+        if (modEntry && modData) {
+          const wall = override && override.id === id ? override.wall : modData.wall || 'center';
+          const posX = override && override.id === id ? override.positionX : modData.positionX;
+          const isGlobalGola =
+            scene.materials.defaultHandleType === 'gola' || Boolean(k.isGolaProfile);
+          const activeHandleType = modData.handleType || scene.materials.defaultHandleType || 'bar';
+          const isGola = activeHandleType === 'gola' || isGlobalGola;
+          const rearGap = modData.category === 'lower' ? (isGola ? 63 : k.wallGapMm ?? 45) : 0;
+          const rearHdf =
+            modData.category === 'lower'
+              ? k.hdfThicknessMm ?? 3
+              : modData.fillingType !== 'sink' && modData.fillingType !== 'dishwasher'
+                ? k.hdfThicknessMm ?? 3
+                : 0;
+          const carcassStartZ = modData.category === 'lower' ? rearGap + rearHdf : 0;
+
+          const boxHolder = new THREE.Group();
+          const hl = createEdgeLines(UNIT_BOX_GEOMETRY, color, 0.98);
+          hl.scale.set(
+            (modEntry.width + 10) * MM_TO_M,
+            (modEntry.height + 10) * MM_TO_M,
+            (modEntry.depth + 24) * MM_TO_M
+          );
+          hl.position.set(
+            (modEntry.width / 2) * MM_TO_M,
+            (modEntry.elevY + modEntry.height / 2) * MM_TO_M,
+            (carcassStartZ + modEntry.depth / 2) * MM_TO_M
+          );
+          boxHolder.add(hl);
+          placeGroupOnWall(
+            boxHolder,
+            wall,
+            posX,
+            modEntry.width,
+            startX,
+            backWallZ,
+            roomW,
+            modEntry.positionZ
+          );
+          selGroup.add(boxHolder);
+          return;
+        }
+
+        const obsEntry = obstacleCacheRef.current.get(id);
+        const obsData = k.obstacles.find((o) => o.id === id);
+        if (obsEntry && obsData) {
+          const wall = override && override.id === id ? override.wall : obsData.wall || 'center';
+          const posX = override && override.id === id ? override.positionX : obsData.positionX;
+          const elevY =
+            override && override.id === id && override.elevationY !== undefined
+              ? override.elevationY
+              : obsData.elevationY;
+          const boxHolder = new THREE.Group();
+          const hl = createEdgeLines(UNIT_BOX_GEOMETRY, color, 0.98);
+          hl.scale.set(
+            (obsEntry.width + 10) * MM_TO_M,
+            (obsEntry.height + 10) * MM_TO_M,
+            (obsEntry.depth + 10) * MM_TO_M
+          );
+          hl.position.set(
+            (obsEntry.width / 2) * MM_TO_M,
+            (elevY + obsEntry.height / 2) * MM_TO_M,
+            (obsEntry.depth / 2) * MM_TO_M
+          );
+          boxHolder.add(hl);
+          placeGroupOnWall(
+            boxHolder,
+            wall,
+            posX,
+            obsEntry.width,
+            startX,
+            backWallZ,
+            roomW,
+            obsEntry.positionZ
+          );
+          selGroup.add(boxHolder);
+        }
+      });
+
+      requestRenderRef.current?.();
+    };
+
+    syncSelectionHighlightsRef.current = syncHighlights;
+    syncHighlights();
+  }, [selectedId, multiSelectedIds, scene, photorealMode, doorsOpen, xrayMode]);
 
   /**
    * Computes which active wall ('center', 'left', 'right') and positionX (mm)
@@ -3862,6 +4541,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
         grabOffsetAlongWallMm: Math.max(0, Math.min(mod.width, hitCoordAlongWall - mod.positionX)),
         currentPositionX: mod.positionX,
         currentElevationY: mod.elevationY,
+        initialElevationY: mod.elevationY,
       };
     } else {
       const obs = s.kitchen.obstacles.find((o) => o.id === hitId);
@@ -3883,6 +4563,7 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
         grabOffsetAlongWallMm: Math.max(0, Math.min(obs.width, hitCoordAlongWall - obs.positionX)),
         currentPositionX: obs.positionX,
         currentElevationY: obs.elevationY,
+        initialElevationY: obs.elevationY,
       };
     }
 
@@ -3927,13 +4608,48 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       drag.currentPositionX = pos.positionX;
       drag.currentElevationY = pos.elevationY;
       drag.wall = pos.wall;
-      onMoveItemRef.current?.(
-        drag.id,
-        drag.kind,
-        pos.positionX,
-        drag.kind === 'obstacle' ? pos.elevationY : undefined,
-        pos.wall
-      );
+
+      // Update Three.js transform directly at 60 FPS with zero React re-renders during drag
+      const s = sceneDataRef.current;
+      const roomW = s.kitchen.wallCenterLength;
+      const startX = -roomW / 2;
+      if (drag.kind === 'module') {
+        const entry = moduleCacheRef.current.get(drag.id);
+        if (entry) {
+          placeGroupOnWall(
+            entry.group,
+            pos.wall,
+            pos.positionX,
+            drag.itemWidth,
+            startX,
+            0,
+            roomW,
+            entry.positionZ
+          );
+        }
+      } else {
+        const entry = obstacleCacheRef.current.get(drag.id);
+        if (entry) {
+          placeGroupOnWall(
+            entry.group,
+            pos.wall,
+            pos.positionX,
+            drag.itemWidth,
+            startX,
+            0,
+            roomW,
+            entry.positionZ
+          );
+          entry.group.position.y = (pos.elevationY - entry.initialElevationY) * MM_TO_M;
+        }
+      }
+      syncSelectionHighlightsRef.current?.({
+        id: drag.id,
+        wall: pos.wall,
+        positionX: pos.positionX,
+        elevationY: drag.kind === 'obstacle' ? pos.elevationY : undefined,
+      });
+      requestRenderRef.current?.();
     }
   };
 
@@ -3947,9 +4663,20 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
       const wasMoved = drag.hasMoved;
       const clickedId = drag.id;
       const clickedKind = drag.kind;
+      const finalPosX = drag.currentPositionX;
+      const finalElevY = drag.currentElevationY;
+      const finalWall = drag.wall;
       dragStateRef.current = null;
       setIsDraggingItem(false);
-      if (!wasMoved) {
+      if (wasMoved) {
+        onMoveItemRef.current?.(
+          clickedId,
+          clickedKind,
+          finalPosX,
+          clickedKind === 'obstacle' ? finalElevY : undefined,
+          finalWall
+        );
+      } else {
         const now = Date.now();
         const isDouble =
           clickedId === clickTrackerRef.current.id && now - clickTrackerRef.current.time < 350;
@@ -4033,14 +4760,14 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
         : pos.elevationY;
     const zOffset = draggedLibraryItem.category === 'lower' ? wallGap + 3 : 0;
 
-    const ghostGeom = new THREE.BoxGeometry(w * MM_TO_M, h * MM_TO_M, d * MM_TO_M);
-    const ghostMat = new THREE.MeshStandardMaterial({
+    const ghostMat = getPooledStdMaterial({
       color: 0xf59e0b,
       transparent: true,
       opacity: 0.42,
       roughness: 0.3,
     });
-    const ghostMesh = new THREE.Mesh(ghostGeom, ghostMat);
+    const ghostMesh = new THREE.Mesh(UNIT_BOX_GEOMETRY, ghostMat);
+    ghostMesh.scale.set(w * MM_TO_M, h * MM_TO_M, d * MM_TO_M);
     ghostMesh.position.set(
       (w / 2) * MM_TO_M,
       (baseElevY + h / 2) * MM_TO_M,
@@ -4048,7 +4775,8 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     );
     previewGroup.add(ghostMesh);
 
-    const ghostEdges = createEdgeLines(ghostGeom, 0xd97706, 0.95);
+    const ghostEdges = createEdgeLines(UNIT_BOX_GEOMETRY, 0xd97706, 0.95);
+    ghostEdges.scale.copy(ghostMesh.scale);
     ghostEdges.position.copy(ghostMesh.position);
     previewGroup.add(ghostEdges);
 
@@ -4107,9 +4835,9 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
 
   return (
     <div className="relative w-full h-full min-h-[520px] select-none overflow-hidden rounded-xl bg-slate-100">
-      {/* Top-Right 3D Interaction Mode Pill */}
+      {/* Top-Right 3D Interaction Mode Bar (no backdrop-blur over WebGL) */}
       {scene.mode === 'kitchen' && !photorealMode && (
-        <div className="absolute top-14 right-3 z-20 flex items-center gap-2 bg-white/95 backdrop-blur-md px-3 py-1.5 rounded-xl border border-slate-200 shadow-sm text-xs">
+        <div className="absolute top-14 right-3 z-20 flex items-center gap-2 bg-white/95 px-3 py-1.5 rounded-xl border border-slate-200 shadow-sm text-xs">
           <button
             type="button"
             onClick={() => setDragModulesEnabled((v) => !v)}
@@ -4128,9 +4856,9 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
         </div>
       )}
 
-      {/* Photorealistic Render Download Pill */}
+      {/* Photorealistic Render Download Bar */}
       {photorealMode && (
-        <div className="absolute bottom-4 right-4 z-20 flex items-center gap-2 bg-slate-900/90 backdrop-blur-md text-white px-3.5 py-2 rounded-xl border border-amber-400/50 shadow-xl text-xs">
+        <div className="absolute bottom-4 right-4 z-20 flex items-center gap-2 bg-slate-900/95 text-white px-3.5 py-2 rounded-xl border border-amber-400/50 shadow-xl text-xs">
           <span className="text-amber-300 font-semibold">Студийный Фотореализм (PBR)</span>
           <button
             type="button"
@@ -4158,3 +4886,5 @@ export const SceneViewport3D: React.FC<SceneViewport3DProps> = ({
     </div>
   );
 };
+
+export const SceneViewport3D = React.memo(SceneViewport3DComponent);

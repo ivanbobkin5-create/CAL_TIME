@@ -16,6 +16,7 @@ import { LDSP_DATABASE } from "./src/constants";
 import { DEFAULT_SYSTEM_BRANDS } from "./src/constants/systemBrands";
 import { GoogleGenAI, Type } from "@google/genai";
 import * as XLSX from "xlsx";
+import { registerVkAiManagerRoutes } from "./server/vkAiManager";
 
 const dbUrl = process.env.DATABASE_URL || "";
 let adjustedDbUrl: string | undefined = undefined;
@@ -1008,16 +1009,18 @@ function transliterate(str: string): string {
       const prices = pricesDoc ? JSON.parse(pricesDoc.data) : null;
       
       const visibleCategories = companyData.landingPage?.visibleCategories || [];
-      if (visibleCategories.length > 0) {
-        allProducts = allProducts.filter(p => {
-          if (!p.category) return false;
+      const hiddenProductIds = companyData.landingPage?.hiddenProductIds || [];
+
+      allProducts = allProducts.filter(p => {
+        if (!p.id || hiddenProductIds.includes(String(p.id))) return false;
+        if (!p.category) return false;
+        if (visibleCategories.length > 0) {
           return visibleCategories.some((vc: string) => 
-            vc.trim().toLowerCase() === p.category.trim().toLowerCase() ||
-            p.category.trim().toLowerCase().includes(vc.trim().toLowerCase()) ||
-            vc.trim().toLowerCase().includes(p.category.trim().toLowerCase())
+            vc.trim().toLowerCase() === p.category.trim().toLowerCase()
           );
-        });
-      }
+        }
+        return true;
+      });
       
       const isProdType = companyData.type === "Мебельное производство" || 
         companyData.type === "Производство" || 
@@ -17673,6 +17676,16 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
       }
     }, 30000);
   }
+
+  registerVkAiManagerRoutes(app, {
+    prisma,
+    localStore,
+    isPostgresAvailable: () => isPostgresAvailable,
+    dbQueryWithRetry,
+    jwtSecret: JWT_SECRET,
+    superAdminEmails: SUPERADMIN_EMAILS_SET,
+    resolveBitrixPortalTransport,
+  });
 
   const distPath = process.env.ERP_DIST_DIR
     ? path.resolve(process.env.ERP_DIST_DIR)

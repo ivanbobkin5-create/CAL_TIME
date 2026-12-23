@@ -65,3 +65,56 @@ model VerificationToken {
   createdAt DateTime @default(now())
 }
 
+model VkBotIntegration {
+  id                  String   @id @default(uuid())
+  companyId           String   @unique
+  vkGroupId           String   @unique
+  vkAccessToken       String
+  vkConfirmationToken String
+  vkSecretKey         String?
+  defaultPriceProfile String   @default("retail") // "retail" | "wholesale" | "designer" | salonId
+  defaultCalcMethod   String   @default("auto")   // "auto" | "area" | "sheet" | "coefficients"
+  isActive            Boolean  @default(false)
+  sendToBitrix24      Boolean  @default(false)
+  aiBalanceRub        Decimal  @default(0) @db.Decimal(12, 4)
+  totalTokensUsed     BigInt   @default(0)
+  customPromptNote    String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([companyId])
+  @@index([vkGroupId])
+}
+
+model VkBotUsageLog {
+  id               String   @id @default(uuid())
+  companyId        String
+  vkGroupId        String
+  vkPeerId         String
+  promptTokens     Int      @default(0)
+  completionTokens Int      @default(0)
+  totalTokens      Int      @default(0)
+  costRub          Decimal  @default(0) @db.Decimal(12, 6)
+  model            String?
+  createdAt        DateTime @default(now())
+
+  @@index([companyId, createdAt])
+  @@index([vkGroupId, createdAt])
+}
+
+model VkBotConversationMessage {
+  id        String   @id @default(uuid())
+  companyId String
+  vkGroupId String
+  vkPeerId  String
+  vkEventId String?  @unique
+  role      String   // "user" | "assistant"
+  content   String
+  imageUrl  String?
+  createdAt DateTime @default(now())
+
+  @@index([companyId, vkPeerId, createdAt])
+  @@index([vkGroupId, vkPeerId, createdAt])
+}
+
+

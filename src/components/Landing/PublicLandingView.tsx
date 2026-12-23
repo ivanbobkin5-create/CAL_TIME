@@ -315,7 +315,7 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
     const landing = company?.landingPage || {};
     const baseCategories = Array.from(new Set(products.map(p => p.category))) as string[];
     const visibleSet = landing.visibleCategories && landing.visibleCategories.length > 0
-      ? new Set(landing.visibleCategories)
+      ? new Set(landing.visibleCategories.map((c: string) => c.trim().toLowerCase()))
       : null;
     
     return baseCategories.filter(cat => {
@@ -323,15 +323,17 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
         return landing.showPromoSection && landing.promoDisplayType === "category";
       }
       if (visibleSet) {
-        return visibleSet.has(cat);
+        return visibleSet.has(cat.trim().toLowerCase());
       }
       return true;
     });
   }, [products, company]);
 
   const promoProducts = useMemo(() => {
-    return products.filter(p => p.category === "Акционные товары");
-  }, [products]);
+    const landing = company?.landingPage || {};
+    const hiddenIds = new Set(landing.hiddenProductIds || []);
+    return products.filter(p => p.category === "Акционные товары" && !hiddenIds.has(String(p.id)));
+  }, [products, company]);
 
   const [activePromoIndex, setActivePromoIndex] = useState(0);
 
@@ -356,21 +358,24 @@ export function PublicLandingView({ aliasOrId, initialSubPath }: PublicLandingVi
   const filteredProducts = useMemo(() => {
     const landing = company?.landingPage || {};
     const visibleSet = landing.visibleCategories && landing.visibleCategories.length > 0
-      ? new Set(landing.visibleCategories)
+      ? new Set(landing.visibleCategories.map((c: string) => c.trim().toLowerCase()))
       : null;
+    const hiddenIds = new Set(landing.hiddenProductIds || []);
 
     return products.filter(p => {
+      if (hiddenIds.has(String(p.id))) return false;
+
       // If promo section is disabled, hide all promo products from main grid
       if (p.category === "Акционные товары" && !landing.showPromoSection) {
         return false;
       }
 
       // Hide products from categories that are not selected in visibleCategories
-      if (visibleSet && p.category !== "Акционные товары" && !visibleSet.has(p.category)) {
+      if (visibleSet && p.category !== "Акционные товары" && !visibleSet.has(p.category.trim().toLowerCase())) {
         return false;
       }
       
-      const matchesCategory = !selectedCategory || p.category === selectedCategory;
+      const matchesCategory = !selectedCategory || p.category.trim().toLowerCase() === selectedCategory.trim().toLowerCase();
       
       const searchLower = search.toLowerCase();
       const matchesSearch = !search || 

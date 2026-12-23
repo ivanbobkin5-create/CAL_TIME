@@ -29,7 +29,7 @@ export const KitchenMoveHud: React.FC<KitchenMoveHudProps> = ({
 
   return (
     <div className="absolute bottom-16 left-1/2 -translate-x-1/2 z-30 w-full max-w-lg px-4 pointer-events-auto">
-      <div className="bg-slate-900/95 backdrop-blur-md text-white border border-slate-700 shadow-2xl rounded-2xl p-3.5 space-y-3">
+      <div className="bg-slate-900/95 text-white border border-slate-700 shadow-2xl rounded-2xl p-3.5 space-y-3">
         <div className="flex items-center justify-between border-b border-slate-800 pb-2">
           <div className="flex items-center gap-2">
             <div className="w-7 h-7 rounded-lg bg-emerald-500/20 text-emerald-400 flex items-center justify-center">
