@@ -1512,7 +1512,16 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                       currentUserPhone={userPhone}
                       partnerCompanyId={activePartnerInfo.partnerId || undefined}
                       partnerCompanyName={activePartnerInfo.partnerName}
-                      currentDealId={activeIsGeneral ? null : activePartnerInfo.myDealId}
+                      currentDealId={
+                        activeIsGeneral
+                          ? null
+                          : matchedLocalProject?.bitrix24DealId ||
+                            matchedLocalProject?.b24DealId ||
+                            (isProduction
+                              ? matchedLocalProject?.productionDealId
+                              : matchedLocalProject?.salonDealId) ||
+                            activePartnerInfo.myDealId
+                      }
                       partnerDealId={activeIsGeneral ? null : activePartnerInfo.partnerDealId}
                       aliases={activeThread.aliases}
                       isSearchOpen={isChatSearchOpen}

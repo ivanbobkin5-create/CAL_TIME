@@ -48,9 +48,17 @@
     <script>
       (function() {
         window.addEventListener('unhandledrejection', function(event) {
-          var reason = event && event.reason ? String(event.reason.message || event.reason) : '';
-          if (reason.indexOf('WebSocket closed without opened') !== -1 || reason.indexOf('vite') !== -1) {
+          var r = event && event.reason;
+          var reason = r ? String(r.message || r) : '';
+          var stack = r && r.stack ? String(r.stack) : '';
+          if (
+            reason.indexOf('WebSocket closed without opened') !== -1 ||
+            reason.indexOf('failed to connect to websocket') !== -1 ||
+            (reason.indexOf('WebSocket') !== -1 && stack.indexOf('@vite/client') !== -1) ||
+            reason.indexOf('vite') !== -1
+          ) {
             event.preventDefault();
+            event.stopImmediatePropagation();
           }
         });
         window.addEventListener('error', function(event) {
@@ -201,8 +209,17 @@
         console.error('Unhandled window error:', e);
       });
       window.addEventListener('unhandledrejection', function(e) {
-        var reason = e.reason && e.reason.message ? e.reason.message : String(e.reason || '');
-        if (!reason || reason === 'Script error.' || reason.includes('ResizeObserver')) {
+        var r = e && e.reason;
+        var reason = r && r.message ? String(r.message) : String(r || '');
+        var stack = r && r.stack ? String(r.stack) : '';
+        if (
+          !reason ||
+          reason === 'Script error.' ||
+          reason.includes('ResizeObserver') ||
+          reason.includes('WebSocket closed without opened') ||
+          reason.includes('failed to connect to websocket') ||
+          (reason.includes('WebSocket') && stack.includes('@vite/client'))
+        ) {
           return;
         }
         console.error('Unhandled promise rejection:', e.reason);

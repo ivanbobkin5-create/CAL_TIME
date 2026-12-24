@@ -306,6 +306,7 @@ import { ProjectSetCheckoutModal } from "./components/Projects/ProjectSetCheckou
 import { SpecificationPrintView } from "./components/Projects/SpecificationPrintView";
 import { CommercialProposalPrintView } from "./components/Projects/CommercialProposalPrintView";
 import { UserProfileView } from "./components/Profile/UserProfileView";
+import { FeatureIdeasView } from "./components/Ideas/FeatureIdeasView";
 import { PromotionsView } from "./components/Promotions/PromotionsView";
 import { Bitrix24OnboardingModal } from "./components/Auth/Bitrix24OnboardingModal";
 import { AppIcon } from "./components/Common/AppIcon";
@@ -432,7 +433,8 @@ import {
   KeyRound,
   Bot,
   ArrowRight,
-  Unlink
+  Unlink,
+  Lightbulb
 } from "lucide-react";
 
 // --- START OF OFFLINE CACHE AND SYNC ENGINE ---
@@ -20540,10 +20542,15 @@ const SettingsView = ({
     [companyData?.productCatalogConfig],
   );
 
+  const latestProductCatalogConfigRef = useRef(productCatalogConfig);
+  latestProductCatalogConfigRef.current = productCatalogConfig;
+
   const updateProductCatalogConfig = (
     updater: (prev: typeof productCatalogConfig) => typeof productCatalogConfig,
   ) => {
-    const nextConfig = updater(productCatalogConfig);
+    const baseConfig = latestProductCatalogConfigRef.current || productCatalogConfig;
+    const nextConfig = updater(baseConfig);
+    latestProductCatalogConfigRef.current = nextConfig;
     setCompanyData((prev: any) => ({ ...(prev || {}), productCatalogConfig: nextConfig }));
     onSaveSettings(true, { productCatalogConfig: nextConfig });
   };
@@ -20561,6 +20568,7 @@ const SettingsView = ({
     specialSalaryConditions: false,
   });
   const [specialSalaryNoticeCatName, setSpecialSalaryNoticeCatName] = useState<string | null>(null);
+  const [isSavingCustomOrderCat, setIsSavingCustomOrderCat] = useState(false);
   const [isCustomOrderSupplierOpen, setIsCustomOrderSupplierOpen] = useState(false);
   const customOrderSupplierRef = useRef<HTMLDivElement | null>(null);
 
@@ -20578,159 +20586,194 @@ const SettingsView = ({
   }, []);
 
   const handleSaveCustomOrderCategory = async () => {
+    if (isSavingCustomOrderCat) return;
     const trimmedName = newCustomOrderCat.name.trim();
     if (!trimmedName) {
       if (showAlert) showAlert("Ошибка", "Укажите название категории заказных позиций");
+      return;
+    }
+    const editingId = newCustomOrderCat.id;
+    const currentCatsBefore = latestProductCatalogConfigRef.current?.customOrderCategories || [];
+    const duplicate = currentCatsBefore.find(
+      (c) =>
+        c.id !== editingId &&
+        String(c.name || "").trim().toLowerCase() === trimmedName.toLowerCase(),
+    );
+    if (duplicate) {
+      if (showAlert) showAlert("Уже существует", `Категория «${trimmedName}» уже добавлена в список.`);
       return;
     }
     const parsedCoeff = parseFloat(String(newCustomOrderCat.coefficient).replace(",", "."));
     const coeff = !isNaN(parsedCoeff) && parsedCoeff > 0 ? parsedCoeff : 1.3;
     const trimmedSupplier = newCustomOrderCat.supplierName.trim();
 
-    let resolvedSupplierId = "";
-    if (trimmedSupplier) {
-      const existingSup = (suppliers || []).find(
-        (s) => s.name.trim().toLowerCase() === trimmedSupplier.toLowerCase(),
-      );
-      if (existingSup) {
-        resolvedSupplierId = existingSup.id;
-        if (
-          Array.isArray(existingSup.categories) &&
-          !existingSup.categories.includes(trimmedName) &&
-          companyData?.id
-        ) {
-          try {
-            const updatedSup = {
-              ...existingSup,
-              categories: [...existingSup.categories, trimmedName],
-            };
-            await setDoc(
-              doc(db, "companies", companyData.id, "suppliers", existingSup.id),
-              updatedSup,
-            );
-          } catch (err) {
-            console.warn("Could not update supplier categories:", err);
-          }
-        }
-      } else if (companyData?.id) {
-        const newSup: Supplier = {
-          id: `sup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          name: trimmedSupplier,
-          categories: [trimmedName],
-        };
-        resolvedSupplierId = newSup.id;
-        try {
-          await setDoc(
-            doc(db, "companies", companyData.id, "suppliers", newSup.id),
-            newSup,
-          );
-          if (setSuppliers) {
-            setSuppliers((prev) =>
-              prev.some((s) => s.id === newSup.id) ? prev : [...prev, newSup],
-            );
-          }
-        } catch (err) {
-          console.error("Error auto-creating supplier:", err);
-        }
-      }
-    }
-
-    const catEntry: CustomOrderCategory = {
-      id: newCustomOrderCat.id || `coc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      name: trimmedName,
-      supplierId: resolvedSupplierId || undefined,
-      supplierName: trimmedSupplier || undefined,
-      coefficient: coeff,
-      specialSalaryConditions: Boolean(newCustomOrderCat.specialSalaryConditions),
-      createdAt: new Date().toISOString(),
-    };
-
-    const existingCats = productCatalogConfig.customOrderCategories || [];
-    const idx = existingCats.findIndex((c) => c.id === catEntry.id);
-    const nextList =
-      idx >= 0
-        ? existingCats.map((c, i) => (i === idx ? catEntry : c))
-        : [...existingCats, catEntry];
-    const nextCatalogConfig = {
-      ...productCatalogConfig,
-      customOrderCategories: nextList,
-    };
-
-    // Update companyData immediately for UI
-    setCompanyData((prev: any) => ({ ...(prev || {}), productCatalogConfig: nextCatalogConfig }));
-
-    // Seed initial markup coefficient into Retail/Designer/StandardSalon if absent
-    let coeffChanged = false;
-    const nextRetailProducts = { ...(coefficients?.retail?.products || {}) };
-    const nextDesignerProducts = { ...(coefficients?.designer?.products || {}) };
-    if (nextRetailProducts[trimmedName] === undefined) {
-      nextRetailProducts[trimmedName] = coeff;
-      coeffChanged = true;
-    }
-    if (nextDesignerProducts[trimmedName] === undefined) {
-      nextDesignerProducts[trimmedName] = coeff;
-      coeffChanged = true;
-    }
-    const nextCoeffs = coeffChanged
-      ? {
-          ...coefficients,
-          retail: { ...(coefficients?.retail || {}), products: nextRetailProducts },
-          designer: { ...(coefficients?.designer || {}), products: nextDesignerProducts },
-        }
-      : coefficients;
-    if (coeffChanged) {
-      setCoefficients(nextCoeffs);
-    }
-
-    const catKey = `cat_${trimmedName}`;
-    const needStdCoeffUpdate = ownProductionConfig.standardCoefficients?.[catKey] === undefined;
-    const nextOwnConfig = needStdCoeffUpdate
-      ? {
-          ...ownProductionConfig,
-          standardCoefficients: {
-            ...(ownProductionConfig.standardCoefficients || {}),
-            [catKey]: coeff,
-          },
-        }
-      : ownProductionConfig;
-    if (needStdCoeffUpdate) {
-      setOwnProductionConfig(nextOwnConfig);
-    }
-
-    // Perform a single atomic save using non-destructive seedMissingCoefficientsOnly
-    // so adding a custom-order category can NEVER overwrite any existing saved markup coefficients!
-    const seedGeneralCoeffs = coeffChanged
-      ? {
-          retail: { products: { [trimmedName]: coeff } },
-          designer: { products: { [trimmedName]: coeff } },
-        }
-      : undefined;
-    const seedProdCoeffs = needStdCoeffUpdate
-      ? { standardCoefficients: { [catKey]: coeff } }
-      : undefined;
-    await onSaveSettings(true, {
-      productCatalogConfig: nextCatalogConfig,
-      ...(seedGeneralCoeffs ? { seedCoefficients: seedGeneralCoeffs } : {}),
-      ...(seedProdCoeffs ? { seedProductionCoefficients: seedProdCoeffs } : {}),
-      ...(coeffChanged || needStdCoeffUpdate ? { seedMissingCoefficientsOnly: true } : {}),
-    });
-
-    if (catEntry.specialSalaryConditions) {
-      setSpecialSalaryNoticeCatName(trimmedName);
-      if (showAlert) {
-        showAlert(
-          "Особые условия ЗП менеджера",
-          `Для категории «${trimmedName}» включены особые условия ЗП. Перейдите в раздел «Зарплата менеджеров» → «Схема премирования», чтобы задать процент или фиксированный бонус.`,
+    setIsSavingCustomOrderCat(true);
+    try {
+      let resolvedSupplierId = "";
+      if (trimmedSupplier) {
+        const existingSup = (suppliers || []).find(
+          (s) => s.name.trim().toLowerCase() === trimmedSupplier.toLowerCase(),
         );
+        if (existingSup) {
+          resolvedSupplierId = existingSup.id;
+          const existingSupCats = Array.isArray(existingSup.categories) ? existingSup.categories : [];
+          if (!existingSupCats.includes(trimmedName) && companyData?.id) {
+            try {
+              const updatedSup = {
+                ...existingSup,
+                categories: [...existingSupCats, trimmedName],
+              };
+              await setDoc(
+                doc(db, "companies", companyData.id, "suppliers", existingSup.id),
+                updatedSup,
+              );
+              if (setSuppliers) {
+                setSuppliers((prev) =>
+                  prev.map((s) => (s.id === existingSup.id ? updatedSup : s)),
+                );
+              }
+            } catch (err) {
+              console.warn("Could not update supplier categories:", err);
+            }
+          }
+        } else if (companyData?.id) {
+          const newSup: Supplier = {
+            id: `sup_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+            name: trimmedSupplier,
+            categories: [trimmedName],
+          };
+          resolvedSupplierId = newSup.id;
+          try {
+            await setDoc(
+              doc(db, "companies", companyData.id, "suppliers", newSup.id),
+              newSup,
+            );
+            if (setSuppliers) {
+              setSuppliers((prev) =>
+                prev.some((s) => s.id === newSup.id) ? prev : [...prev, newSup],
+              );
+            }
+          } catch (err) {
+            console.error("Error auto-creating supplier:", err);
+          }
+        }
       }
-    }
 
-    setNewCustomOrderCat({
-      name: "",
-      supplierName: "",
-      coefficient: "1.3",
-      specialSalaryConditions: false,
-    });
+      // Always read latest catalog config via ref after any async supplier writes
+      const baseCatalogConfig = latestProductCatalogConfigRef.current || productCatalogConfig;
+      const existingCats = Array.isArray(baseCatalogConfig.customOrderCategories)
+        ? baseCatalogConfig.customOrderCategories
+        : [];
+      const existingEntry = editingId
+        ? existingCats.find((c) => c.id === editingId)
+        : undefined;
+
+      const catEntry: CustomOrderCategory = {
+        id: editingId || `coc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        name: trimmedName,
+        ...(resolvedSupplierId ? { supplierId: resolvedSupplierId } : {}),
+        ...(trimmedSupplier ? { supplierName: trimmedSupplier } : {}),
+        coefficient: coeff,
+        specialSalaryConditions: Boolean(newCustomOrderCat.specialSalaryConditions),
+        createdAt: existingEntry?.createdAt || new Date().toISOString(),
+      };
+
+      const idx = existingCats.findIndex((c) => c.id === catEntry.id);
+      const nextList =
+        idx >= 0
+          ? existingCats.map((c, i) => (i === idx ? catEntry : c))
+          : [...existingCats, catEntry];
+      const nextCatalogConfig = {
+        ...baseCatalogConfig,
+        customOrderCategories: nextList,
+      };
+      latestProductCatalogConfigRef.current = nextCatalogConfig;
+
+      // Update companyData immediately for UI
+      setCompanyData((prev: any) => ({
+        ...(prev || {}),
+        productCatalogConfig: {
+          ...(prev?.productCatalogConfig || {}),
+          ...nextCatalogConfig,
+          customOrderCategories: nextList,
+        },
+      }));
+
+      // Seed initial markup coefficient into Retail/Designer/StandardSalon if absent
+      let coeffChanged = false;
+      const nextRetailProducts = { ...(coefficients?.retail?.products || {}) };
+      const nextDesignerProducts = { ...(coefficients?.designer?.products || {}) };
+      if (nextRetailProducts[trimmedName] === undefined) {
+        nextRetailProducts[trimmedName] = coeff;
+        coeffChanged = true;
+      }
+      if (nextDesignerProducts[trimmedName] === undefined) {
+        nextDesignerProducts[trimmedName] = coeff;
+        coeffChanged = true;
+      }
+      const nextCoeffs = coeffChanged
+        ? {
+            ...coefficients,
+            retail: { ...(coefficients?.retail || {}), products: nextRetailProducts },
+            designer: { ...(coefficients?.designer || {}), products: nextDesignerProducts },
+          }
+        : coefficients;
+      if (coeffChanged) {
+        setCoefficients(nextCoeffs);
+      }
+
+      const catKey = `cat_${trimmedName}`;
+      const needStdCoeffUpdate = ownProductionConfig.standardCoefficients?.[catKey] === undefined;
+      const nextOwnConfig = needStdCoeffUpdate
+        ? {
+            ...ownProductionConfig,
+            standardCoefficients: {
+              ...(ownProductionConfig.standardCoefficients || {}),
+              [catKey]: coeff,
+            },
+          }
+        : ownProductionConfig;
+      if (needStdCoeffUpdate) {
+        setOwnProductionConfig(nextOwnConfig);
+      }
+
+      // Perform a single atomic save using non-destructive seedMissingCoefficientsOnly
+      // so adding a custom-order category can NEVER overwrite any existing saved markup coefficients!
+      const seedGeneralCoeffs = coeffChanged
+        ? {
+            retail: { products: { [trimmedName]: coeff } },
+            designer: { products: { [trimmedName]: coeff } },
+          }
+        : undefined;
+      const seedProdCoeffs = needStdCoeffUpdate
+        ? { standardCoefficients: { [catKey]: coeff } }
+        : undefined;
+      await onSaveSettings(true, {
+        productCatalogConfig: nextCatalogConfig,
+        ...(seedGeneralCoeffs ? { seedCoefficients: seedGeneralCoeffs } : {}),
+        ...(seedProdCoeffs ? { seedProductionCoefficients: seedProdCoeffs } : {}),
+        ...(coeffChanged || needStdCoeffUpdate ? { seedMissingCoefficientsOnly: true } : {}),
+      });
+
+      if (catEntry.specialSalaryConditions) {
+        setSpecialSalaryNoticeCatName(trimmedName);
+        if (showAlert) {
+          showAlert(
+            "Особые условия ЗП менеджера",
+            `Для категории «${trimmedName}» включены особые условия ЗП. Перейдите в раздел «Зарплата менеджеров» → «Схема премирования», чтобы задать процент или фиксированный бонус.`,
+          );
+        }
+      }
+
+      setNewCustomOrderCat({
+        name: "",
+        supplierName: "",
+        coefficient: "1.3",
+        specialSalaryConditions: false,
+      });
+    } finally {
+      setIsSavingCustomOrderCat(false);
+    }
   };
 
   const handleDeleteCustomOrderCategory = (catId: string) => {
@@ -22048,9 +22091,14 @@ const SettingsView = ({
                       <button
                         type="button"
                         onClick={handleSaveCustomOrderCategory}
-                        className="flex-1 px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
+                        disabled={isSavingCustomOrderCat}
+                        className="flex-1 px-3 py-2 bg-blue-600 hover:bg-blue-700 disabled:bg-blue-400 disabled:cursor-not-allowed text-white rounded-xl text-xs font-bold transition-colors cursor-pointer whitespace-nowrap"
                       >
-                        {newCustomOrderCat.id ? "Сохранить" : "+ Добавить"}
+                        {isSavingCustomOrderCat
+                          ? "Сохранение..."
+                          : newCustomOrderCat.id
+                            ? "Сохранить"
+                            : "+ Добавить"}
                       </button>
                       {newCustomOrderCat.id && (
                         <button
@@ -41642,6 +41690,7 @@ export default function App() {
   const [companyData, setCompanyData] = useState<any>(() => initialAuth.comp);
   const companyDataRef = useRef<any>(companyData);
   companyDataRef.current = companyData;
+  const lastProductCatalogLocalUpdateRef = useRef<number>(0);
   const [isLoading, setIsLoading] = useState<boolean>(false);
 
   const [isModularProgram, setIsModularProgram] = useState<boolean>(false);
@@ -41798,11 +41847,11 @@ export default function App() {
     return false;
   });
   const [adminActiveTab, setAdminActiveTab] = useState<
-    "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database"
+    "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "ideas" | "socials" | "users" | "notifications" | "requisites" | "database"
   >(() => {
     try {
       const saved = localStorage.getItem('meb_admin_active_tab');
-      const allowed = ["overview", "companies", "applications", "brands", "partners", "news", "changelog", "socials", "users", "notifications", "requisites", "database"];
+      const allowed = ["overview", "companies", "applications", "brands", "partners", "news", "changelog", "ideas", "socials", "users", "notifications", "requisites", "database"];
       if (saved && allowed.includes(saved)) return saved as any;
     } catch (_) {}
     return "overview";
@@ -43114,7 +43163,7 @@ export default function App() {
               if (data.readyMadeConfig) {
                 setCompanyData((prev: any) => ({ ...prev, readyMadeConfig: data.readyMadeConfig }));
               }
-              if (data.productCatalogConfig) {
+              if (data.productCatalogConfig && Date.now() - lastProductCatalogLocalUpdateRef.current > 15000) {
                 setCompanyData((prev: any) => ({ ...prev, productCatalogConfig: data.productCatalogConfig }));
               }
               if (data.constructor3dSettings) {
@@ -43367,10 +43416,14 @@ export default function App() {
         const resolvedErpSettings = erpApiData?.settings && Object.keys(erpApiData.settings).length > 0
           ? erpApiData.settings
           : (genData.erpConfig || genData.erpSettings);
+        const keepLocalProductCatalog =
+          Date.now() - lastProductCatalogLocalUpdateRef.current <= 15000;
         setCompanyData((prev: any) => ({
           ...prev,
           ...(genData.readyMadeConfig !== undefined ? { readyMadeConfig: genData.readyMadeConfig } : {}),
-          ...(genData.productCatalogConfig !== undefined ? { productCatalogConfig: genData.productCatalogConfig } : {}),
+          ...(genData.productCatalogConfig !== undefined && !keepLocalProductCatalog
+            ? { productCatalogConfig: genData.productCatalogConfig }
+            : {}),
           ...(genData.landingPage !== undefined ? { landingPage: genData.landingPage } : {}),
           ...(genData.constructor3dSettings !== undefined ? { constructor3dSettings: genData.constructor3dSettings } : {}),
           ...(resolvedErpSettings ? { erpConfig: resolvedErpSettings, erpSettings: resolvedErpSettings } : {}),
@@ -43733,7 +43786,12 @@ export default function App() {
                       companyType: normalizedType,
                       productionFormat: normalizedType === "Мебельное производство" ? "own" : "contract"
                     };
-                    setCompanyData(fullCompData);
+                    setCompanyData((prev: any) => ({
+                      ...fullCompData,
+                      ...(Date.now() - lastProductCatalogLocalUpdateRef.current <= 15000 && prev?.productCatalogConfig
+                        ? { productCatalogConfig: prev.productCatalogConfig }
+                        : {}),
+                    }));
                     const isCompanyOwner = Boolean(
                       docData.isOwner ||
                       compData?.ownerUid === savedUid ||
@@ -44304,6 +44362,7 @@ export default function App() {
     | "specification"
     | "checkout_current"
     | "profile"
+    | "ideas"
     | "promotions"
     | "procurement"
     | "procurement_plan"
@@ -44318,7 +44377,7 @@ export default function App() {
     const allowedTabs = [
       "calculator", "price", "summary", "settings", "products", "services", "service-section",
       "production", "employees", "salaries", "projects", "specification", "checkout_current",
-      "profile", "promotions", "procurement", "procurement_plan", "arrivals", "ready_made",
+      "profile", "ideas", "promotions", "procurement", "procurement_plan", "arrivals", "ready_made",
       "partner_orders", "messenger", "b3d_test", "b24_dashboard", "warehouse"
     ];
     if (typeof window !== "undefined") {
@@ -49922,6 +49981,9 @@ export default function App() {
       creatorIds: Array.isArray(companyData?.productCatalogConfig?.creatorIds)
         ? companyData.productCatalogConfig.creatorIds
         : [],
+      customOrderCategories: (Array.isArray(companyData?.productCatalogConfig?.customOrderCategories)
+        ? companyData.productCatalogConfig.customOrderCategories
+        : []) as CustomOrderCategory[],
     }),
     [companyData?.productCatalogConfig],
   );
@@ -50600,6 +50662,13 @@ export default function App() {
         overrides?.productCatalogConfig !== undefined
           ? overrides.productCatalogConfig
           : latestCompany?.productCatalogConfig ?? null;
+      if (overrides?.productCatalogConfig !== undefined) {
+        lastProductCatalogLocalUpdateRef.current = Date.now();
+        companyDataRef.current = {
+          ...(companyDataRef.current || {}),
+          productCatalogConfig: nextProductCatalogConfig,
+        };
+      }
 
       const nextTurnkeyAssemblyEnabled =
         overrides?.turnkeyAssemblyEnabled !== undefined
@@ -52166,7 +52235,7 @@ export default function App() {
 
   if (effectiveIsAppAdmin && showAdminPanel) {
     const adminNavItems: {
-      id: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database";
+      id: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "ideas" | "socials" | "users" | "notifications" | "requisites" | "database";
       label: string;
       icon: React.ComponentType<{ className?: string }>;
     }[] = [
@@ -52177,6 +52246,7 @@ export default function App() {
       { id: "partners", label: "Поставщики и Бренды", icon: Truck },
       { id: "news", label: "Новости", icon: Bell },
       { id: "changelog", label: "Хронология обновлений", icon: History },
+      { id: "ideas", label: "Предложения и идеи", icon: Lightbulb },
       { id: "socials", label: "Мультипостинг", icon: Send },
       { id: "users", label: "Пользователи", icon: Users },
       { id: "notifications", label: "E-mail рассылки", icon: Mail },
@@ -52747,6 +52817,7 @@ export default function App() {
                     )}
                   </button>
                   <button
+                    data-tour="products"
                     onClick={() => setActiveTab("products")}
                     className={cn(
                       "w-full flex items-center rounded-lg transition-all",
@@ -53038,6 +53109,24 @@ export default function App() {
                 )}
               </button>
 
+              <button
+                type="button"
+                onClick={() => setActiveTab("ideas")}
+                className={cn(
+                  "w-full flex items-center rounded-lg transition-all cursor-pointer",
+                  isSidebarOpen ? "gap-2 px-2.5 py-1" : "justify-center py-1",
+                  activeTab === "ideas"
+                    ? "bg-blue-600 text-white shadow-md shadow-blue-200"
+                    : "text-gray-600 hover:bg-gray-100"
+                )}
+                title="Предложения и идеи пользователей по развитию платформы"
+              >
+                <Lightbulb className="w-4 h-4 flex-shrink-0" />
+                {isSidebarOpen && (
+                  <span className="text-[12px] font-medium truncate">Предложения и идеи</span>
+                )}
+              </button>
+
               {effectiveIsAppAdmin && (
                 <button
                   onClick={() => {
@@ -53177,6 +53266,7 @@ export default function App() {
                 </button>
 
                 <button
+                  data-tour="products"
                   onClick={() => setActiveTab("products")}
                   className={cn(
                     "px-2 py-0.5 rounded text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer h-6",
@@ -53544,6 +53634,7 @@ export default function App() {
                   </button>
 
                   <button
+                    data-tour="products"
                     onClick={() => setActiveTab("products")}
                     className={cn(
                       "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
@@ -54982,6 +55073,13 @@ export default function App() {
                 }
               }}
               onLogout={handleLogout}
+            />
+          ) : activeTab === "ideas" ? (
+            <FeatureIdeasView
+              userData={userData}
+              companyData={companyData}
+              b24AuthToken={b24AuthToken}
+              showAlert={showAlert}
             />
           ) : activeTab === "b3d_test" ? (
             <B3DTestView />

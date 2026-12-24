@@ -130,7 +130,12 @@ function safeDeepMerge(target: any, source: any, forceAllowEmpty?: boolean): any
     } else if (isObject(srcVal) && isObject(tgtVal)) {
       output[key] = safeDeepMerge(tgtVal, srcVal, allowEmpty);
     } else if (srcVal !== undefined) {
-      // Allow empty strings / arrays on explicit user saves or for deletions like promotions
+      // Allow empty strings / arrays on explicit user saves or for deletions like promotions / productCatalogConfig lists
+      const allowEmptyArrayKey =
+        key === "promotions" ||
+        key === "customOrderCategories" ||
+        key === "moderatorIds" ||
+        key === "creatorIds";
       if (
         !allowEmpty &&
         key !== "promotions" &&
@@ -142,7 +147,7 @@ function safeDeepMerge(target: any, source: any, forceAllowEmpty?: boolean): any
         output[key] = tgtVal;
       } else if (
         !allowEmpty &&
-        key !== "promotions" &&
+        !allowEmptyArrayKey &&
         Array.isArray(srcVal) &&
         srcVal.length === 0 &&
         Array.isArray(tgtVal) &&

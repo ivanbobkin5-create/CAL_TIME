@@ -43,12 +43,14 @@ import {
   DollarSign,
   History,
   Bot,
-  Wallet
+  Wallet,
+  Lightbulb
 } from "lucide-react";
 import { cn } from "../../lib/utils";
 import { SystemNewsItem } from "../Notifications/NotificationCenterModal";
 import { DEFAULT_SYSTEM_BRANDS, SystemBrandItem } from "../../constants/systemBrands";
 import { ChangelogTab, type ReleaseChangelogEntry } from "./ChangelogTab";
+import { IdeasAdminTab } from "./IdeasAdminTab";
 
 export interface CompanyApplication {
   id: string;
@@ -149,8 +151,8 @@ interface AdminSettings {
 }
 
 export interface AppAdminViewProps {
-  activeTab?: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database";
-  onTabChange?: (tab: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database") => void;
+  activeTab?: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "ideas" | "socials" | "users" | "notifications" | "requisites" | "database";
+  onTabChange?: (tab: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "ideas" | "socials" | "users" | "notifications" | "requisites" | "database") => void;
   hideTopNav?: boolean;
   onGlobalSettingsChange?: (settings: AdminSettings) => void;
 }
@@ -162,13 +164,13 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
   onGlobalSettingsChange,
 }) => {
   const [internalActiveTab, setInternalActiveTab] = useState<
-    "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database"
+    "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "ideas" | "socials" | "users" | "notifications" | "requisites" | "database"
   >("overview");
 
   const activeTab = externalActiveTab || internalActiveTab;
 
   const setActiveTab = (
-    tab: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "socials" | "users" | "notifications" | "requisites" | "database"
+    tab: "overview" | "companies" | "applications" | "brands" | "partners" | "news" | "changelog" | "ideas" | "socials" | "users" | "notifications" | "requisites" | "database"
   ) => {
     setInternalActiveTab(tab);
     if (onTabChange) {
@@ -430,6 +432,7 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
   });
   const [socialPosts, setSocialPosts] = useState<any[]>([]);
   const [changelogEntries, setChangelogEntries] = useState<ReleaseChangelogEntry[]>([]);
+  const [ideasCount, setIdeasCount] = useState<number>(0);
   const [savingSocialConfig, setSavingSocialConfig] = useState(false);
   const [testingTelegram, setTestingTelegram] = useState(false);
   const [testingVk, setTestingVk] = useState(false);
@@ -728,6 +731,17 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
           const chgData = await chgRes.json();
           if (Array.isArray(chgData.entries)) {
             setChangelogEntries(chgData.entries);
+          }
+        }
+      } catch (_) {}
+
+      // 5d. Load Feature Ideas count
+      try {
+        const ideasRes = await fetch("/api/ideas");
+        if (ideasRes.ok) {
+          const ideasData = await ideasRes.json();
+          if (Array.isArray(ideasData.ideas)) {
+            setIdeasCount(ideasData.ideas.length);
           }
         }
       } catch (_) {}
@@ -1686,6 +1700,19 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
             >
               <History className="w-4 h-4" />
               <span>Хронология обновлений ({changelogEntries.length})</span>
+            </button>
+
+            <button
+              onClick={() => setActiveTab("ideas")}
+              className={cn(
+                "flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap",
+                activeTab === "ideas"
+                  ? "bg-white text-blue-700 shadow-sm border border-blue-200 font-extrabold"
+                  : "text-gray-600 hover:text-gray-900"
+              )}
+            >
+              <Lightbulb className="w-4 h-4" />
+              <span>Предложения и идеи ({ideasCount})</span>
             </button>
 
             <button
@@ -3515,6 +3542,14 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
               }
             }}
             showToast={showToast}
+          />
+        )}
+
+        {/* TAB 4A-3: FEATURE IDEAS & REWARD SETTINGS */}
+        {activeTab === "ideas" && (
+          <IdeasAdminTab
+            showToast={showToast}
+            onIdeasCountChange={setIdeasCount}
           />
         )}
 

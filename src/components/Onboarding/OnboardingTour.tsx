@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState, useCallback } from "react";
+import React, { useEffect, useMemo, useState, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
   Sparkles,
@@ -88,12 +88,52 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
       : {
           id: "connect-bitrix24",
           badge: "CRM Битрикс24",
-          title: "Подключите Битрикс24 для работы со сделками",
+          title: "Установите «Мебель План» из Маркетплейса Битрикс24",
           description:
-            "В разделе «Настройки → Интеграция с Bitrix24» вы можете вставить входящий вебхук или установить локальное приложение Мебель План на портал вашей компании.",
-          tip: "После подключения кнопка «В сделку CRM» передаст суммы, товарные позиции и PDF КП прямо в карточку сделки.",
+            "Вы можете установить приложение «Мебель План» прямо из Маркетплейса Битрикс24, чтобы работать со сделками, проектами и чатами прямо внутри вашего портала.",
           selectors: ['[data-tour="settings"]'],
         };
+
+    const markupsStep: TourStep = {
+      id: "markups-setup",
+      badge: "Обязательная настройка • Наценки",
+      title: "Настройте раздел «Наценки» под вашу маржу",
+      description: isProd
+        ? "Перейдите в «Настройки → Наценки» — это главный финансовый раздел, где задаются отпускные коэффициенты и спеццены для розницы, дизайнеров и салонов-партнёров по ЛДСП, фасадам, фурнитуре, брендам и услугам цеха."
+        : "Обязательно откройте «Настройки → Наценки» в начале работы. Это раздел ценообразования, где задаются ваши коэффициенты наценки для розничных клиентов, дизайнеров и опта по материалам, фасадам, фурнитуре, брендам и услугам.",
+      tip: "После настройки «Наценок» калькулятор, итоговая смета и ИИ-бот будут автоматически считать финальную цену продажи и защищать вашу прибыль.",
+      selectors: ['[data-tour="settings"]', '[data-tour="summary"]'],
+    };
+
+    const productsStep: TourStep = {
+      id: "products-catalog",
+      badge: "Каталог • Товары",
+      title: "Раздел «Товары»: фурнитура, техника и чек-лист продаж",
+      description:
+        "Здесь собрана база комплектующих: петли, направляющие, сушилки, цоколи, столешницы, стеновые панели, мойки, смесители, фильтры и аксессуары. Работают фильтры по параметрам (бренды, размеры, типы), добавление своих товаров и категорий, а также модерация.",
+      tip: "Добавляйте позиции сразу в текущий расчёт и используйте встроенный «Чек-лист продаж», чтобы ничего не забыть предложить клиенту.",
+      selectors: ['[data-tour="products"]'],
+    };
+
+    const projectsStep: TourStep = {
+      id: "projects-overview",
+      badge: "Проекты расчётов",
+      title: "Проекты для менеджеров и дизайнеров",
+      description:
+        "В разделе «Проекты» менеджеры и дизайнеры создают и ведут расчёты мебели: добавляют модули и корпуса (вручную, из Базис-Мебельщика или 3D-конструктора), выбирают ЛДСП, фасады, столешницы, фурнитуру, технику, доставку и сборку.",
+      tip: "В каждом проекте можно сохранять несколько вариантов бюджета, печатать брендированное КП в PDF, выгружать позиции в сделку Битрикс24 и отправлять заказ на производство.",
+      selectors: ['[data-tour="projects"]', '[data-tour="b24-dashboard"]', '[data-tour="calculator"]'],
+    };
+
+    const aiBotStep: TourStep = {
+      id: "ai-bot-guide",
+      badge: "Автоматизация • Бот ИИ",
+      title: "ИИ-менеджер ВКонтакте: возможности и настройка",
+      description:
+        "В «Настройки → Бот ВКонтакте (ИИ)» подключается ваша группа ВК: бот сам уточнит у клиента детали (посудомойка, стиральная машина, техника, размеры), выдержит заданную паузу перед ответом и рассчитает смету, создав готовый проект и заявку в CRM.",
+      tip: "В настройках бота задаётся шаблон по умолчанию (фасады, петли, направляющие, ЛДСП), время задержки ответа, промпт-правила и баланс с историей списаний.",
+      selectors: ['[data-tour="settings"]'],
+    };
 
     if (isProd) {
       return [
@@ -102,35 +142,31 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
           badge: "Старт • Производство",
           title: `Добро пожаловать${companyName ? `, ${companyName}` : ""}!`,
           description:
-            "Профиль «Мебельное производство» объединяет приём заказов от салонов-партнёров, управление себестоимостью и ценами цеха, склад и прямую выгрузку в сделки Битрикс24.",
-          tip: "Пройдём 5 коротких шагов по ключевым разделам, чтобы вы сразу сориентировались.",
+            "Профиль «Мебельное производство» объединяет приём заказов от салонов-партнёров, управление себестоимостью и ценами цеха, проекты, склад, ИИ-бота и выгрузку в сделки Битрикс24.",
+          tip: "Пройдём короткий обзор по ключевым разделам, чтобы вы сразу настроили расчёты и работу с партнёрами.",
           selectors: [],
         },
+        markupsStep,
         {
           id: "prod-partner-orders",
           badge: "B2B Заказы",
           title: "Заявки от салонов и анализ маржи",
           description:
-            "В разделе «Заказы партнёров» появляются заказы, переданные подключёнными салонами и дизайнерами. Внутри «Анализа заказа» вы видите только вашу выручку от партнёра, внутреннюю закупку и чистую прибыль цеха.",
-          tip: "После принятия заказа в работу кнопка повторного принятия блокируется, а при создании сделки в Битрикс24 передаётся именно ваша оптовая цена.",
+            "В разделе «Заказы партнёров» появляются заказы от подключённых салонов и дизайнеров. Внутри «Анализа заказа» отображается ваша выручка от партнёра, внутренняя закупка и чистая прибыль цеха.",
+          tip: "При создании сделки в Битрикс24 передаётся именно ваша цена для партнёра, а не розничная цена салона.",
           selectors: ['[data-tour="partner-orders"]', '[data-tour="projects"]'],
         },
         {
           id: "prod-prices",
           badge: "Прайс и цех",
-          title: "База цен, коэффициенты и производство",
+          title: "База цен, производство и склад",
           description:
-            "В «Базе цен» и «Производстве» настраиваются закупочные и отпускные цены на ЛДСП, МДФ, фурнитуру, распил и кромление. Подключённые салоны считают свои проекты по вашему актуальному прайсу.",
-          selectors: ['[data-tour="price"]', '[data-tour="production"]'],
+            "В «Базе цен» и «Производстве» настраиваются закупочные и отпускные цены на ЛДСП, МДФ, фурнитуру, распил и кромление, а в «Складе» контролируются остатки. Подключённые салоны считают проекты по вашему прайсу.",
+          selectors: ['[data-tour="price"]', '[data-tour="production"]', '[data-tour="warehouse"]'],
         },
-        {
-          id: "prod-calc",
-          badge: "Расчёт и КП",
-          title: "Калькулятор, смета и склад",
-          description:
-            "Используйте «Калькулятор» (включая Базис и 3D-сборку) для собственных заказов, проверяйте детализацию в «Итоговом расчёте» и контролируйте остатки материалов в разделе «Склад».",
-          selectors: ['[data-tour="calculator"]', '[data-tour="warehouse"]'],
-        },
+        productsStep,
+        projectsStep,
+        aiBotStep,
         crmOrWebStep,
       ];
     }
@@ -145,33 +181,26 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
             "Ваш аккаунт уже подключён к партнёрскому производству. Актуальные материалы, фурнитура и базовые стоимости подгружаются автоматически — можно сразу считать заказы и формировать КП.",
           selectors: [],
         },
+        markupsStep,
         {
           id: "salon-calc",
-          badge: "Калькулятор",
-          title: "Расчёт мебели и клиентская наценка",
+          badge: "Калькулятор и смета",
+          title: "Калькулятор, Базис, 3D и Итоговый расчёт",
           description:
-            "Соберите изделие в «Калькуляторе» (вручную, из Базиса или в 3D), а в «Смете» и «Настройках → Наценки» настройте свои коэффициенты для расчёта розничной цены клиенту.",
+            "Собирайте изделия в «Калькуляторе» (вручную, из отчёта Базиса или в 3D-сцене), а в «Итоговом расчёте» проверяйте детализацию по материалам, фурнитуре, услугам и итоговую стоимость для клиента.",
           selectors: ['[data-tour="calculator"]', '[data-tour="summary"]'],
         },
-        {
-          id: "salon-projects",
-          badge: isDealMode ? "Варианты и КП" : "Проекты и КП",
-          title: isDealMode
-            ? "Варианты расчёта сделки и PDF КП"
-            : "Проекты, коммерческое предложение и CRM",
-          description: isDealMode
-            ? "На «Главной» внутри сделки хранятся варианты расчёта, кнопка отправки в сделку Битрикс24 и выгрузка Коммерческого предложения в PDF."
-            : "В «Проектах» удобно сравнивать варианты, формировать PDF Коммерческое предложение для клиента и привязывать расчёт к сделке Битрикс24.",
-          selectors: ['[data-tour="b24-dashboard"]', '[data-tour="projects"]'],
-        },
+        productsStep,
+        projectsStep,
         {
           id: "salon-transfer",
           badge: "Передача на фабрику",
-          title: "Отправка заказа в производство и B2B-чат",
+          title: "Отправка заказа в производство и мессенджер",
           description:
-            "Когда клиент согласовал расчёт, нажмите «Оформить и передать» — заказ уйдёт на подключённую фабрику. Статусы изготовления и переписка с технологами доступны в «Мессенджере».",
+            "Когда клиент согласовал расчёт, нажмите «Оформить и передать» — заказ уйдёт на подключённую фабрику. Переписка с технологами, общий чат с пересылкой сообщений и создание задач в Битрикс24 доступны в «Мессенджере».",
           selectors: ['[data-tour="messenger"]', '[data-tour="projects"]'],
         },
+        aiBotStep,
         crmOrWebStep,
       ];
     }
@@ -185,30 +214,26 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
           "Вы можете вести расчёты по собственной базе материалов и фурнитуры или в пару кликов подключить партнёрское мебельное производство для автоматической передачи заказов.",
         selectors: [],
       },
+      markupsStep,
       {
         id: "solo-connect-prod",
-        badge: "Партнёрство",
+        badge: "Партнёрство и прайс",
         title: "Подключите производство или свою базу цен",
         description:
-          "Откройте раздел «Выбор производства», чтобы подключиться к проверенной фабрике и считать по её прайсу, либо заполните свои материалы и услуги в «Базе цен».",
+          "Откройте «Выбор производства», чтобы подключиться к проверенной фабрике и считать по её прайсу, либо заполните свои материалы, фасады, фурнитуру и услуги в «Базе цен».",
         selectors: ['[data-tour="production"]', '[data-tour="price"]'],
       },
       {
         id: "solo-calc",
-        badge: "Калькулятор",
-        title: "Быстрый расчёт проектов и наценок",
+        badge: "Калькулятор и смета",
+        title: "Быстрый расчёт мебели и сметы",
         description:
-          "В «Калькуляторе» доступны расчёт корпусной мебели, загрузка отчётов Базиса и 3D-сцены, а в «Итоговом расчёте» — детальная смета с вашими коэффициентами.",
+          "В «Калькуляторе» доступны расчёт корпусной мебели, импорт из Базиса и 3D-конструктор, а в «Итоговом расчёте» — подробная смета с автоматическим применением настроенных вами наценок.",
         selectors: ['[data-tour="calculator"]', '[data-tour="summary"]'],
       },
-      {
-        id: "solo-projects",
-        badge: "Проекты и PDF КП",
-        title: "Сохранение проектов и печать КП в PDF",
-        description:
-          "Все расчёты сохраняются в разделе «Проекты». Из карточки проекта можно скачать красивое Коммерческое предложение в PDF или выгрузить позиции в сделку Битрикс24.",
-        selectors: ['[data-tour="projects"]', '[data-tour="b24-dashboard"]'],
-      },
+      productsStep,
+      projectsStep,
+      aiBotStep,
       crmOrWebStep,
     ];
   }, [isProd, hasConnectedProduction, isBitrix24Mode, isDealMode, companyName]);
@@ -219,6 +244,8 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
     w: typeof window !== "undefined" ? window.innerWidth : 1200,
     h: typeof window !== "undefined" ? window.innerHeight : 800,
   }));
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const [measuredCardHeight, setMeasuredCardHeight] = useState<number>(380);
 
   useEffect(() => {
     if (isOpen) {
@@ -232,16 +259,22 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
     if (!isOpen || !currentStep) return;
     setViewport({ w: window.innerWidth, h: window.innerHeight });
     setTargetRect(findVisibleTargetRect(currentStep.selectors));
+    if (cardRef.current) {
+      const h = cardRef.current.getBoundingClientRect().height;
+      if (h > 40) setMeasuredCardHeight(Math.ceil(h));
+    }
   }, [isOpen, currentStep]);
 
   useEffect(() => {
     if (!isOpen) return;
     updateMeasurement();
     const timer = setTimeout(updateMeasurement, 80);
+    const raf = requestAnimationFrame(updateMeasurement);
     window.addEventListener("resize", updateMeasurement);
     window.addEventListener("scroll", updateMeasurement, true);
     return () => {
       clearTimeout(timer);
+      cancelAnimationFrame(raf);
       window.removeEventListener("resize", updateMeasurement);
       window.removeEventListener("scroll", updateMeasurement, true);
     };
@@ -266,13 +299,13 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
   if (!isOpen || !currentStep) return null;
 
   const cardWidth = Math.min(390, Math.max(280, viewport.w - 24));
-  const cardHeightGuess = 255;
+  const cardHeight = Math.min(measuredCardHeight || 380, Math.max(180, viewport.h - 24));
 
   let cardStyle: React.CSSProperties;
   if (!targetRect) {
     cardStyle = {
       left: Math.max(12, Math.round((viewport.w - cardWidth) / 2)),
-      top: Math.max(16, Math.round((viewport.h - cardHeightGuess) / 2)),
+      top: Math.max(12, Math.round((viewport.h - cardHeight) / 2)),
       width: cardWidth,
     };
   } else {
@@ -285,13 +318,14 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
     // Prefer side placement on wide desktop if target is in left sidebar
     if (targetRect.left < 280 && spaceRight >= cardWidth + 24) {
       left = targetRect.left + targetRect.width + 14;
-      top = targetRect.top;
-    } else if (spaceBelow < cardHeightGuess + 20 && targetRect.top > cardHeightGuess + 20) {
-      top = targetRect.top - cardHeightGuess - 14;
+      // Align with target if it fits, otherwise clamp strictly inside viewport
+      top = Math.min(targetRect.top, viewport.h - cardHeight - 12);
+    } else if (spaceBelow < cardHeight + 20 && targetRect.top > cardHeight + 20) {
+      top = targetRect.top - cardHeight - 14;
     }
 
     left = Math.max(12, Math.min(left, viewport.w - cardWidth - 12));
-    top = Math.max(12, Math.min(top, viewport.h - cardHeightGuess - 12));
+    top = Math.max(12, Math.min(top, viewport.h - cardHeight - 12));
 
     cardStyle = { left, top, width: cardWidth };
   }
@@ -351,7 +385,8 @@ export const OnboardingTour: React.FC<OnboardingTourProps> = ({
 
       {/* Floating Tour Tooltip Card */}
       <div
-        className="fixed bg-white rounded-2xl shadow-2xl border border-slate-200 p-5 text-left transition-all duration-200 pointer-events-auto"
+        ref={cardRef}
+        className="fixed bg-white rounded-2xl shadow-2xl border border-slate-200 p-5 text-left transition-all duration-200 pointer-events-auto max-h-[calc(100vh-24px)] overflow-y-auto"
         style={cardStyle}
         onClick={(e) => e.stopPropagation()}
       >

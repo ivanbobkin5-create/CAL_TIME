@@ -17,6 +17,7 @@ import { DEFAULT_SYSTEM_BRANDS } from "./src/constants/systemBrands";
 import { GoogleGenAI, Type } from "@google/genai";
 import * as XLSX from "xlsx";
 import { registerVkAiManagerRoutes } from "./server/vkAiManager";
+import { registerFeatureIdeasRoutes } from "./server/featureIdeas";
 
 const dbUrl = process.env.DATABASE_URL || "";
 let adjustedDbUrl: string | undefined = undefined;
@@ -651,10 +652,15 @@ function safeDeepMerge(target: any, source: any, forceAllowEmpty?: boolean): any
     } else if (isObject(srcVal) && isObject(tgtVal)) {
       output[key] = safeDeepMerge(tgtVal, srcVal, allowEmpty);
     } else if (srcVal !== undefined) {
-      // Allow empty strings / arrays on explicit user saves or deletions like promotions
+      // Allow empty strings / arrays on explicit user saves or deletions like promotions / productCatalogConfig lists
+      const allowEmptyArrayKey =
+        key === 'promotions' ||
+        key === 'customOrderCategories' ||
+        key === 'moderatorIds' ||
+        key === 'creatorIds';
       if (!allowEmpty && key !== 'promotions' && typeof srcVal === "string" && srcVal.trim().length === 0 && typeof tgtVal === "string" && tgtVal.trim().length > 0) {
         output[key] = tgtVal;
-      } else if (!allowEmpty && key !== 'promotions' && Array.isArray(srcVal) && srcVal.length === 0 && Array.isArray(tgtVal) && tgtVal.length > 0) {
+      } else if (!allowEmpty && !allowEmptyArrayKey && Array.isArray(srcVal) && srcVal.length === 0 && Array.isArray(tgtVal) && tgtVal.length > 0) {
         output[key] = tgtVal;
       } else {
         output[key] = isObject(srcVal) ? stripInternalMetaFlags(srcVal) : srcVal;
@@ -17476,6 +17482,308 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
     }
   });
 
+  async function resolveAuthorizedB2BCaller(req: express.Request, requestedCompanyId: string) {
+    const authHeader = String(req.headers.authorization || "");
+    const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    if (!token) {
+      return { ok: false as const, status: 401, error: "Требуется авторизация" };
+    }
+    let decoded: any;
+    try {
+      decoded = jwt.verify(token, JWT_SECRET);
+    } catch {
+      return { ok: false as const, status: 401, error: "Сессия истекла" };
+    }
+
+    const uid = String(decoded?.uid || "").trim();
+    const email = String(decoded?.email || "").toLowerCase().trim();
+    const isSuperAdmin =
+      (Boolean(email) && SUPERADMIN_EMAILS_SET.has(email)) ||
+      decoded?.role === "superadmin" ||
+      Boolean(decoded?.isRoot) ||
+      Boolean(decoded?.isSuperAdmin);
+
+    let callerCompanyId = String(decoded?.companyId || "").trim();
+    if (uid) {
+      const userDoc = localStore.getDoc(`users/${uid}`);
+      if (userDoc?.data) {
+        try {
+          const parsedUser = JSON.parse(userDoc.data);
+          if (parsedUser?.companyId) callerCompanyId = String(parsedUser.companyId).trim();
+        } catch (_) {}
+      } else if (isPostgresAvailable) {
+        try {
+          const pgUser = await dbQueryWithRetry(() =>
+            prisma.dbDocument.findUnique({ where: { path: `users/${uid}` } })
+          );
+          if (pgUser?.data) {
+            const parsedUser = JSON.parse(pgUser.data);
+            if (parsedUser?.companyId) callerCompanyId = String(parsedUser.companyId).trim();
+          }
+        } catch (_) {}
+      }
+    }
+
+    const cleanTargetCompanyId = String(requestedCompanyId || "").trim();
+    if (!cleanTargetCompanyId) {
+      return { ok: false as const, status: 400, error: "Не указана компания" };
+    }
+
+    let allowed = isSuperAdmin || callerCompanyId === cleanTargetCompanyId;
+    if (!allowed && callerCompanyId) {
+      const [callerComp, targetComp] = await Promise.all([
+        resolveB2BCompanyDoc(callerCompanyId),
+        resolveB2BCompanyDoc(cleanTargetCompanyId),
+      ]);
+      if (
+        String(callerComp?.linkedToCompanyId || "") === cleanTargetCompanyId ||
+        String(targetComp?.linkedToCompanyId || "") === callerCompanyId ||
+        (callerComp?.bitrix24?.domain &&
+          targetComp?.bitrix24?.domain &&
+          String(callerComp.bitrix24.domain).toLowerCase() === String(targetComp.bitrix24.domain).toLowerCase())
+      ) {
+        allowed = true;
+      }
+    }
+
+    if (!allowed) {
+      return { ok: false as const, status: 403, error: "Нет доступа к интеграции Битрикс24 этой компании" };
+    }
+
+    return { ok: true as const, uid, email, callerCompanyId, isSuperAdmin };
+  }
+
+  app.get("/api/bitrix24/b2b-chat/task-context", async (req, res) => {
+    try {
+      const companyId = String(req.query.companyId || "").trim();
+      const authCheck = await resolveAuthorizedB2BCaller(req, companyId);
+      if (!authCheck.ok) {
+        return res.status(authCheck.status).json({ success: false, error: authCheck.error });
+      }
+
+      const transport = await resolveBitrixPortalTransport(companyId);
+      if (!transport.hasTransport) {
+        return res.json({
+          success: true,
+          hasBitrix24: false,
+          portalOrigin: "",
+          users: [],
+          currentUserId: null,
+        });
+      }
+
+      const [usersRes, currentRes] = await Promise.all([
+        transport.callMethod("user.get", { FILTER: { ACTIVE: true } }),
+        transport.callMethod("user.current", {}),
+      ]);
+
+      const rawUsers = Array.isArray(usersRes.result) ? usersRes.result : [];
+      const users = rawUsers
+        .map((u: any) => ({
+          id: String(u.ID || "").trim(),
+          name: [u.NAME, u.LAST_NAME].filter(Boolean).join(" ").trim() || String(u.EMAIL || `Сотрудник #${u.ID}`),
+          position: String(u.WORK_POSITION || "").trim(),
+          email: String(u.EMAIL || "").toLowerCase().trim(),
+        }))
+        .filter((u: any) => Boolean(u.id))
+        .sort((a: any, b: any) => a.name.localeCompare(b.name, "ru"));
+
+      let currentUserId: string | null = null;
+      if (authCheck.email) {
+        const matchedByEmail = users.find((u: any) => u.email && u.email === authCheck.email);
+        if (matchedByEmail) currentUserId = matchedByEmail.id;
+      }
+      if (!currentUserId && currentRes.ok && currentRes.result?.ID) {
+        currentUserId = String(currentRes.result.ID);
+      }
+      if (!currentUserId && users.length > 0) {
+        currentUserId = users[0].id;
+      }
+
+      return res.json({
+        success: true,
+        hasBitrix24: true,
+        portalOrigin: transport.portalOrigin || "",
+        users: users.map(({ id, name, position }: any) => ({ id, name, position })),
+        currentUserId,
+      });
+    } catch (e: any) {
+      console.error("Error resolving Bitrix24 chat task context:", e);
+      return res.status(500).json({ success: false, error: e.message || String(e) });
+    }
+  });
+
+  app.post("/api/bitrix24/b2b-chat/create-task", async (req, res) => {
+    try {
+      const {
+        companyId,
+        orderId,
+        isGeneral = false,
+        dealId = null,
+        forwardedOrderId = null,
+        forwardedDealId = null,
+        title,
+        description = "",
+        responsibleId = null,
+        deadline = null,
+        priority = 1,
+      } = req.body || {};
+
+      const cleanCompanyId = String(companyId || "").trim();
+      const authCheck = await resolveAuthorizedB2BCaller(req, cleanCompanyId);
+      if (!authCheck.ok) {
+        return res.status(authCheck.status).json({ success: false, error: authCheck.error });
+      }
+
+      const cleanTitle = String(title || "").trim();
+      if (!cleanTitle || cleanTitle.length > 250) {
+        return res.status(400).json({ success: false, error: "Укажите корректное название задачи (до 250 символов)" });
+      }
+
+      const transport = await resolveBitrixPortalTransport(cleanCompanyId);
+      if (!transport.hasTransport) {
+        return res.status(400).json({ success: false, error: "Битрикс24 не подключён в Мебель План" });
+      }
+
+      const compDoc = await resolveB2BCompanyDoc(cleanCompanyId);
+      const compTypeRaw = String(compDoc?.type || compDoc?.companyType || "").toLowerCase();
+      const isProdCompany = compTypeRaw.includes("производ") || compTypeRaw.includes("фабрик") || compTypeRaw === "manufacturer";
+
+      const cleanOrderId = String(orderId || "").trim();
+      const isGeneralChat = Boolean(isGeneral) || cleanOrderId.startsWith("general__");
+      const cleanForwardedOrderId = forwardedOrderId ? String(forwardedOrderId).trim() : "";
+      const cleanForwardedDealId = forwardedDealId ? String(forwardedDealId).trim().replace(/^b24_deal_/, "") : "";
+      const hasForwardedOrder = Boolean(cleanForwardedOrderId || cleanForwardedDealId);
+
+      let resolvedDealId: string | null = null;
+      if (!isGeneralChat || hasForwardedOrder) {
+        const lookupOrderKey = hasForwardedOrder ? cleanForwardedOrderId : cleanOrderId;
+        const candidates: string[] = [];
+        const addCandidate = (val: any) => {
+          if (val === null || val === undefined) return;
+          const num = String(val).trim().replace(/^b24_deal_/, "");
+          if (/^\d+$/.test(num) && !candidates.includes(num)) {
+            candidates.push(num);
+          }
+        };
+
+        // 1. Check company's own projects & erp_orders for matching orderId
+        if (lookupOrderKey) {
+          const companyCols = [
+            `companies/${cleanCompanyId}/projects`,
+            `companies/${cleanCompanyId}/erp_orders`,
+          ];
+          for (const col of companyCols) {
+            const localDocs = localStore.getCollection(col);
+            for (const d of localDocs) {
+              try {
+                const parsed = typeof d.data === "string" ? JSON.parse(d.data) : d.data;
+                if (!parsed) continue;
+                const keys = [
+                  d.docId,
+                  parsed.id,
+                  parsed.setId,
+                  parsed.data?.setId,
+                  parsed.sourceProjectId,
+                  parsed.bitrix24DealId,
+                  parsed.b24DealId,
+                ]
+                  .filter(Boolean)
+                  .map(String);
+                if (keys.includes(lookupOrderKey) || keys.includes(lookupOrderKey.replace(/^b24_deal_/, ""))) {
+                  addCandidate(parsed.bitrix24DealId);
+                  addCandidate(parsed.b24DealId);
+                  addCandidate(isProdCompany ? parsed.productionDealId : parsed.salonDealId);
+                }
+              } catch (_) {}
+            }
+          }
+        }
+
+        // 2. Check unified B2B chat thread metadata for this company's side
+        if (lookupOrderKey) {
+          const allThreads = await loadAllB2BChatThreads();
+          for (const t of allThreads.values()) {
+            const tAliases = Array.isArray(t.aliases) ? t.aliases.map(String) : [];
+            if (
+              String(t.id) === lookupOrderKey ||
+              String(t.orderId || "") === lookupOrderKey ||
+              tAliases.includes(lookupOrderKey)
+            ) {
+              addCandidate(isProdCompany ? t.productionDealId : t.salonDealId);
+            }
+          }
+        }
+
+        // 3. Explicit dealId passed from UI context (order chat or forwarded order quote)
+        addCandidate(hasForwardedOrder ? cleanForwardedDealId : dealId);
+
+        // Verify candidate deal exists on this company's Bitrix24 portal before attaching UF_CRM_TASK
+        for (const cand of candidates) {
+          const dealCheck = await transport.callMethod("crm.deal.get", { id: cand });
+          if (dealCheck.ok && dealCheck.result?.ID) {
+            resolvedDealId = String(dealCheck.result.ID);
+            break;
+          }
+        }
+      }
+
+      // Resolve fallback responsible user if omitted
+      let finalResponsibleId = responsibleId && /^\d+$/.test(String(responsibleId).trim())
+        ? Number(String(responsibleId).trim())
+        : undefined;
+      if (!finalResponsibleId) {
+        const cur = await transport.callMethod("user.current", {});
+        if (cur.ok && cur.result?.ID) {
+          finalResponsibleId = Number(cur.result.ID);
+        }
+      }
+
+      const fields: Record<string, any> = {
+        TITLE: cleanTitle,
+        DESCRIPTION: String(description || "").slice(0, 5000),
+        PRIORITY: Number(priority) === 2 ? 2 : 1,
+      };
+      if (finalResponsibleId) {
+        fields.RESPONSIBLE_ID = finalResponsibleId;
+      }
+      if (deadline) {
+        const parsedDate = new Date(String(deadline));
+        if (!Number.isNaN(parsedDate.getTime())) {
+          fields.DEADLINE = parsedDate.toISOString();
+        }
+      }
+      if (resolvedDealId) {
+        fields.UF_CRM_TASK = [`D_${resolvedDealId}`];
+      }
+
+      const taskRes = await transport.callMethod("tasks.task.add", { fields });
+      if (!taskRes.ok) {
+        return res.status(400).json({
+          success: false,
+          error: typeof taskRes.error === "string" ? taskRes.error : "Не удалось создать задачу в Битрикс24",
+        });
+      }
+
+      const createdTaskId = String(taskRes.result?.task?.id || taskRes.result?.ID || taskRes.result || "").trim();
+      const taskOwnerId = finalResponsibleId || 1;
+      const taskUrl =
+        transport.portalOrigin && createdTaskId
+          ? `${transport.portalOrigin}/company/personal/user/${taskOwnerId}/tasks/task/view/${createdTaskId}/`
+          : "";
+
+      return res.json({
+        success: true,
+        taskId: createdTaskId || null,
+        taskUrl,
+        attachedDealId: resolvedDealId,
+      });
+    } catch (e: any) {
+      console.error("Error creating Bitrix24 task from chat message:", e);
+      return res.status(500).json({ success: false, error: e.message || String(e) });
+    }
+  });
+
   app.get("/api/companies/:companyId/user-stats", async (req, res) => {
     try {
       const { companyId } = req.params;
@@ -18262,7 +18570,7 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
     }, 30000);
   }
 
-  registerVkAiManagerRoutes(app, {
+  const vkAiHandle = registerVkAiManagerRoutes(app, {
     prisma,
     localStore,
     isPostgresAvailable: () => isPostgresAvailable,
@@ -18270,6 +18578,17 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
     jwtSecret: JWT_SECRET,
     superAdminEmails: SUPERADMIN_EMAILS_SET,
     resolveBitrixPortalTransport,
+    invalidateCache,
+  });
+
+  registerFeatureIdeasRoutes(app, {
+    prisma,
+    localStore,
+    isPostgresAvailable: () => isPostgresAvailable,
+    dbQueryWithRetry,
+    jwtSecret: JWT_SECRET,
+    superAdminEmails: SUPERADMIN_EMAILS_SET,
+    topUpCompanyAiBalance: vkAiHandle.topUpBalanceAtomic,
     invalidateCache,
   });
 

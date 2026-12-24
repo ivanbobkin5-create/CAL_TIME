@@ -644,7 +644,16 @@ export function generateKpPdfBuffer(params: {
 // MAIN REGISTRATION FUNCTION
 // ---------------------------------------------------------------------------
 
-export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiManagerDeps): void {
+export interface VkAiManagerHandle {
+  topUpBalanceAtomic: (
+    companyId: string,
+    amountRub: number,
+    adminEmail: string,
+    note?: string,
+  ) => Promise<{ companyId: string; aiBalanceRub: number }>;
+}
+
+export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiManagerDeps): VkAiManagerHandle {
   const {
     prisma,
     localStore,
@@ -1729,6 +1738,16 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       };
       localStore.setDoc(`${LOCAL_INT_COL}/${companyId}`, LOCAL_INT_COL, companyId, JSON.stringify(createdLocal), false, true);
       localStore.flushNow?.();
+      const topupId = `topup_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+      await writeDocJson(`companies/${companyId}/vk_bot_topups/${topupId}`, `companies/${companyId}/vk_bot_topups`, topupId, {
+        id: topupId,
+        companyId,
+        amountRub: cleanAmount,
+        balanceAfterRub: createdLocal.aiBalanceRub,
+        adminEmail,
+        note: note || "Пополнение ИИ-баланса администратором",
+        createdAt: nowIso,
+      });
       await saveVkAlertSettings(companyId, { hasToppedUp: true }, createdLocal);
       return createdLocal;
     }
@@ -5835,4 +5854,14 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       }
     }, 10_000);
   }
+
+  return {
+    topUpBalanceAtomic: async (companyId: string, amountRub: number, adminEmail: string, note?: string) => {
+      const updated = await topUpBalanceAtomic(companyId, amountRub, adminEmail, note);
+      return {
+        companyId: updated.companyId,
+        aiBalanceRub: Number(updated.aiBalanceRub.toFixed(2)),
+      };
+    },
+  };
 }
