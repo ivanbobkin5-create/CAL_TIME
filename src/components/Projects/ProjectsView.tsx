@@ -34,6 +34,8 @@ import {
   Clock,
   FolderInput,
   Flame,
+  RotateCcw,
+  Building2,
 } from "lucide-react";
 import { B2BOrderChatModal } from "../Bitrix24/B2BOrderChatModal";
 // TimeWeb DB Setup
@@ -175,7 +177,7 @@ import { ProjectSpecificationModal } from "./ProjectSpecificationModal";
 import { Bitrix24Modal } from "./Bitrix24Modal";
 import { ProjectAnalyticsModal } from "./ProjectAnalyticsModal";
 import { TransferProjectModal } from "./TransferProjectModal";
-import { getCoefficientDifferences } from "./CoefficientDiffBanner";
+import { getCoefficientDifferences, extractUsedCoefficientKeys } from "./CoefficientDiffBanner";
 import { DealAnalysisModal } from "./DealAnalysisModal";
 
 
@@ -257,6 +259,8 @@ export const ProjectsView = ({
   currentCoefficients,
   currentUser,
   onCheckoutProjects,
+  onOpenBitrixSettings,
+  allCompanies = [],
 }: {
   companyId?: string;
   userId?: string;
@@ -281,6 +285,8 @@ export const ProjectsView = ({
   currentCoefficients?: any;
   currentUser?: any;
   onCheckoutProjects?: (projects: Project[]) => void;
+  onOpenBitrixSettings?: () => void;
+  allCompanies?: any[];
 }) => {
   console.log("DEBUG: companyData in ProjectsView:", companyData);
   const companySettings = companyData;
@@ -298,7 +304,7 @@ export const ProjectsView = ({
     return url.split('/rest/')[0];
   }, [companySettings]);
   const [activeFilter, setActiveFilter] = useState<
-    "all" | "draft" | "sent" | "transferred" | "sets" | "ai_vk" | "trash"
+    "all" | "draft" | "sent" | "transferred" | "completed" | "sets" | "ai_vk" | "trash"
   >("all");
   const [selectedProjectIds, setSelectedProjectIds] = useState<Set<string>>(
     new Set(),
@@ -1193,6 +1199,178 @@ export const ProjectsView = ({
     );
   };
 
+  const COMPLETED_ORDER_STATUSES = useMemo(
+    () => new Set(["completed", "finished", "done", "closed", "installed", "shipped"]),
+    [],
+  );
+
+  const isItemCompletedStatus = (status: any): boolean => {
+    const raw = String(status || "").trim().toLowerCase();
+    if (!raw) return false;
+    if (COMPLETED_ORDER_STATUSES.has(raw)) return true;
+    return /(сдан|заверш|выполн|отгруж|смонтир|закрыт)/i.test(raw);
+  };
+
+  const isSetCompleted = (s: any, subProjs: Project[] = []): boolean => {
+    if (!s) return false;
+    if (isItemCompletedStatus(s.status)) return true;
+    if (subProjs.length > 0 && subProjs.every((p) => isItemCompletedStatus(p.status))) {
+      return true;
+    }
+    return false;
+  };
+
+  const resolvePartnerDisplayName = (item: any, subProjs: Project[] = []): string | null => {
+    if (!item) return null;
+    const sources = [item, ...(subProjs || [])];
+    for (const src of sources) {
+      if (!src) continue;
+      const isExternalOrder = Boolean(
+        src.isPartnerOrder ||
+        src.data?.isPartnerOrder ||
+        (src.originalSalonId && src.originalSalonId !== companyId) ||
+        src.targetManufacturerId ||
+        src.manufacturerId ||
+        src.productionCompanyName ||
+        src.targetManufacturerName
+      );
+      if (!isExternalOrder && !src.originalSalonName && !src.targetManufacturerName && !src.manufacturerName) {
+        continue;
+      }
+
+      if (src.isPartnerOrder || src.data?.isPartnerOrder || (src.originalSalonId && src.originalSalonId !== companyId)) {
+        const directName = String(
+          src.originalSalonName ||
+          src.salonName ||
+          src.sourceCompanyName ||
+          src.data?.originalSalonName ||
+          ""
+        ).trim();
+        const salonId = String(src.originalSalonId || src.sourceCompanyId || src.data?.originalSalonId || "").trim();
+        if (directName && directName !== "Салон-партнер" && directName !== "Салон") {
+          return directName;
+        }
+        if (salonId) {
+          const comp = allCompanies.find((c: any) => String(c.id) === salonId);
+          if (comp?.name) return String(comp.name);
+        }
+        if (directName) return directName;
+      } else {
+        const prodName = String(
+          src.targetManufacturerName ||
+          src.manufacturerName ||
+          src.productionCompanyName ||
+          src.data?.targetManufacturerName ||
+          ""
+        ).trim();
+        const prodId = String(src.targetManufacturerId || src.manufacturerId || src.data?.targetManufacturerId || "").trim();
+        if (prodName) return prodName;
+        if (prodId) {
+          const comp = allCompanies.find((c: any) => String(c.id) === prodId);
+          if (comp?.name) return String(comp.name);
+        }
+      }
+    }
+    return null;
+  };
+
+  const formatStatusLabelRu = (status: any): string => {
+    const raw = String(status || "draft");
+    if (raw === "sent" || raw === "formalized") return "Оформлен";
+    if (raw === "transferred") return "Передан руководителю";
+    if (raw === "production_transferred") return "Передан в работу";
+    if (raw === "in_production") return "В производстве";
+    if (raw === "shipped") return "Отгружен";
+    if (raw === "installed") return "Смонтирован";
+    if (raw === "returned") return "На доработке";
+    if (raw === "accepted" || raw === "accepted_with_revisions") return "Принят производством";
+    if (raw === "cancelled") return "Отменен";
+    if (raw === "completed" || raw === "finished" || raw === "done") return "Завершен";
+    if (raw === "draft") return "Черновик";
+    return raw;
+  };
+
+  const handleToggleCompletion = async (item: any, isSet: boolean, subProjs: Project[] = []) => {
+    if (!companyId || !item?.id) return;
+    const currentlyCompleted = isSet ? isSetCompleted(item, subProjs) : isItemCompletedStatus(item.status);
+    const nextStatus = currentlyCompleted ? (item.prevActiveStatus || "sent") : "completed";
+    const timestamp = new Date().toISOString();
+
+    try {
+      const batch = writeBatch(db);
+      if (isSet) {
+        const updateSetPayload: Record<string, any> = {
+          status: nextStatus,
+          ...(currentlyCompleted
+            ? { completedAt: null, prevActiveStatus: null }
+            : { completedAt: timestamp, prevActiveStatus: item.status || "sent" }),
+        };
+        batch.update(doc(db, "companies", companyId, "sets", item.id), updateSetPayload);
+        for (const sp of subProjs) {
+          batch.update(doc(db, "companies", companyId, "projects", sp.id), {
+            status: nextStatus,
+            ...(currentlyCompleted
+              ? { completedAt: null, prevActiveStatus: null }
+              : { completedAt: timestamp, prevActiveStatus: sp.status || "sent" }),
+          });
+        }
+        await batch.commit();
+        setLocalSets((prev) =>
+          prev.map((s) => (s.id === item.id ? { ...s, ...updateSetPayload } : s)),
+        );
+        const subIds = new Set(subProjs.map((p) => p.id));
+        setLocalProjects((prev) =>
+          prev.map((p) =>
+            subIds.has(p.id)
+              ? {
+                  ...p,
+                  status: nextStatus,
+                  completedAt: currentlyCompleted ? undefined : timestamp,
+                  prevActiveStatus: currentlyCompleted ? undefined : p.status || "sent",
+                }
+              : p,
+          ),
+        );
+      } else {
+        const targets = subProjs.length > 0 ? subProjs : [item];
+        for (const p of targets) {
+          batch.update(doc(db, "companies", companyId, "projects", p.id), {
+            status: nextStatus,
+            ...(currentlyCompleted
+              ? { completedAt: null, prevActiveStatus: null }
+              : { completedAt: timestamp, prevActiveStatus: p.status || "sent" }),
+          });
+        }
+        await batch.commit();
+        const targetIds = new Set(targets.map((p) => p.id));
+        setLocalProjects((prev) =>
+          prev.map((p) =>
+            targetIds.has(p.id)
+              ? {
+                  ...p,
+                  status: nextStatus,
+                  completedAt: currentlyCompleted ? undefined : timestamp,
+                  prevActiveStatus: currentlyCompleted ? undefined : p.status || "sent",
+                }
+              : p,
+          ),
+        );
+      }
+
+      if (showAlert) {
+        showAlert(
+          currentlyCompleted ? "Возвращено в работу" : "Заказ завершен",
+          currentlyCompleted
+            ? "Проект возвращен в активные заказы."
+            : "Проект перемещен во вкладку «Завершенные».",
+        );
+      }
+    } catch (err) {
+      console.error("Failed to toggle completion status:", err);
+      if (showAlert) showAlert("Ошибка", "Не удалось обновить статус заказа");
+    }
+  };
+
   const [collapsedSetIds, setCollapsedSetIds] = useState<Set<string>>(new Set());
   const [addProjectToSetModal, setAddProjectToSetModal] = useState<any | null>(null);
   const [addingProjects, setAddingProjects] = useState<Record<string, boolean>>({});
@@ -1901,6 +2079,9 @@ export const ProjectsView = ({
       }
 
       if (activeFilter === "ai_vk") return false;
+      if (activeFilter === "completed") {
+        return isSetCompleted(s, subProjs);
+      }
       if (activeFilter === "all" || activeFilter === "sets") return true;
 
       const setStatus = s.status || (subProjs.length > 0 && subProjs.every(p => p.status === "sent") ? "sent" : "draft");
@@ -1927,6 +2108,12 @@ export const ProjectsView = ({
     return groups.size;
   }, [standaloneProjects]);
 
+  const completedItemsCount = useMemo(() => {
+    const setsDone = userSets.filter((s) => isSetCompleted(s, setSubProjectsMap[s.id] || [])).length;
+    const standaloneDone = standaloneProjects.filter((p) => !isAiVkProject(p) && isItemCompletedStatus(p.status)).length;
+    return setsDone + standaloneDone;
+  }, [userSets, setSubProjectsMap, standaloneProjects]);
+
   const filteredStandaloneProjects = useMemo(() => {
     return standaloneProjects.filter(p => {
       const isAi = isAiVkProject(p);
@@ -1946,6 +2133,9 @@ export const ProjectsView = ({
       }
 
       if (activeFilter === "ai_vk") return true;
+      if (activeFilter === "completed") {
+        return isItemCompletedStatus(p.status);
+      }
       if (activeFilter === "all") return true;
       if (activeFilter === "sets") return false;
       
@@ -2317,7 +2507,7 @@ export const ProjectsView = ({
             </div>
 
             <div className="flex bg-gray-100 p-1 rounded-xl overflow-x-auto">
-              {(["all", "draft", "sent", "transferred", "sets", "ai_vk", "trash"] as const).map(
+              {(["all", "draft", "sent", "transferred", "completed", "sets", "ai_vk", "trash"] as const).map(
                 (filter) => (
                   <button
                     key={filter}
@@ -2333,12 +2523,16 @@ export const ProjectsView = ({
                           ? "bg-red-600 text-white shadow-xs"
                           : filter === "ai_vk"
                             ? "bg-violet-600 text-white shadow-xs"
-                            : "bg-white text-blue-600 shadow-xs"
+                            : filter === "completed"
+                              ? "bg-emerald-600 text-white shadow-xs"
+                              : "bg-white text-blue-600 shadow-xs"
                         : filter === "trash"
                           ? "text-red-500 hover:text-red-700 hover:bg-red-50"
                           : filter === "ai_vk"
                             ? "text-violet-700 hover:text-violet-900 hover:bg-violet-50"
-                            : "text-gray-500 hover:text-gray-700",
+                            : filter === "completed"
+                              ? "text-emerald-700 hover:text-emerald-900 hover:bg-emerald-50"
+                              : "text-gray-500 hover:text-gray-700",
                     )}
                   >
                     {filter === "all" && "Все"}
@@ -2346,6 +2540,12 @@ export const ProjectsView = ({
                     {filter === "sent" && "Оформленные"}
                     {filter === "sets" && "Комплекты"}
                     {filter === "transferred" && "Переданные"}
+                    {filter === "completed" && (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        <span>Завершенные ({completedItemsCount})</span>
+                      </>
+                    )}
                     {filter === "ai_vk" && (
                       <>
                         <Bot className="w-3.5 h-3.5" />
@@ -2468,6 +2668,16 @@ export const ProjectsView = ({
                   Когда ИИ-менеджер ВКонтакте рассчитает мебель для покупателя, проект с вариантами появится здесь
                 </p>
               </>
+            ) : activeFilter === "completed" ? (
+              <>
+                <CheckCircle2 className="w-16 h-16 text-emerald-200 mx-auto mb-4" />
+                <h2 className="text-xl font-bold text-gray-900 mb-2">
+                  Нет завершенных заказов
+                </h2>
+                <p className="text-gray-500">
+                  Отмечайте выполненные проекты как «Завершенные» через меню карточки — они отобразятся здесь списком
+                </p>
+              </>
             ) : (
               <>
                 <FileText className="w-16 h-16 text-gray-200 mx-auto mb-4" />
@@ -2478,6 +2688,247 @@ export const ProjectsView = ({
               </>
             )}
           </div>
+        ) : activeFilter === "completed" ? (
+          (() => {
+            type CompletedRow = {
+              id: string;
+              isSet: boolean;
+              rawItem: any;
+              subProjs: Project[];
+              title: string;
+              contractNumber: string;
+              partnerName: string | null;
+              clientLabel: string | null;
+              managerName: string;
+              dealId: string | null;
+              dateTs: number;
+              statusLabel: string;
+              totalPrice: number;
+            };
+
+            const rows: CompletedRow[] = [];
+
+            for (const setItem of sortedDisplaySets) {
+              const subProjs = setSubProjectsMap[setItem.id] || [];
+              const setTotal = subProjs.length > 0
+                ? subProjs.reduce((sum: number, p: any) => sum + computeProjectPrice(p), 0)
+                : Number(setItem.totalPrice || 0);
+              const employee = companyEmployees.find(
+                (emp) => emp.uid === setItem.createdBy || emp.id === setItem.createdBy,
+              );
+              const managerName = employee
+                ? employee.name || employee.displayName || employee.email
+                : setItem.createdByName || "Пользователь";
+              const partnerName = resolvePartnerDisplayName(setItem, subProjs);
+              const clientLabel =
+                String(
+                  setItem.clientInfo?.name ||
+                  setItem.clientName ||
+                  setItem.clientInfo?.phone ||
+                  subProjs.map((p: any) => p.clientInfo?.name || p.clientInfo?.phone).find(Boolean) ||
+                  ""
+                ).trim() || null;
+
+              rows.push({
+                id: `set:${setItem.id}`,
+                isSet: true,
+                rawItem: setItem,
+                subProjs,
+                title: setItem.name || `Комплект №${setItem.contractNumber || String(setItem.id).slice(0, 6)}`,
+                contractNumber: String(setItem.contractNumber || setItem.data?.contractNumber || ""),
+                partnerName,
+                clientLabel,
+                managerName,
+                dealId: extractProjectDealId(setItem) || subProjs.map(extractProjectDealId).find(Boolean) || null,
+                dateTs: getProjectTimestamp(setItem),
+                statusLabel: formatStatusLabelRu(setItem.status || (isSetCompleted(setItem, subProjs) ? "completed" : "sent")),
+                totalPrice: setTotal,
+              });
+            }
+
+            for (const cardGroup of groupedStandaloneCards) {
+              const primary = cardGroup.variants.find((v) => computeProjectPrice(v) > 0) || cardGroup.variants[0];
+              const pPrice = computeProjectPrice(primary);
+              const employee = companyEmployees.find(
+                (emp) =>
+                  emp.uid === primary.createdBy ||
+                  emp.id === primary.createdBy ||
+                  (primary.createdByName &&
+                    (emp.name === primary.createdByName || emp.displayName === primary.createdByName)),
+              );
+              const managerName = employee
+                ? employee.name || employee.displayName || employee.email
+                : primary.createdByName || "Пользователь";
+              const partnerName = resolvePartnerDisplayName(primary, cardGroup.variants);
+              const clientLabel =
+                String(
+                  primary.clientInfo?.name ||
+                  primary.data?.clientName ||
+                  primary.clientInfo?.phone ||
+                  primary.data?.clientPhone ||
+                  ""
+                ).trim() || null;
+
+              rows.push({
+                id: `proj:${cardGroup.groupKey}`,
+                isSet: false,
+                rawItem: primary,
+                subProjs: cardGroup.variants,
+                title: primary.name || `Проект #${String(primary.id).slice(0, 6)}`,
+                contractNumber: String((primary as any).contractNumber || primary.data?.contractNumber || ""),
+                partnerName,
+                clientLabel,
+                managerName,
+                dealId: cardGroup.dealId || extractProjectDealId(primary) || null,
+                dateTs: getProjectTimestamp(primary),
+                statusLabel: formatStatusLabelRu(primary.status),
+                totalPrice: pPrice,
+              });
+            }
+
+            rows.sort((a, b) => {
+              if (sortBy === "date-desc") return b.dateTs - a.dateTs;
+              if (sortBy === "date-asc") return a.dateTs - b.dateTs;
+              if (sortBy === "price-desc") return b.totalPrice - a.totalPrice;
+              if (sortBy === "price-asc") return a.totalPrice - b.totalPrice;
+              return 0;
+            });
+
+            return (
+              <div className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-2xs">
+                <div className="px-4 py-3 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-2 text-xs font-bold text-slate-700 uppercase tracking-wider">
+                    <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Завершенные заказы ({rows.length})</span>
+                  </div>
+                  <div className="text-xs font-semibold text-slate-500 tabular-nums">
+                    Итого: {rows.reduce((s, r) => s + (r.totalPrice || 0), 0).toLocaleString("ru-RU")} ₽
+                  </div>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left border-collapse">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50/40 text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        <th className="py-2.5 px-3.5">Проект / Комплект</th>
+                        <th className="py-2.5 px-3">Партнёр / Клиент</th>
+                        <th className="py-2.5 px-3">Менеджер</th>
+                        <th className="py-2.5 px-3">CRM</th>
+                        <th className="py-2.5 px-3 whitespace-nowrap">Дата</th>
+                        <th className="py-2.5 px-3 whitespace-nowrap">Статус</th>
+                        <th className="py-2.5 px-3 text-right whitespace-nowrap">Сумма</th>
+                        <th className="py-2.5 px-3.5 text-right whitespace-nowrap">Действия</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200 text-xs">
+                      {rows.map((row) => (
+                        <tr
+                          key={row.id}
+                          onClick={() => {
+                            if (row.isSet) {
+                              if (onCreateSet && row.subProjs.length > 0) {
+                                onCreateSet(row.subProjs, row.rawItem);
+                              } else if (row.subProjs[0]) {
+                                onLoadProject(row.subProjs[0]);
+                              }
+                            } else {
+                              onLoadProject(row.rawItem);
+                            }
+                          }}
+                          className="hover:bg-slate-50/80 transition-colors cursor-pointer"
+                        >
+                          <td className="py-2.5 px-3.5 max-w-[260px]">
+                            <div className="font-bold text-slate-900 truncate" title={row.title}>
+                              {row.title}
+                            </div>
+                            <div className="text-[11px] text-slate-500 flex items-center gap-2 mt-0.5">
+                              <span>{row.isSet ? `Комплект (${row.subProjs.length})` : row.subProjs.length > 1 ? `Проект (${row.subProjs.length} вар.)` : "Проект"}</span>
+                              {row.contractNumber && <span>№ {row.contractNumber}</span>}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 max-w-[190px]">
+                            {row.partnerName ? (
+                              <div className="font-semibold text-indigo-700 truncate" title={row.partnerName}>
+                                Партнёр: {row.partnerName}
+                              </div>
+                            ) : row.clientLabel ? (
+                              <div className="text-slate-700 truncate" title={row.clientLabel}>
+                                {row.clientLabel}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 text-slate-700 font-medium max-w-[150px] truncate" title={row.managerName}>
+                            {row.managerName}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap tabular-nums text-slate-600">
+                            {row.dealId ? `#${row.dealId}` : "—"}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap tabular-nums text-slate-600">
+                            {row.dateTs > 0 ? new Date(row.dateTs).toLocaleDateString("ru-RU") : "—"}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap font-semibold text-emerald-700">
+                            {row.statusLabel}
+                          </td>
+                          <td className="py-2.5 px-3 text-right whitespace-nowrap tabular-nums font-bold text-slate-900">
+                            {(row.totalPrice || 0).toLocaleString("ru-RU")} ₽
+                          </td>
+                          <td className="py-2.5 px-3.5 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (row.isSet) {
+                                    if (onCreateSet && row.subProjs.length > 0) {
+                                      onCreateSet(row.subProjs, row.rawItem);
+                                    } else if (row.subProjs[0]) {
+                                      onLoadProject(row.subProjs[0]);
+                                    }
+                                  } else {
+                                    onLoadProject(row.rawItem);
+                                  }
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-blue-50 text-slate-700 hover:text-blue-700 font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                              >
+                                Открыть
+                              </button>
+                              {!row.isSet && (
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenSpecification(row.rawItem)}
+                                  className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-indigo-50 text-slate-700 hover:text-indigo-700 font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                                >
+                                  Спецификация
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleToggleCompletion(row.rawItem, row.isSet, row.subProjs)}
+                                title="Вернуть в активные заказы"
+                                className="p-1.5 rounded-lg text-amber-700 hover:bg-amber-50 transition-colors shrink-0 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3.5 h-3.5" />
+                              </button>
+                              {!row.isSet && (userRole === "admin" || userRole === "supervisor") && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleDelete(e, row.rawItem.id)}
+                                  title="Удалить проект в корзину"
+                                  className="p-1.5 rounded-lg text-red-600 hover:bg-red-50 transition-colors shrink-0 cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            );
+          })()
         ) : (
           <div className="space-y-8">
             {/* 1. SET CARDS LIST */}
@@ -2563,6 +3014,16 @@ export const ProjectsView = ({
                                         Принят производством
                                       </span>
                                     )}
+                                    {(() => {
+                                      const partnerLabel = resolvePartnerDisplayName(set, subProjects);
+                                      if (!partnerLabel) return null;
+                                      return (
+                                        <span className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200/70 flex items-center gap-1 flex-shrink-0">
+                                          <Building2 className="w-3 h-3 text-indigo-500" />
+                                          Партнёр: {partnerLabel}
+                                        </span>
+                                      );
+                                    })()}
                                     {(setStatus === "production_transferred" || setStatus === "accepted" || setStatus === "accepted_with_revisions" || set.isPartnerOrder || set.originalSalonId) && (
                                       <button
                                         onClick={(e) => {
@@ -2571,7 +3032,7 @@ export const ProjectsView = ({
                                             id: set.id,
                                             name: set.name || `Заказ №${set.contractNumber || set.id.slice(0, 6)}`,
                                             partnerCompanyId: set.isPartnerOrder ? set.originalSalonId : (set.targetManufacturerId || set.manufacturerId || (set as any).sourceCompanyId || ''),
-                                            partnerCompanyName: set.isPartnerOrder ? (set.originalSalonName || "Салон-партнер") : "Производство",
+                                            partnerCompanyName: resolvePartnerDisplayName(set, subProjects) || (set.isPartnerOrder ? "Салон-партнер" : "Производство"),
                                             partnerDealId: set.bitrix24DealId || null
                                           });
                                         }}
@@ -2775,6 +3236,27 @@ export const ProjectsView = ({
                                           Отдать комплект
                                         </button>
                                       )}
+
+                                      <button
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          setOpenMenuId(null);
+                                          handleToggleCompletion(set, true, subProjects);
+                                        }}
+                                        className="w-full text-left px-4 py-2.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-50 flex items-center gap-2"
+                                      >
+                                        {isSetCompleted(set, subProjects) ? (
+                                          <>
+                                            <RotateCcw className="w-4 h-4" />
+                                            Вернуть в работу
+                                          </>
+                                        ) : (
+                                          <>
+                                            <CheckCircle2 className="w-4 h-4" />
+                                            Отметить завершенным
+                                          </>
+                                        )}
+                                      </button>
 
                                       <div className="my-1 border-t border-gray-100" />
 
@@ -3137,6 +3619,16 @@ export const ProjectsView = ({
                                 <span>3D Конструктор</span>
                               </div>
                             )}
+                            {(() => {
+                              const partnerLabel = resolvePartnerDisplayName(project, variants);
+                              if (!partnerLabel) return null;
+                              return (
+                                <div className="mt-1 flex items-center gap-1 text-[10px] font-bold text-indigo-700 bg-indigo-50 border border-indigo-200/60 px-1.5 py-0.5 rounded-md w-fit max-w-full">
+                                  <Building2 className="w-3 h-3 text-indigo-500 shrink-0" />
+                                  <span className="truncate">Партнёр: {partnerLabel}</span>
+                                </div>
+                              );
+                            })()}
                           </div>
                           {/* Actions Row */}
                           <div className="flex items-center gap-1">
@@ -3375,6 +3867,24 @@ export const ProjectsView = ({
                                 <TrendingUp className="w-4 h-4" /> Анализ
                               </button>
                             )}
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setOpenMenuId(null);
+                                handleToggleCompletion(project, false, variants);
+                              }}
+                              className="w-full text-left px-4 py-2 hover:bg-emerald-50 text-xs font-semibold text-emerald-700 flex items-center gap-2"
+                            >
+                              {isItemCompletedStatus(project.status) ? (
+                                <>
+                                  <RotateCcw className="w-4 h-4" /> Вернуть в работу
+                                </>
+                              ) : (
+                                <>
+                                  <CheckCircle2 className="w-4 h-4" /> Отметить завершенным
+                                </>
+                              )}
+                            </button>
                             {(project.status !== "sent" && project.status !== "transferred" && project.status !== "production_transferred" && project.status !== "accepted" && project.status !== "accepted_with_revisions" || userRole === "admin" || userRole === "supervisor") && (
                               <button onClick={(e) => { handleDelete(e, project.id); setOpenMenuId(null); }} className="w-full text-left px-4 py-2 hover:bg-gray-50 text-xs font-medium text-red-600 flex items-center gap-2">
                                 <Trash2 className="w-4 h-4" /> Удалить
@@ -3470,8 +3980,22 @@ export const ProjectsView = ({
                               </div>
                             )}
                             {(() => {
+                              const isFrozenPartnerOrTransferred =
+                                Boolean((project as any).isPartnerOrder || project.data?.isPartnerOrder) ||
+                                ["production_transferred", "accepted", "accepted_with_revisions", "in_production", "shipped", "installed", "completed"].includes(String(project.status || ""));
+                              if (isFrozenPartnerOrTransferred) return null;
                               const savedCoeffs = project.data?.coefficientsSnapshot?.resolvedCoefficients || project.data?.coefficients;
-                              const hasDiffs = savedCoeffs && currentCoefficients && getCoefficientDifferences(savedCoeffs, currentCoefficients, project.data?.coefficientsSnapshot?.customerType || 'retail').length > 0;
+                              const projectRows = project.data?.summaryRows || project.specification?.summaryRows;
+                              const usedKeys = extractUsedCoefficientKeys(projectRows);
+                              const hasDiffs =
+                                savedCoeffs &&
+                                currentCoefficients &&
+                                getCoefficientDifferences(
+                                  savedCoeffs,
+                                  currentCoefficients,
+                                  project.data?.coefficientsSnapshot?.customerType || 'retail',
+                                  usedKeys
+                                ).length > 0;
                               if (!hasDiffs) return null;
                               return (
                                 <div className="px-2 py-1 rounded-lg text-[10px] bg-amber-100 border border-amber-300 text-amber-900 font-extrabold flex items-center gap-1 shadow-2xs" title="Коэффициенты наценок компании изменились с момента расчета">
@@ -3730,6 +4254,7 @@ export const ProjectsView = ({
           userId={userId}
           onClose={() => setSelectedBitrixProject(null)}
           showAlert={showAlert}
+          onOpenBitrixSettings={onOpenBitrixSettings}
           onDealUpdated={(projId, newDealId) => {
             setLocalProjects((prev) =>
               prev.map((p) =>

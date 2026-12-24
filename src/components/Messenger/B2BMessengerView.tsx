@@ -12,10 +12,16 @@ import {
   ChevronLeft,
   ChevronRight,
   Layers,
-  X
+  X,
+  Archive,
+  Trash2
 } from "lucide-react";
 import { cn } from "../../lib/utils";
-import { B2BChatPartner, B2BChatThread } from "../../hooks/useB2BChatRealtime";
+import {
+  B2BChatForwardedFrom,
+  B2BChatPartner,
+  B2BChatThread
+} from "../../hooks/useB2BChatRealtime";
 import { B2BChatThreadPane } from "./B2BChatThreadPane";
 import { buildGeneralChatOrderId, extractCompanyLogo, resolveChatUserName } from "../../lib/chatUser";
 import { getBitrix24Context } from "../../services/bitrix24";
@@ -38,6 +44,7 @@ interface B2BMessengerViewProps {
   onMarkThreadRead: (opts: { threadId?: string; orderId?: string; dealId?: string | number | null }) => void;
   onRefreshThreads: () => void;
   showAlert?: (title: string, msg: string) => void;
+  showConfirm?: (title: string, msg: string, onConfirm: () => void) => void;
 }
 
 function formatShortTime(iso?: string): string {
@@ -146,7 +153,8 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
   onOpenProject,
   onMarkThreadRead,
   onRefreshThreads,
-  showAlert
+  showAlert,
+  showConfirm
 }) => {
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(initialThreadId || null);
   const [selectedPartnerId, setSelectedPartnerId] = useState<string | null>(null);
@@ -155,9 +163,11 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
   const [isLoadingPartners, setIsLoadingPartners] = useState(false);
   const [isPartnerPickerOpen, setIsPartnerPickerOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
-  const [filterMode, setFilterMode] = useState<"all" | "unread">("all");
+  const [filterMode, setFilterMode] = useState<"active" | "unread" | "archive">("active");
   const [mobileShowChat, setMobileShowChat] = useState(Boolean(initialThreadId));
   const [isChatSearchOpen, setIsChatSearchOpen] = useState(false);
+  const [focusMessageRequest, setFocusMessageRequest] = useState<{ messageId: string; nonce: number } | null>(null);
+  const [isDeletingHistory, setIsDeletingHistory] = useState(false);
 
   const sliderRef = useRef<HTMLDivElement>(null);
   const resolvedUserName = useMemo(() => resolveChatUserName(userName), [userName]);
@@ -215,12 +225,6 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
       setMobileShowChat(true);
     }
   }, [initialThreadId]);
-
-  useEffect(() => {
-    if (!selectedThreadId && !virtualGeneralThread && threads.length > 0) {
-      setSelectedThreadId(threads[0].id);
-    }
-  }, [threads, selectedThreadId, virtualGeneralThread]);
 
   // Build fast lookup map of company logos from allCompanies + partners
   const companyMetaById = useMemo(() => {
@@ -297,7 +301,98 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
     [companyId, isProduction, companyMetaById]
   );
 
-  // Merge live thread counts & unread counts into partners list
+  // Detect archived threads using both backend classification and live local company/project state
+  const completedProjectKeySet = useMemo(() => {
+    const completed = new Set<string>();
+    const active = new Set<string>();
+    for (const p of projects || []) {
+      if (!p) continue;
+      const st = String((p as any).partnerStatus || (p as any).productionStatus || p.status || "").trim();
+      const isComp =
+        p.isDeleted === true ||
+        (p as any).b24Closed === true ||
+        /^(completed|finished|done|closed|installed|shipped|cancelled|canceled|deleted|archived)$/i.test(st) ||
+        /(сдан|заверш|выполн|отгруж|смонтир|закрыт|архив|отмен|отказ|удален)/i.test(st);
+      const keys = [
+        p.id,
+        p.setId,
+        p.data?.setId,
+        p.sourceProjectId,
+        p.bitrix24DealId,
+        (p as any).b24DealId,
+      ]
+        .filter(Boolean)
+        .map((v) => String(v).trim());
+      keys.forEach((k) => {
+        if (isComp) {
+          completed.add(k);
+          if (/^\d+$/.test(k)) completed.add(`b24_deal_${k}`);
+        } else {
+          active.add(k);
+          if (/^\d+$/.test(k)) active.add(`b24_deal_${k}`);
+        }
+      });
+    }
+    for (const k of active) completed.delete(k);
+    return completed;
+  }, [projects]);
+
+  const unlinkedPartnerIdSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const p of partners) {
+      if (p.isLinked === false) set.add(p.id);
+    }
+    if (allCompanies && allCompanies.length > 0 && isProduction) {
+      for (const c of allCompanies) {
+        if (!c?.id || String(c.id) === companyId) continue;
+        const mfgId = String(c.manufacturerId || c.contractConfig?.productionId || "").trim();
+        if (mfgId !== companyId) {
+          // If this partner is NOT in production's active salon list and exists in allCompanies
+          const wasLinkedElsewhere = partners.some((pt) => pt.id === String(c.id) && pt.isLinked === false);
+          if (wasLinkedElsewhere) set.add(String(c.id));
+        }
+      }
+    }
+    return set;
+  }, [partners, allCompanies, isProduction, companyId]);
+
+  const getThreadArchiveInfo = useCallback(
+    (t: B2BChatThread): { isArchived: boolean; reason: "completed_order" | "partner_unlinked" | "manual" | null } => {
+      if (t.isArchived) {
+        return { isArchived: true, reason: t.archiveReason || "completed_order" };
+      }
+      const pInfo = getPartnerInfo(t);
+      if (t.partnerUnlinked || (pInfo.partnerId && unlinkedPartnerIdSet.has(pInfo.partnerId))) {
+        return { isArchived: true, reason: "partner_unlinked" };
+      }
+      const isGen = Boolean(t.isGeneral || String(t.orderId || "").startsWith("general__"));
+      if (!isGen) {
+        const keys = [
+          t.id,
+          t.orderId,
+          ...(t.aliases || []),
+          ...(t.dealIds || []),
+          ...(t.dealIds || []).map((d) => `b24_deal_${d}`)
+        ]
+          .filter(Boolean)
+          .map(String);
+        if (keys.some((k) => completedProjectKeySet.has(k))) {
+          return { isArchived: true, reason: "completed_order" };
+        }
+      }
+      return { isArchived: false, reason: null };
+    },
+    [getPartnerInfo, unlinkedPartnerIdSet, completedProjectKeySet]
+  );
+
+  useEffect(() => {
+    if (!selectedThreadId && !virtualGeneralThread && threads.length > 0) {
+      const firstActive = threads.find((t) => !getThreadArchiveInfo(t).isArchived);
+      setSelectedThreadId((firstActive || threads[0]).id);
+    }
+  }, [threads, selectedThreadId, virtualGeneralThread, getThreadArchiveInfo]);
+
+  // Merge live thread counts & unread counts into partners list (unread/thread counts reflect active dialogues)
   const enrichedPartners = useMemo(() => {
     const byId = new Map<string, B2BChatPartner>();
     for (const p of partners) {
@@ -315,6 +410,7 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
     for (const t of threads) {
       const info = getPartnerInfo(t);
       if (!info.partnerId || info.partnerId === companyId) continue;
+      const arch = getThreadArchiveInfo(t).isArchived;
       if (!byId.has(info.partnerId)) {
         const meta = companyMetaById.get(info.partnerId);
         byId.set(info.partnerId, {
@@ -327,12 +423,18 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
           unreadCount: 0,
           lastMessageAt: t.lastMessageAt,
           generalThreadId: buildGeneralChatOrderId(companyId, info.partnerId),
+          isLinked: !arch || getThreadArchiveInfo(t).reason !== "partner_unlinked",
+          isArchived: getThreadArchiveInfo(t).reason === "partner_unlinked",
           stats: { totalOrders: 0, inWorkOrders: 0, completedOrders: 0, totalRevenue: 0 }
         });
       }
       const entry = byId.get(info.partnerId)!;
-      entry.threadCount += 1;
-      entry.unreadCount += getThreadUnread(t);
+      if (filterMode === "archive" ? arch : !arch) {
+        entry.threadCount += 1;
+      }
+      if (!arch) {
+        entry.unreadCount += getThreadUnread(t);
+      }
       if (t.lastMessageAt && (!entry.lastMessageAt || t.lastMessageAt > entry.lastMessageAt)) {
         entry.lastMessageAt = t.lastMessageAt;
       }
@@ -356,6 +458,8 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
         threadCount: 0,
         unreadCount: 0,
         generalThreadId: buildGeneralChatOrderId(companyId, cid),
+        isLinked: true,
+        isArchived: false,
         stats: { totalOrders: 0, inWorkOrders: 0, completedOrders: 0, totalRevenue: 0 }
       });
     }
@@ -365,7 +469,30 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
       if (b.threadCount !== a.threadCount) return b.threadCount - a.threadCount;
       return a.name.localeCompare(b.name, "ru");
     });
-  }, [partners, threads, allCompanies, companyId, isProduction, companyMetaById, getPartnerInfo, getThreadUnread]);
+  }, [
+    partners,
+    threads,
+    allCompanies,
+    companyId,
+    isProduction,
+    companyMetaById,
+    getPartnerInfo,
+    getThreadUnread,
+    getThreadArchiveInfo,
+    filterMode
+  ]);
+
+  const sliderPartners = useMemo(() => {
+    if (filterMode === "archive") {
+      return enrichedPartners.filter((p) => p.threadCount > 0 || p.isArchived);
+    }
+    return enrichedPartners.filter((p) => p.isLinked !== false || p.threadCount > 0);
+  }, [enrichedPartners, filterMode]);
+
+  const activeLinkedPartners = useMemo(
+    () => enrichedPartners.filter((p) => p.isLinked !== false),
+    [enrichedPartners]
+  );
 
   const selectedPartner = useMemo(
     () => (selectedPartnerId ? enrichedPartners.find((p) => p.id === selectedPartnerId) || null : null),
@@ -472,10 +599,34 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
     onConsumeInitialPartner
   ]);
 
+  const { activeCount, unreadCount, archiveCount } = useMemo(() => {
+    let active = 0;
+    let unread = 0;
+    let archive = 0;
+    for (const t of threads) {
+      const partner = getPartnerInfo(t);
+      if (selectedPartnerId && partner.partnerId !== selectedPartnerId) continue;
+      const arch = getThreadArchiveInfo(t).isArchived;
+      if (arch) {
+        archive += 1;
+      } else {
+        active += 1;
+        if (getThreadUnread(t) > 0) unread += 1;
+      }
+    }
+    return { activeCount: active, unreadCount: unread, archiveCount: archive };
+  }, [threads, selectedPartnerId, getPartnerInfo, getThreadArchiveInfo, getThreadUnread]);
+
   const filteredThreads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = threads.filter((t) => {
-      if (filterMode === "unread" && getThreadUnread(t) === 0) return false;
+      const arch = getThreadArchiveInfo(t).isArchived;
+      if (filterMode === "archive") {
+        if (!arch) return false;
+      } else {
+        if (arch) return false;
+        if (filterMode === "unread" && getThreadUnread(t) === 0) return false;
+      }
       const partner = getPartnerInfo(t);
       if (selectedPartnerId && partner.partnerId !== selectedPartnerId) return false;
       if (!q) return true;
@@ -497,7 +648,7 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
       });
     }
     return list;
-  }, [threads, searchQuery, filterMode, selectedPartnerId, getPartnerInfo, getThreadUnread]);
+  }, [threads, searchQuery, filterMode, selectedPartnerId, getPartnerInfo, getThreadUnread, getThreadArchiveInfo]);
 
   const activeThread = useMemo(() => {
     const found = threads.find((t) => t.id === selectedThreadId);
@@ -621,7 +772,106 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
     }
   };
 
-  const totalUnread = threads.reduce((sum, t) => sum + getThreadUnread(t), 0);
+  const handleJumpToOrderMessage = useCallback(
+    (fwd: B2BChatForwardedFrom) => {
+      const cleanOrderId = String(fwd.orderId || "").trim();
+      const cleanThreadId = String(fwd.threadId || "").trim();
+      const cleanDeal = String(fwd.dealId || "").trim().replace(/^b24_deal_/, "");
+
+      const target = threads.find((t) => {
+        if (cleanThreadId && t.id === cleanThreadId) return true;
+        if (cleanOrderId && (t.id === cleanOrderId || t.orderId === cleanOrderId)) return true;
+        if (cleanOrderId && Array.isArray(t.aliases) && t.aliases.includes(cleanOrderId)) return true;
+        if (
+          cleanDeal &&
+          (t.dealIds?.includes(cleanDeal) ||
+            t.salonDealId === cleanDeal ||
+            t.productionDealId === cleanDeal ||
+            t.aliases?.includes(cleanDeal) ||
+            t.aliases?.includes(`b24_deal_${cleanDeal}`))
+        ) {
+          return true;
+        }
+        return false;
+      });
+
+      if (!target) {
+        showAlert?.("Чат недоступен", "Исходный чат по этому заказу не найден или был удален.");
+        return;
+      }
+
+      const targetArchived = getThreadArchiveInfo(target).isArchived;
+      setFilterMode(targetArchived ? "archive" : "active");
+      setSelectedPartnerId(null);
+      setVirtualGeneralThread(null);
+      setSelectedThreadId(target.id);
+      setMobileShowChat(true);
+      setIsChatSearchOpen(false);
+      setFocusMessageRequest({ messageId: fwd.messageId, nonce: Date.now() });
+    },
+    [threads, getThreadArchiveInfo, showAlert]
+  );
+
+  const handleDeletePartnerHistory = useCallback(
+    (partnerId: string, partnerName: string) => {
+      if (!partnerId || isDeletingHistory) return;
+      const runDelete = async () => {
+        setIsDeletingHistory(true);
+        try {
+          const res = await fetch(
+            `/api/bitrix24/b2b-chat/partner-history?companyId=${encodeURIComponent(
+              companyId
+            )}&partnerCompanyId=${encodeURIComponent(partnerId)}`,
+            { method: "DELETE" }
+          );
+          if (res.ok) {
+            if (activePartnerInfo?.partnerId === partnerId) {
+              setSelectedThreadId(null);
+              setVirtualGeneralThread(null);
+              setMobileShowChat(false);
+            }
+            if (selectedPartnerId === partnerId) {
+              setSelectedPartnerId(null);
+            }
+            onRefreshThreads();
+            loadPartners();
+            showAlert?.("Переписка удалена", `Все диалоги с компанией «${partnerName}» безвозвратно удалены.`);
+          } else {
+            showAlert?.("Ошибка", "Не удалось удалить переписку с компанией.");
+          }
+        } catch (err: any) {
+          showAlert?.("Ошибка", err?.message || "Сбой удаления переписки");
+        } finally {
+          setIsDeletingHistory(false);
+        }
+      };
+
+      if (showConfirm) {
+        showConfirm(
+          "Удалить переписку навсегда",
+          `Вы уверены, что хотите безвозвратно удалить всю переписку (общий чат и все чаты заказов) с компанией «${partnerName}»? Это действие нельзя отменить.`,
+          runDelete
+        );
+      } else {
+        runDelete();
+      }
+    },
+    [
+      companyId,
+      isDeletingHistory,
+      activePartnerInfo?.partnerId,
+      selectedPartnerId,
+      onRefreshThreads,
+      loadPartners,
+      showAlert,
+      showConfirm
+    ]
+  );
+
+  const totalUnread = threads.reduce(
+    (sum, t) => (getThreadArchiveInfo(t).isArchived ? sum : sum + getThreadUnread(t)),
+    0
+  );
   const selectedPartnerHasGeneralChat = useMemo(() => {
     if (!selectedPartner) return false;
     return filteredThreads.some(
@@ -688,10 +938,10 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                     selectedPartnerId === null ? "text-slate-300" : "text-slate-500"
                   )}
                 >
-                  {threads.length} диалог.
+                  {filterMode === "archive" ? archiveCount : activeCount} диалог.
                 </div>
               </div>
-              {totalUnread > 0 && (
+              {totalUnread > 0 && filterMode !== "archive" && (
                 <span
                   className={cn(
                     "px-1.5 py-0.5 rounded-md text-[10px] font-bold tabular-nums",
@@ -704,7 +954,7 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
             </button>
 
             {/* Connected Partner Cards */}
-            {enrichedPartners.map((partner) => {
+            {sliderPartners.map((partner) => {
               const isSelected = selectedPartnerId === partner.id;
               return (
                 <button
@@ -727,12 +977,12 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                   <div className="min-w-0 leading-tight">
                     <div className="text-xs font-semibold truncate max-w-[135px]">{partner.name}</div>
                     <div className="text-[10px] text-slate-500 truncate flex items-center gap-1 tabular-nums">
-                      <span>{partner.city || partner.role}</span>
+                      <span>{partner.isLinked === false ? "Откреплена" : partner.city || partner.role}</span>
                       <span aria-hidden="true">·</span>
                       <span>{partner.threadCount} чат.</span>
                     </div>
                   </div>
-                  {partner.unreadCount > 0 && (
+                  {partner.unreadCount > 0 && filterMode !== "archive" && (
                     <span className="px-1.5 py-0.5 min-w-[18px] text-center rounded-md bg-blue-600 text-white text-[10px] font-bold shrink-0 tabular-nums">
                       {partner.unreadCount}
                     </span>
@@ -741,7 +991,7 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
               );
             })}
 
-            {isLoadingPartners && enrichedPartners.length === 0 && (
+            {isLoadingPartners && sliderPartners.length === 0 && (
               <div className="flex items-center gap-1.5 px-3 text-xs text-slate-400 shrink-0">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 <span>Загрузка партнёров...</span>
@@ -759,15 +1009,17 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
           </button>
 
           {/* Direct / General Chat Action */}
-          {enrichedPartners.length > 0 && (
+          {activeLinkedPartners.length > 0 && (
             <div className="relative shrink-0">
               <button
                 type="button"
                 onClick={() => {
-                  if (selectedPartner) {
+                  if (selectedPartner && selectedPartner.isLinked !== false) {
+                    setFilterMode("active");
                     openGeneralChatWithPartner(selectedPartner);
-                  } else if (enrichedPartners.length === 1) {
-                    openGeneralChatWithPartner(enrichedPartners[0]);
+                  } else if (activeLinkedPartners.length === 1) {
+                    setFilterMode("active");
+                    openGeneralChatWithPartner(activeLinkedPartners[0]);
                   } else {
                     setIsPartnerPickerOpen((prev) => !prev);
                   }
@@ -792,11 +1044,14 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                     </button>
                   </div>
                   <div className="max-h-64 overflow-y-auto divide-y divide-slate-100">
-                    {enrichedPartners.map((partner) => (
+                    {activeLinkedPartners.map((partner) => (
                       <button
                         key={partner.id}
                         type="button"
-                        onClick={() => openGeneralChatWithPartner(partner)}
+                        onClick={() => {
+                          setFilterMode("active");
+                          openGeneralChatWithPartner(partner);
+                        }}
                         className="w-full px-3.5 py-2.5 hover:bg-slate-50 flex items-center gap-2.5 text-left transition-colors cursor-pointer"
                       >
                         <CompanyAvatar
@@ -861,57 +1116,86 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                 />
               </div>
 
-              {/* Filter Switcher */}
-              <div className="grid grid-cols-2 gap-1 p-0.5 bg-slate-100 rounded-lg">
+              {/* Filter Switcher: Active | Unread | Archive */}
+              <div className="grid grid-cols-3 gap-1 p-0.5 bg-slate-100 rounded-lg">
                 <button
                   type="button"
-                  onClick={() => setFilterMode("all")}
+                  onClick={() => setFilterMode("active")}
                   className={cn(
-                    "py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer tabular-nums",
-                    filterMode === "all" ? "bg-white text-slate-900 shadow-2xs" : "text-slate-600 hover:text-slate-900"
+                    "py-1.5 px-1.5 text-[11px] font-semibold rounded-md transition-colors cursor-pointer tabular-nums truncate",
+                    filterMode === "active" ? "bg-white text-slate-900 shadow-2xs" : "text-slate-600 hover:text-slate-900"
                   )}
                 >
-                  Все ({selectedPartnerId ? filteredThreads.length : threads.length})
+                  Активные ({activeCount})
                 </button>
                 <button
                   type="button"
                   onClick={() => setFilterMode("unread")}
                   className={cn(
-                    "py-1.5 text-xs font-semibold rounded-md transition-colors cursor-pointer tabular-nums",
+                    "py-1.5 px-1.5 text-[11px] font-semibold rounded-md transition-colors cursor-pointer tabular-nums truncate",
                     filterMode === "unread" ? "bg-white text-slate-900 shadow-2xs" : "text-slate-600 hover:text-slate-900"
                   )}
                 >
-                  Непрочитанные (
-                  {
-                    threads.filter((t) => {
-                      if (getThreadUnread(t) === 0) return false;
-                      if (selectedPartnerId && getPartnerInfo(t).partnerId !== selectedPartnerId) return false;
-                      return true;
-                    }).length
-                  }
-                  )
+                  Новые ({unreadCount})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFilterMode("archive")}
+                  className={cn(
+                    "py-1.5 px-1.5 text-[11px] font-semibold rounded-md transition-colors cursor-pointer tabular-nums flex items-center justify-center gap-1 truncate",
+                    filterMode === "archive" ? "bg-white text-slate-900 shadow-2xs" : "text-slate-600 hover:text-slate-900"
+                  )}
+                >
+                  <Archive className="w-3 h-3 shrink-0" />
+                  <span>Архив ({archiveCount})</span>
                 </button>
               </div>
             </div>
 
-            {/* Quick CTA to start general chat when a partner is filtered and no general chat exists yet */}
-            {selectedPartner && !selectedPartnerHasGeneralChat && (
-              <button
-                type="button"
-                onClick={() => openGeneralChatWithPartner(selectedPartner)}
-                className="px-4 py-2.5 bg-blue-50/70 hover:bg-blue-50 border-b border-blue-100 flex items-center gap-2.5 text-left transition-colors cursor-pointer shrink-0"
-              >
-                <MessageSquarePlus className="w-4 h-4 text-blue-600 shrink-0" />
-                <div className="min-w-0 flex-1">
-                  <div className="text-xs font-semibold text-blue-900 truncate">
-                    Открыть общий чат с «{selectedPartner.name}»
+            {/* Archive Partner Bulk Delete Strip */}
+            {filterMode === "archive" && selectedPartner && (
+              <div className="px-4 py-2.5 bg-red-50/70 border-b border-red-200/80 flex items-center justify-between gap-2 shrink-0">
+                <div className="min-w-0">
+                  <div className="text-[11px] font-semibold text-red-950 truncate">
+                    Архив: {selectedPartner.name}
                   </div>
-                  <div className="text-[11px] text-blue-700/80 truncate">
-                    Переписка без привязки к заказу + статистика сделок
+                  <div className="text-[10px] text-red-700/80 truncate">
+                    {selectedPartner.isLinked === false ? "Компания откреплена" : "Закрытые диалоги"}
                   </div>
                 </div>
-              </button>
+                <button
+                  type="button"
+                  disabled={isDeletingHistory}
+                  onClick={() => handleDeletePartnerHistory(selectedPartner.id, selectedPartner.name)}
+                  className="px-2.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-700 text-white text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                >
+                  <Trash2 className="w-3 h-3" />
+                  <span>Удалить всё</span>
+                </button>
+              </div>
             )}
+
+            {/* Quick CTA to start general chat when a linked partner is filtered and no general chat exists yet */}
+            {filterMode !== "archive" &&
+              selectedPartner &&
+              selectedPartner.isLinked !== false &&
+              !selectedPartnerHasGeneralChat && (
+                <button
+                  type="button"
+                  onClick={() => openGeneralChatWithPartner(selectedPartner)}
+                  className="px-4 py-2.5 bg-blue-50/70 hover:bg-blue-50 border-b border-blue-100 flex items-center gap-2.5 text-left transition-colors cursor-pointer shrink-0"
+                >
+                  <MessageSquarePlus className="w-4 h-4 text-blue-600 shrink-0" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-semibold text-blue-900 truncate">
+                      Открыть общий чат с «{selectedPartner.name}»
+                    </div>
+                    <div className="text-[11px] text-blue-700/80 truncate">
+                      Переписка без привязки к заказу + статистика сделок
+                    </div>
+                  </div>
+                </button>
+              )}
 
             {/* Conversations list */}
             <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
@@ -922,16 +1206,24 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                 </div>
               ) : filteredThreads.length === 0 ? (
                 <div className="px-6 py-14 text-center space-y-2.5">
-                  <Inbox className="w-9 h-9 text-slate-300 mx-auto" />
+                  {filterMode === "archive" ? (
+                    <Archive className="w-9 h-9 text-slate-300 mx-auto" />
+                  ) : (
+                    <Inbox className="w-9 h-9 text-slate-300 mx-auto" />
+                  )}
                   <p className="text-sm font-semibold text-slate-700">
-                    {filterMode === "unread"
+                    {filterMode === "archive"
+                      ? "В архиве пока пусто"
+                      : filterMode === "unread"
                       ? "Нет непрочитанных диалогов"
                       : selectedPartner
-                      ? `Нет диалогов с «${selectedPartner.name}»`
-                      : "Диалогов пока нет"}
+                      ? `Нет активных диалогов с «${selectedPartner.name}»`
+                      : "Активных диалогов пока нет"}
                   </p>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    {selectedPartner
+                    {filterMode === "archive"
+                      ? "Завершенные заказы и переписки с открепленными компаниями автоматически переносятся сюда."
+                      : selectedPartner && selectedPartner.isLinked !== false
                       ? "Нажмите «Общий чат» сверху, чтобы начать общение без привязки к конкретному заказу."
                       : "Напишите партнеру из карточки любого заказа, сделки Битрикс24 или откройте общий чат сверху."}
                   </p>
@@ -943,6 +1235,7 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                   const isSelected = thread.id === selectedThreadId;
                   const dealNum = thread.dealIds?.[0];
                   const isGen = Boolean(thread.isGeneral || String(thread.orderId || "").startsWith("general__"));
+                  const archInfo = getThreadArchiveInfo(thread);
 
                   return (
                     <button
@@ -972,7 +1265,7 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                           <span
                             className={cn(
                               "text-xs truncate",
-                              unread > 0 ? "font-bold text-slate-900" : "font-semibold text-slate-800"
+                              unread > 0 && !archInfo.isArchived ? "font-bold text-slate-900" : "font-semibold text-slate-800"
                             )}
                           >
                             {isGen ? `Общий чат · ${partner.partnerName}` : thread.orderName}
@@ -992,13 +1285,21 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                               <span className="text-slate-400 font-mono shrink-0">#{dealNum}</span>
                             </>
                           )}
+                          {archInfo.isArchived && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="text-slate-400 shrink-0">
+                                {archInfo.reason === "partner_unlinked" ? "Откреплена" : "Завершён"}
+                              </span>
+                            </>
+                          )}
                         </div>
 
                         <div className="flex items-center justify-between gap-2 mt-1">
                           <p
                             className={cn(
                               "text-xs truncate",
-                              unread > 0 ? "text-slate-800 font-medium" : "text-slate-500"
+                              unread > 0 && !archInfo.isArchived ? "text-slate-800 font-medium" : "text-slate-500"
                             )}
                           >
                             {thread.lastSenderCompanyId === companyId
@@ -1008,7 +1309,7 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                               : ""}
                             {thread.lastMessage}
                           </p>
-                          {unread > 0 && (
+                          {unread > 0 && !archInfo.isArchived && (
                             <span className="px-1.5 py-0.5 min-w-[20px] text-center rounded-md bg-blue-600 text-white text-[10px] font-bold shrink-0 tabular-nums">
                               {unread}
                             </span>
@@ -1101,6 +1402,24 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                         </div>
 
                         <div className="flex items-center gap-1.5 shrink-0">
+                          {getThreadArchiveInfo(activeThread).isArchived && activePartnerInfo.partnerId && (
+                            <button
+                              type="button"
+                              disabled={isDeletingHistory}
+                              onClick={() =>
+                                handleDeletePartnerHistory(
+                                  activePartnerInfo.partnerId,
+                                  activePartnerInfo.partnerName
+                                )
+                              }
+                              className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-red-600 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors cursor-pointer whitespace-nowrap disabled:opacity-50"
+                              title="Безвозвратно удалить всю переписку с этой компанией (общий чат и заказы)"
+                            >
+                              <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                              <span className="hidden sm:inline">Удалить переписку навсегда</span>
+                            </button>
+                          )}
+
                           <button
                             type="button"
                             onClick={() => setIsChatSearchOpen((prev) => !prev)}
@@ -1127,6 +1446,18 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                           )}
                         </div>
                       </div>
+
+                      {/* Archive Status Caption Bar */}
+                      {getThreadArchiveInfo(activeThread).isArchived && (
+                        <div className="px-4 sm:px-5 py-1.5 border-t border-slate-100 bg-slate-50 text-[11px] text-slate-500 flex items-center gap-1.5">
+                          <Archive className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                          <span>
+                            {getThreadArchiveInfo(activeThread).reason === "partner_unlinked"
+                              ? "Диалог в архиве: компания откреплена от сотрудничества."
+                              : "Диалог в архиве: заказ завершён или закрыт."}
+                          </span>
+                        </div>
+                      )}
 
                       {/* Partnership Statistics Bar for General Company Chat */}
                       {activeIsGeneral && activePartnerStats && (
@@ -1166,6 +1497,7 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                     {/* Shared Telegram-style Thread Pane */}
                     <B2BChatThreadPane
                       key={activeThread.id}
+                      threadId={activeThread.id}
                       orderId={activeThread.orderId || activeThread.id}
                       orderName={
                         activeIsGeneral
@@ -1187,6 +1519,8 @@ export const B2BMessengerView: React.FC<B2BMessengerViewProps> = ({
                       onCloseSearch={() => setIsChatSearchOpen(false)}
                       onRead={handleActiveThreadRead}
                       onMessageSent={handleMessageSent}
+                      focusMessageRequest={focusMessageRequest}
+                      onJumpToOrderMessage={handleJumpToOrderMessage}
                       showAlert={showAlert}
                     />
                   </>

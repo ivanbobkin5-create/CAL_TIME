@@ -18,6 +18,7 @@ export const Bitrix24Modal = ({
   onClose,
   showAlert,
   onDealUpdated,
+  onOpenBitrixSettings,
 }: {
   project: any;
   companyId: string;
@@ -25,6 +26,7 @@ export const Bitrix24Modal = ({
   onClose: () => void;
   showAlert: (title: string, message: string) => void;
   onDealUpdated?: (projectId: string, dealId: string | null) => void;
+  onOpenBitrixSettings?: () => void;
 }) => {
   const { modalRef, paddingTop } = useBitrixModalScroll(true);
   const activeDealId = useMemo(() => {
@@ -60,6 +62,31 @@ export const Bitrix24Modal = ({
   const [showReclamation, setShowReclamation] = useState(false);
   const [showNotification, setShowNotification] = useState(false);
   const [showB2BChat, setShowB2BChat] = useState(false);
+  const [showInstallHelper, setShowInstallHelper] = useState(false);
+  const [clientPortalInput, setClientPortalInput] = useState("");
+  const [copiedHandlerUrl, setCopiedHandlerUrl] = useState(false);
+
+  const appHandlerUrl =
+    typeof window !== "undefined" && window.location.origin
+      ? window.location.origin
+      : "https://mebel-plan.ru";
+
+  const normalizedClientPortalDomain = useMemo(() => {
+    const raw = clientPortalInput.trim().toLowerCase();
+    if (!raw) return "";
+    const noProto = raw.replace(/^https?:\/\//, "").split("/")[0].trim();
+    if (!noProto) return "";
+    if (!noProto.includes(".")) return `${noProto}.bitrix24.ru`;
+    return noProto;
+  }, [clientPortalInput]);
+
+  const isBitrixConfigured = useMemo(() => {
+    if (settings === null) return true;
+    const hasWebhook = Boolean(String(settings?.webhookUrl || "").trim());
+    const hasOAuth = Boolean(settings?.domain && settings?.accessToken);
+    const hasSdk = typeof window !== "undefined" && Boolean((window as any).BX24);
+    return hasWebhook || hasOAuth || hasSdk;
+  }, [settings]);
 
   useEffect(() => {
     if (activeDealId) {
@@ -76,9 +103,12 @@ export const Bitrix24Modal = ({
           const data = await response.json();
           setSettings(data.bitrix24 || {});
           setCompanyType(data.companyType || null);
+        } else {
+          setSettings({});
         }
       } catch (e) {
         console.error("Error fetching bitrix settings:", e);
+        setSettings({});
       }
     };
     fetchSettings();
@@ -872,262 +902,373 @@ export const Bitrix24Modal = ({
         </div>
 
         <div className="flex-1 overflow-y-auto pr-1 space-y-6 py-2">
-          {/* Real-time parameters to sync preview */}
-          <div className="bg-gray-50/50 rounded-2xl p-5 border border-gray-100 space-y-3">
-            <h4 className="text-[11px] font-black uppercase tracking-wider text-gray-400">
-              Передаваемые показатели спецификации
-            </h4>
-            <div className="grid grid-cols-2 gap-4 text-xs">
-              <div className="bg-white p-3 rounded-xl border border-gray-50">
-                <div className="text-gray-400 font-medium">Номер договора</div>
-                <div className="font-extrabold text-gray-900 mt-1">
-                  {project.contractNumber || project.data?.contractNumber || "—"}
-                </div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-gray-50">
-                <div className="text-gray-400 font-medium">Сумма договора</div>
-                <div className="font-extrabold text-emerald-600 mt-1">
-                  {(project.totalPrice || project.data?.totalSum || computedSummary.totalOverall || 0).toLocaleString()} ₽
-                </div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-gray-50">
-                <div className="text-gray-400 font-medium">Корпус (ЛДСП/ХДФ)</div>
-                <div className="font-bold text-gray-800 mt-1">
-                  {(computedSummary.totalMaterialsPrice || 0).toLocaleString()} ₽
-                </div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-gray-50">
-                <div className="text-gray-400 font-medium font-bold text-gray-800">Фурнитура</div>
-                <div className="font-bold text-gray-800 mt-1">
-                  {(computedSummary.totalHardwarePrice || 0).toLocaleString()} ₽
-                </div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-gray-50">
-                <div className="text-gray-400 font-medium">Плитные фасады</div>
-                <div className="font-bold text-gray-800 mt-1">
-                  {(computedSummary.totalFacadePrice || 0).toLocaleString()} ₽
-                </div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-gray-50">
-                <div className="text-gray-400 font-medium">Заказные фасады</div>
-                <div className="font-bold text-gray-800 mt-1">
-                  {(computedSummary.totalCustomFacadePrice || 0).toLocaleString()} ₽
-                </div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-gray-50">
-                <div className="text-gray-400 font-medium">Монтаж и сборка</div>
-                <div className="font-bold text-gray-800 mt-1">
-                  {(computedSummary.totalAssemblyPrice || 0).toLocaleString()} ₽
-                </div>
-              </div>
-              <div className="bg-white p-3 rounded-xl border border-gray-50">
-                <div className="text-gray-400 font-medium">Доставка</div>
-                <div className="font-bold text-gray-800 mt-1">
-                  {(computedSummary.totalDeliveryPrice || 0).toLocaleString()} ₽
-                </div>
-              </div>
+          {settings === null ? (
+            <div className="py-12 flex flex-col items-center justify-center text-gray-400 gap-2">
+              <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
+              <span className="text-xs font-semibold">Проверка подключения Битрикс24...</span>
             </div>
-            {associatedProjects.length > 1 && (
-              <div className="mt-2 text-[10px] text-orange-600 font-semibold bg-orange-50/50 p-2.5 rounded-xl border border-orange-100">
-                Для комплекта доставка разделена индивидуально по {associatedProjects.length} проектам и передается детализированным комментарием!
+          ) : !isBitrixConfigured ? (
+            <div className="space-y-4">
+              <div className="bg-amber-50/70 border border-amber-200 rounded-2xl p-5 text-left space-y-3">
+                <div className="flex items-start gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                    <Settings className="w-5 h-5" />
+                  </div>
+                  <div className="space-y-1">
+                    <h3 className="text-sm font-black text-gray-900">
+                      Битрикс24 ещё не подключён
+                    </h3>
+                    <p className="text-xs text-gray-600 leading-relaxed">
+                      Чтобы создавать сделки и прикреплять расчёты к CRM, укажите входящий вебхук Битрикс24 или установите приложение «Мебель План» на ваш портал.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      if (onOpenBitrixSettings) {
+                        onOpenBitrixSettings();
+                      } else if (typeof window !== "undefined") {
+                        try {
+                          localStorage.setItem("meb_settings_subtab", "bitrix24");
+                        } catch (_) {}
+                        window.dispatchEvent(new CustomEvent("meb_open_settings_bitrix24"));
+                      }
+                    }}
+                    className="flex-1 bg-blue-600 hover:bg-blue-700 text-white py-3 px-4 rounded-xl text-xs font-black transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <Settings className="w-4 h-4 shrink-0" />
+                    <span>Перейти к настройкам интеграции</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowInstallHelper((prev) => !prev)}
+                    className="flex-1 bg-white hover:bg-gray-50 text-gray-800 border border-gray-200 py-3 px-4 rounded-xl text-xs font-bold transition-colors flex items-center justify-center gap-2 cursor-pointer whitespace-nowrap"
+                  >
+                    <ExternalLink className="w-4 h-4 shrink-0 text-blue-600" />
+                    <span>Установить приложение в Битрикс24</span>
+                  </button>
+                </div>
               </div>
-            )}
-          </div>
 
-          <div className="flex gap-2 p-1 bg-gray-50 rounded-xl relative">
-            <button
-              onClick={() => setMode('link')}
-              disabled={!!activeDealId}
-              className={cn(
-                "flex-1 py-2.5 rounded-lg text-xs font-black transition-all",
-                mode === 'link' ? "bg-white text-gray-900 shadow-sm border border-gray-100/10" : "text-gray-500 hover:text-gray-800",
-                activeDealId && "opacity-50 cursor-not-allowed"
-              )}
-            >
-              Связать с существующей
-            </button>
-            <button
-              onClick={() => setMode('create')}
-              disabled={!!activeDealId}
-              className={cn(
-                "flex-1 py-2.5 rounded-lg text-xs font-black transition-all",
-                mode === 'create' ? "bg-white text-gray-900 shadow-sm border border-gray-100/10" : "text-gray-500 hover:text-gray-800",
-                activeDealId && "opacity-50 cursor-not-allowed"
-              )}
-            >
-              Создать новую сделку
-            </button>
-          </div>
-
-          <div>
-            {activeDealId ? (
-              <div className="bg-emerald-50/70 p-6 rounded-2xl border border-emerald-200/80 text-center space-y-4 shadow-xs">
-                <div className="flex items-center justify-center gap-2 text-emerald-800 font-black text-sm">
-                  <CheckCircle2 className="w-5 h-5 text-emerald-600" />
-                  <span>Проект автоматически связан со сделкой Bitrix24!</span>
-                </div>
-                <div className="text-xs text-emerald-700 font-bold">
-                  Идентификатор в CRM: <span className="font-mono bg-white px-2 py-0.5 rounded border border-emerald-200 text-slate-800">#{activeDealId}</span>
-                </div>
-
-                {/* Primary Action Button: Send Specification & Product Rows directly into this Deal */}
-                <button
-                  type="button"
-                  disabled={isUpdatingExisting}
-                  onClick={handleUpdateExistingDeal}
-                  className="w-full bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 hover:from-emerald-700 hover:to-teal-800 text-white py-3.5 px-4 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/25 cursor-pointer hover:scale-[1.01] active:scale-[0.99]"
-                >
-                  {isUpdatingExisting ? (
-                    <>
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                      <span>Отправка данных в сделку #{activeDealId}...</span>
-                    </>
-                  ) : (
-                    <>
-                      <Send className="w-4 h-4" />
-                      <span>Отправить спецификацию и товары в сделку #{activeDealId}</span>
-                    </>
-                  )}
-                </button>
-
-                {(() => {
-                  const bUrl = settings?.webhookUrl?.split('/rest/')[0];
-                  if (!bUrl) return null;
-                  return (
-                    <a 
-                      href={`${bUrl}/crm/deal/details/${activeDealId}/`} 
-                      target="_blank" 
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 text-blue-600 font-extrabold text-xs hover:underline bg-white px-4 py-2 rounded-xl shadow-xs border border-gray-100"
+              {showInstallHelper && (
+                <div className="bg-slate-50 border border-slate-200 rounded-2xl p-4 text-left space-y-3">
+                  <div className="text-xs font-black text-slate-900">
+                    Установка на ваш или клиентский портал Битрикс24
+                  </div>
+                  <p className="text-[11px] text-slate-600 leading-relaxed">
+                    У каждой компании в Битрикс24 свой адрес портала (<code className="bg-white px-1 py-0.5 rounded border border-slate-200">компания.bitrix24.ru</code>). Универсальная установка в 1 клик возможна только через публикацию в <b>Битрикс24.Маркет</b>, а для быстрого подключения вручную используйте адрес обработчика ниже:
+                  </p>
+                  <div className="bg-white p-2.5 rounded-xl border border-slate-200 flex items-center justify-between gap-2">
+                    <code className="text-[11px] font-mono text-blue-700 truncate select-all">
+                      {appHandlerUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        navigator.clipboard?.writeText(appHandlerUrl).catch(() => {});
+                        setCopiedHandlerUrl(true);
+                        setTimeout(() => setCopiedHandlerUrl(false), 2000);
+                      }}
+                      className="px-2.5 py-1 bg-blue-50 hover:bg-blue-100 text-blue-700 rounded-lg text-[11px] font-bold shrink-0 cursor-pointer"
                     >
-                      Открыть сделку в CRM <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  );
-                })()}
-
-                {/* Direct CRM Timeline & Notification Actions */}
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 text-left">
-                  <button
-                    type="button"
-                    onClick={() => setShowPhotoReport(true)}
-                    className="p-2.5 bg-white hover:bg-blue-50/80 border border-blue-200/80 rounded-xl text-blue-800 transition-all flex flex-col items-center justify-center gap-1 text-center shadow-2xs group cursor-pointer"
-                    title="Сдать фотоотчет монтажа в таймлайн сделки Битрикс24"
-                  >
-                    <div className="w-7 h-7 rounded-lg bg-blue-100 text-blue-600 flex items-center justify-center group-hover:scale-110 transition-transform">
-                      <Camera className="w-3.5 h-3.5" />
+                      {copiedHandlerUrl ? "Скопировано" : "Копировать URL"}
+                    </button>
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-[10px] font-black uppercase tracking-wider text-slate-500">
+                      Открыть установку на портале Битрикс24
+                    </label>
+                    <div className="flex gap-2">
+                      <input
+                        type="text"
+                        placeholder="например: mycompany.bitrix24.ru"
+                        value={clientPortalInput}
+                        onChange={(e) => setClientPortalInput(e.target.value)}
+                        className="flex-1 px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs outline-none focus:ring-2 focus:ring-blue-500"
+                      />
+                      {normalizedClientPortalDomain && (
+                        <a
+                          href={`https://${normalizedClientPortalDomain}/devops/section/standard/`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold inline-flex items-center gap-1.5 shrink-0"
+                        >
+                          <span>Открыть</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      )}
                     </div>
-                    <span className="font-bold text-[10px] leading-tight">Фотоотчет</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowReclamation(true)}
-                    className="p-2.5 bg-white hover:bg-rose-50/80 border border-rose-200/80 rounded-xl text-rose-800 transition-all flex flex-col items-center justify-center gap-1 text-center shadow-2xs group cursor-pointer"
-                    title="Зафиксировать рекламацию и создать задачу в Битрикс24"
-                  >
-                    <div className="w-7 h-7 rounded-lg bg-rose-100 text-rose-600 flex items-center justify-center group-hover:scale-110 transition-transform">
-                      <AlertOctagon className="w-3.5 h-3.5" />
-                    </div>
-                    <span className="font-bold text-[10px] leading-tight">Рекламация</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowB2BChat(true)}
-                    className="p-2.5 bg-white hover:bg-emerald-50/80 border border-emerald-200/80 rounded-xl text-emerald-800 transition-all flex flex-col items-center justify-center gap-1 text-center shadow-2xs group cursor-pointer"
-                    title="Сквозной B2B-чат между Салоном и Фабрикой"
-                  >
-                    <div className="w-7 h-7 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center group-hover:scale-110 transition-transform">
-                      <MessageSquare className="w-3.5 h-3.5" />
-                    </div>
-                    <span className="font-bold text-[10px] leading-tight">B2B-Чат</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setShowNotification(true)}
-                    className="p-2.5 bg-white hover:bg-indigo-50/80 border border-indigo-200/80 rounded-xl text-indigo-800 transition-all flex flex-col items-center justify-center gap-1 text-center shadow-2xs group cursor-pointer"
-                    title="Отправить мгновенное уведомление в колокольчик (im.notify)"
-                  >
-                    <div className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-600 flex items-center justify-center group-hover:scale-110 transition-transform">
-                      <Bell className="w-3.5 h-3.5" />
-                    </div>
-                    <span className="font-bold text-[10px] leading-tight">Оповестить</span>
-                  </button>
+                    <p className="text-[10px] text-slate-500 leading-relaxed">
+                      На открывшейся странице выберите <b>Другое → Локальное приложение</b> (или <b>Входящий вебхук</b>), вставьте URL <code className="bg-white px-1 rounded">{appHandlerUrl}</code> и выдайте права <code className="bg-white px-1 rounded">crm</code> и <code className="bg-white px-1 rounded">user</code>.
+                    </p>
+                  </div>
                 </div>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Real-time parameters to sync preview */}
+              <div className="bg-gray-50/50 rounded-2xl p-5 border border-gray-100 space-y-3">
+                <h4 className="text-[11px] font-black uppercase tracking-wider text-gray-400">
+                  Передаваемые показатели спецификации
+                </h4>
+                <div className="grid grid-cols-2 gap-4 text-xs">
+                  <div className="bg-white p-3 rounded-xl border border-gray-50">
+                    <div className="text-gray-400 font-medium">Номер договора</div>
+                    <div className="font-extrabold text-gray-900 mt-1">
+                      {project.contractNumber || project.data?.contractNumber || "—"}
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 rounded-xl border border-gray-50">
+                    <div className="text-gray-400 font-medium">Сумма договора</div>
+                    <div className="font-extrabold text-emerald-600 mt-1 tabular-nums">
+                      {(project.totalPrice || project.data?.totalSum || computedSummary.totalOverall || 0).toLocaleString()} ₽
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 rounded-xl border border-gray-50">
+                    <div className="text-gray-400 font-medium">Корпус (ЛДСП/ХДФ)</div>
+                    <div className="font-bold text-gray-800 mt-1 tabular-nums">
+                      {(computedSummary.totalMaterialsPrice || 0).toLocaleString()} ₽
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 rounded-xl border border-gray-50">
+                    <div className="text-gray-400 font-medium font-bold text-gray-800">Фурнитура</div>
+                    <div className="font-bold text-gray-800 mt-1 tabular-nums">
+                      {(computedSummary.totalHardwarePrice || 0).toLocaleString()} ₽
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 rounded-xl border border-gray-50">
+                    <div className="text-gray-400 font-medium">Плитные фасады</div>
+                    <div className="font-bold text-gray-800 mt-1 tabular-nums">
+                      {(computedSummary.totalFacadePrice || 0).toLocaleString()} ₽
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 rounded-xl border border-gray-50">
+                    <div className="text-gray-400 font-medium">Заказные фасады</div>
+                    <div className="font-bold text-gray-800 mt-1 tabular-nums">
+                      {(computedSummary.totalCustomFacadePrice || 0).toLocaleString()} ₽
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 rounded-xl border border-gray-50">
+                    <div className="text-gray-400 font-medium">Монтаж и сборка</div>
+                    <div className="font-bold text-gray-800 mt-1 tabular-nums">
+                      {(computedSummary.totalAssemblyPrice || 0).toLocaleString()} ₽
+                    </div>
+                  </div>
+                  <div className="bg-white p-3 rounded-xl border border-gray-50">
+                    <div className="text-gray-400 font-medium">Доставка</div>
+                    <div className="font-bold text-gray-800 mt-1 tabular-nums">
+                      {(computedSummary.totalDeliveryPrice || 0).toLocaleString()} ₽
+                    </div>
+                  </div>
+                </div>
+                {associatedProjects.length > 1 && (
+                  <div className="mt-2 text-[10px] text-orange-600 font-semibold bg-orange-50/50 p-2.5 rounded-xl border border-orange-100">
+                    Для комплекта доставка разделена индивидуально по {associatedProjects.length} проектам и передается детализированным комментарием!
+                  </div>
+                )}
+              </div>
 
-                <div className="pt-2 border-t border-emerald-200/60 flex items-center justify-between">
-                  <span className="text-[10px] text-emerald-700 font-medium">Сделка привязана автоматически</span>
-                  <button
-                    onClick={async () => {
-                      try {
-                        const collectionName = project.isSet ? "sets" : "projects";
-                        await fetch(`/api/db/doc/companies/${companyId}/${collectionName}/${project.id}`, {
-                          method: "PATCH",
-                          headers: { "Content-Type": "application/json" },
-                          body: JSON.stringify({
-                            data: {
-                              bitrix24DealId: null,
-                              b24DealId: null,
-                              dealId: null,
-                              ...(project.data ? {
+              <div className="flex gap-2 p-1 bg-gray-50 rounded-xl relative">
+                <button
+                  onClick={() => setMode('link')}
+                  disabled={!!activeDealId}
+                  className={cn(
+                    "flex-1 py-2.5 rounded-lg text-xs font-black transition-all",
+                    mode === 'link' ? "bg-white text-gray-900 shadow-sm border border-gray-100/10" : "text-gray-500 hover:text-gray-800",
+                    activeDealId && "opacity-50 cursor-not-allowed"
+                  )}
+                >
+                  Связать с существующей
+                </button>
+                <button
+                  onClick={() => setMode('create')}
+                  disabled={!!activeDealId}
+                  className={cn(
+                    "flex-1 py-2.5 rounded-lg text-xs font-black transition-all",
+                    mode === 'create' ? "bg-white text-gray-900 shadow-sm border border-gray-100/10" : "text-gray-500 hover:text-gray-800",
+                    activeDealId && "opacity-50 cursor-not-allowed"
+                  )}
+                >
+                  Создать новую сделку
+                </button>
+              </div>
+
+              <div>
+                {activeDealId ? (
+                  <div className="bg-emerald-50/70 p-6 rounded-2xl border border-emerald-200/80 text-center space-y-4 shadow-xs">
+                    <div className="flex items-center justify-center gap-2 text-emerald-800 font-black text-sm">
+                      <CheckCircle2 className="w-5 h-5 text-emerald-600" />
+                      <span>Проект автоматически связан со сделкой Bitrix24!</span>
+                    </div>
+                    <div className="text-xs text-emerald-700 font-bold">
+                      Идентификатор в CRM: <span className="font-mono bg-white px-2 py-0.5 rounded border border-emerald-200 text-slate-800">#{activeDealId}</span>
+                    </div>
+
+                    {/* Primary Action Button: Send Specification & Product Rows directly into this Deal */}
+                    <button
+                      type="button"
+                      disabled={isUpdatingExisting}
+                      onClick={handleUpdateExistingDeal}
+                      className="w-full bg-gradient-to-r from-emerald-600 via-teal-600 to-emerald-700 hover:from-emerald-700 hover:to-teal-800 text-white py-3.5 px-4 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/25 cursor-pointer hover:scale-[1.01] active:scale-[0.99]"
+                    >
+                      {isUpdatingExisting ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>Отправка данных в сделку #{activeDealId}...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Send className="w-4 h-4" />
+                          <span>Отправить спецификацию и товары в сделку #{activeDealId}</span>
+                        </>
+                      )}
+                    </button>
+
+                    {(() => {
+                      const bUrl = settings?.webhookUrl?.split('/rest/')[0];
+                      if (!bUrl) return null;
+                      return (
+                        <a 
+                          href={`${bUrl}/crm/deal/details/${activeDealId}/`} 
+                          target="_blank" 
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-blue-600 font-extrabold text-xs hover:underline bg-white px-4 py-2 rounded-xl shadow-xs border border-gray-100"
+                        >
+                          Открыть сделку в CRM <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                      );
+                    })()}
+
+                    {/* Direct CRM Timeline & Notification Actions */}
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 text-left">
+                      <button
+                        type="button"
+                        onClick={() => setShowPhotoReport(true)}
+                        className="p-2.5 bg-white hover:bg-blue-50/80 border border-blue-200/80 rounded-xl text-blue-800 transition-all flex flex-col items-center justify-center gap-1 text-center shadow-2xs group cursor-pointer"
+                        title="Сдать фотоотчет монтажа в таймлайн сделки Битрикс24"
+                      >
+                        <div className="w-7 h-7 rounded-lg bg-blue-100 text-blue-600 flex items-center justify-center group-hover:scale-110 transition-transform">
+                          <Camera className="w-3.5 h-3.5" />
+                        </div>
+                        <span className="font-bold text-[10px] leading-tight">Фотоотчет</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowReclamation(true)}
+                        className="p-2.5 bg-white hover:bg-rose-50/80 border border-rose-200/80 rounded-xl text-rose-800 transition-all flex flex-col items-center justify-center gap-1 text-center shadow-2xs group cursor-pointer"
+                        title="Зафиксировать рекламацию и создать задачу в Битрикс24"
+                      >
+                        <div className="w-7 h-7 rounded-lg bg-rose-100 text-rose-600 flex items-center justify-center group-hover:scale-110 transition-transform">
+                          <AlertOctagon className="w-3.5 h-3.5" />
+                        </div>
+                        <span className="font-bold text-[10px] leading-tight">Рекламация</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowB2BChat(true)}
+                        className="p-2.5 bg-white hover:bg-emerald-50/80 border border-emerald-200/80 rounded-xl text-emerald-800 transition-all flex flex-col items-center justify-center gap-1 text-center shadow-2xs group cursor-pointer"
+                        title="Сквозной B2B-чат между Салоном и Фабрикой"
+                      >
+                        <div className="w-7 h-7 rounded-lg bg-emerald-100 text-emerald-600 flex items-center justify-center group-hover:scale-110 transition-transform">
+                          <MessageSquare className="w-3.5 h-3.5" />
+                        </div>
+                        <span className="font-bold text-[10px] leading-tight">B2B-Чат</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => setShowNotification(true)}
+                        className="p-2.5 bg-white hover:bg-indigo-50/80 border border-indigo-200/80 rounded-xl text-indigo-800 transition-all flex flex-col items-center justify-center gap-1 text-center shadow-2xs group cursor-pointer"
+                        title="Отправить мгновенное уведомление в колокольчик (im.notify)"
+                      >
+                        <div className="w-7 h-7 rounded-lg bg-indigo-100 text-indigo-600 flex items-center justify-center group-hover:scale-110 transition-transform">
+                          <Bell className="w-3.5 h-3.5" />
+                        </div>
+                        <span className="font-bold text-[10px] leading-tight">Оповестить</span>
+                      </button>
+                    </div>
+
+                    <div className="pt-2 border-t border-emerald-200/60 flex items-center justify-between">
+                      <span className="text-[10px] text-emerald-700 font-medium">Сделка привязана автоматически</span>
+                      <button
+                        onClick={async () => {
+                          try {
+                            const collectionName = project.isSet ? "sets" : "projects";
+                            await fetch(`/api/db/doc/companies/${companyId}/${collectionName}/${project.id}`, {
+                              method: "PATCH",
+                              headers: { "Content-Type": "application/json" },
+                              body: JSON.stringify({
                                 data: {
-                                  ...project.data,
                                   bitrix24DealId: null,
                                   b24DealId: null,
                                   dealId: null,
+                                  ...(project.data ? {
+                                    data: {
+                                      ...project.data,
+                                      bitrix24DealId: null,
+                                      b24DealId: null,
+                                      dealId: null,
+                                    }
+                                  } : {})
                                 }
-                              } : {})
-                            }
-                          })
-                        });
-                        onDealUpdated?.(project.id, null);
-                        showAlert('Успешно', 'Связь со сделкой удалена.');
-                        onClose();
-                      } catch (e) {
-                        showAlert('Ошибка', 'Не удалось удалить связь со сделкой.');
-                      }
-                    }}
-                    className="text-red-500 hover:text-red-700 text-[10px] font-black tracking-wider uppercase cursor-pointer"
+                              })
+                            });
+                            onDealUpdated?.(project.id, null);
+                            showAlert('Успешно', 'Связь со сделкой удалена.');
+                            onClose();
+                          } catch (e) {
+                            showAlert('Ошибка', 'Не удалось удалить связь со сделкой.');
+                          }
+                        }}
+                        className="text-red-500 hover:text-red-700 text-[10px] font-black tracking-wider uppercase cursor-pointer"
+                      >
+                        Отвязать сделку
+                      </button>
+                    </div>
+                  </div>
+                ) : mode === 'link' ? (
+                  <div className="space-y-4">
+                    <div>
+                      <label className="block text-[10px] font-black uppercase tracking-wider text-gray-400 mb-2">
+                        ID сделки или Ссылка
+                      </label>
+                      <input
+                        type="text"
+                        placeholder="Пример: 15478 или ссылка на страницу CRM"
+                        value={dealId}
+                        onChange={(e) => setDealId(e.target.value)}
+                        className="w-full px-4 py-3 bg-gray-50 border border-gray-100 focus:ring-2 focus:ring-blue-500 focus:bg-white rounded-xl outline-none font-bold text-xs transition-all"
+                      />
+                    </div>
+                    <button
+                      onClick={handleLinkDeal}
+                      disabled={isLoading || !dealId.trim()}
+                      className="w-full bg-blue-600 hover:bg-blue-700 text-white py-3.5 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-lg shadow-blue-500/10"
+                    >
+                      {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link className="w-4 h-4" />}
+                      Связать проект со сделкой
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    onClick={handleCreateNewDeal}
+                    disabled={isLoading}
+                    className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-4 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/10"
                   >
-                    Отвязать сделку
+                    {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                    Создать новую сделку Битрикс24
                   </button>
-                </div>
+                )}
               </div>
-            ) : mode === 'link' ? (
-              <div className="space-y-4">
-                <div>
-                  <label className="block text-[10px] font-black uppercase tracking-wider text-gray-400 mb-2">
-                    ID сделки или Ссылка
-                  </label>
-                  <input
-                    type="text"
-                    placeholder="Пример: 15478 или ссылка на страницу CRM"
-                    value={dealId}
-                    onChange={(e) => setDealId(e.target.value)}
-                    className="w-full px-4 py-3 bg-gray-50 border border-gray-100 focus:ring-2 focus:ring-blue-500 focus:bg-white rounded-xl outline-none font-bold text-xs transition-all"
-                  />
-                </div>
-                <button
-                  onClick={handleLinkDeal}
-                  disabled={isLoading || !dealId.trim()}
-                  className="w-full bg-blue-600 hover:bg-blue-700 text-white py-3.5 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-lg shadow-blue-500/10"
-                >
-                  {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link className="w-4 h-4" />}
-                  Связать проект со сделкой
-                </button>
-              </div>
-            ) : (
-              <button
-                onClick={handleCreateNewDeal}
-                disabled={isLoading}
-                className="w-full bg-emerald-600 hover:bg-emerald-700 text-white py-4 rounded-xl text-xs font-black transition-all flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/10"
-              >
-                {isLoading ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-                Создать новую сделку Битрикс24
-              </button>
-            )}
-          </div>
+            </>
+          )}
         </div>
 
         {showPhotoReport && (

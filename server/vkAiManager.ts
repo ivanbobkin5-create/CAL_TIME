@@ -1,7 +1,9 @@
 import type express from "express";
 import crypto from "crypto";
+import fs from "fs";
 import jwt from "jsonwebtoken";
 import nodemailer from "nodemailer";
+import { jsPDF } from "jspdf";
 import {
   extractPublicPricelists,
   calculateFurnitureWithTiers,
@@ -13,6 +15,9 @@ import {
   type CompanyPricingContext,
   type ParametricFurnitureRequest,
   type FurnitureThreeTierEstimateResult,
+  type VkBotCalcTemplateConfig,
+  type ContractSumIncludesConfig,
+  type BotTierTemplateConfig,
 } from "../shared/calculatorCore";
 
 export interface VkAiManagerDeps {
@@ -32,6 +37,7 @@ export interface VkAiManagerDeps {
     appId: string;
     callMethod: (method: string, bodyObj?: any) => Promise<{ ok: boolean; result?: any; error?: any }>;
   }>;
+  invalidateCache?: (docPath: string) => void;
 }
 
 interface VkIntegrationRecord {
@@ -121,8 +127,31 @@ interface DebounceBucket {
 
 const DAILY_REPLY_LIMIT_PER_PEER = 20;
 const DEBOUNCE_WINDOW_MS = 6000;
-const LOW_BALANCE_THRESHOLD_RUB = 50;
+const LOW_BALANCE_THRESHOLD_RUB = 30;
+const DEFAULT_WELCOME_BONUS_RUB = 100;
 let followUpSchedulerStarted = false;
+let delayedEstimateWorkerStarted = false;
+let cachedDejaVuRegularB64: string | null = null;
+let cachedDejaVuBoldB64: string | null = null;
+
+function getDejaVuFontsBase64(): { regular: string | null; bold: string | null } {
+  try {
+    if (cachedDejaVuRegularB64 === null) {
+      const regPath = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";
+      cachedDejaVuRegularB64 = fs.existsSync(regPath) ? fs.readFileSync(regPath).toString("base64") : "";
+    }
+    if (cachedDejaVuBoldB64 === null) {
+      const boldPath = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
+      cachedDejaVuBoldB64 = fs.existsSync(boldPath) ? fs.readFileSync(boldPath).toString("base64") : "";
+    }
+  } catch {
+    return { regular: null, bold: null };
+  }
+  return {
+    regular: cachedDejaVuRegularB64 || null,
+    bold: cachedDejaVuBoldB64 || null,
+  };
+}
 
 // ---------------------------------------------------------------------------
 // SECURITY, TIME & VK API HELPERS
@@ -327,6 +356,290 @@ function formatLeadTempRu(temp?: string | null): string {
   return temp ? String(temp) : "Не указана";
 }
 
+async function uploadVkDocumentAttachment(
+  accessToken: string,
+  peerId: string,
+  fileBuffer: Buffer,
+  fileName: string,
+): Promise<string | null> {
+  try {
+    const srvRes = await callVkApi("docs.getMessagesUploadServer", accessToken, {
+      type: "doc",
+      peer_id: peerId,
+    });
+    const uploadUrl = String(srvRes.response?.upload_url || "").trim();
+    if (!srvRes.ok || !uploadUrl) return null;
+
+    const form = new FormData();
+    form.append("file", new Blob([new Uint8Array(fileBuffer)], { type: "application/pdf" }), fileName);
+
+    const upResp = await fetch(uploadUrl, {
+      method: "POST",
+      body: form,
+      signal: AbortSignal.timeout(20000),
+    });
+    const upJson: any = await upResp.json().catch(() => ({}));
+    if (!upResp.ok || !upJson?.file) return null;
+
+    const saveRes = await callVkApi("docs.save", accessToken, {
+      file: String(upJson.file),
+      title: fileName.slice(0, 100),
+    });
+    const savedDoc = saveRes.response?.doc || (Array.isArray(saveRes.response) ? saveRes.response[0] : null);
+    if (!saveRes.ok || !savedDoc?.owner_id || !savedDoc?.id) return null;
+    return `doc${savedDoc.owner_id}_${savedDoc.id}`;
+  } catch (err: any) {
+    console.warn("[VK-BOT] uploadVkDocumentAttachment failed:", err?.message || err);
+    return null;
+  }
+}
+
+export function generateKpPdfBuffer(params: {
+  companyName: string;
+  generalDoc: any;
+  compData: any;
+  clientName?: string;
+  estimate: FurnitureThreeTierEstimateResult;
+  primaryVariantDoc?: any;
+}): Buffer {
+  const { companyName, generalDoc, compData, clientName, estimate, primaryVariantDoc } = params;
+  const specCfg = generalDoc?.specificationConfig || {};
+  const compInfo = generalDoc?.companyInfo || {};
+  const fonts = getDejaVuFontsBase64();
+
+  const doc = new jsPDF({ orientation: "portrait", unit: "mm", format: "a4" });
+  let fontName = "helvetica";
+  if (fonts.regular) {
+    doc.addFileToVFS("DejaVuSans.ttf", fonts.regular);
+    doc.addFont("DejaVuSans.ttf", "DejaVuSans", "normal");
+    if (fonts.bold) {
+      doc.addFileToVFS("DejaVuSans-Bold.ttf", fonts.bold);
+      doc.addFont("DejaVuSans-Bold.ttf", "DejaVuSans", "bold");
+    } else {
+      doc.addFont("DejaVuSans.ttf", "DejaVuSans", "bold");
+    }
+    fontName = "DejaVuSans";
+  }
+
+  const pageW = 210;
+  const marginX = 14;
+  const contentW = pageW - marginX * 2;
+  let y = 14;
+
+  const ensureSpace = (neededMm: number) => {
+    if (y + neededMm > 278) {
+      doc.addPage();
+      y = 16;
+    }
+  };
+
+  // Header banner
+  doc.setFillColor(30, 41, 59);
+  doc.rect(0, 0, pageW, 28, "F");
+  doc.setTextColor(255, 255, 255);
+  doc.setFont(fontName, "bold");
+  doc.setFontSize(14);
+  doc.text(String(companyName || compData?.name || "Мебельная компания"), marginX, 11);
+
+  doc.setFont(fontName, "normal");
+  doc.setFontSize(8.5);
+  const contacts: string[] = [];
+  if (specCfg.companyPhone || compInfo.phone) contacts.push(`Тел.: ${specCfg.companyPhone || compInfo.phone}`);
+  if (compInfo.email) contacts.push(compInfo.email);
+  if (specCfg.telegramLink) contacts.push(`TG: ${specCfg.telegramLink}`);
+  if (specCfg.maxLink) contacts.push(`MAX: ${specCfg.maxLink}`);
+  if (contacts.length > 0) {
+    const wrappedContacts = doc.splitTextToSize(contacts.join("  |  "), contentW);
+    doc.text(wrappedContacts.slice(0, 2), marginX, 18.5);
+  }
+
+  y = 36;
+  doc.setTextColor(15, 23, 42);
+  doc.setFont(fontName, "bold");
+  doc.setFontSize(13);
+  const titleText = String(specCfg.proposalTitle || "КОММЕРЧЕСКОЕ ПРЕДЛОЖЕНИЕ").toUpperCase();
+  doc.text(titleText, marginX, y);
+  y += 6;
+
+  doc.setFont(fontName, "normal");
+  doc.setFontSize(9.5);
+  doc.setTextColor(71, 85, 105);
+  const dateStr = new Date().toLocaleDateString("ru-RU");
+  const metaLine = [
+    `Дата: ${dateStr}`,
+    clientName ? `Клиент: ${clientName}` : "",
+    `Изделие: ${estimate.furnitureLabel}`,
+  ]
+    .filter(Boolean)
+    .join("   •   ");
+  doc.text(metaLine, marginX, y);
+  y += 5;
+  doc.text(`Габариты: ${estimate.dimensionsSummary}`, marginX, y);
+  y += 6;
+
+  if (specCfg.proposalIntroText && String(specCfg.proposalIntroText).trim()) {
+    doc.setFontSize(9);
+    doc.setTextColor(51, 65, 85);
+    const introLines = doc.splitTextToSize(String(specCfg.proposalIntroText).trim(), contentW);
+    ensureSpace(introLines.length * 4.5 + 4);
+    doc.text(introLines, marginX, y);
+    y += introLines.length * 4.3 + 4;
+  }
+
+  // 3-Tier comparison table
+  ensureSpace(45);
+  doc.setFont(fontName, "bold");
+  doc.setFontSize(10.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text("Варианты комплектаций и ориентировочная стоимость:", marginX, y);
+  y += 5;
+
+  // Table header
+  doc.setFillColor(241, 245, 249);
+  doc.rect(marginX, y, contentW, 7.5, "F");
+  doc.setFontSize(8.5);
+  doc.text("Комплектация", marginX + 2, y + 5);
+  doc.text("Фасады и фурнитура", marginX + 45, y + 5);
+  doc.text("Стоимость", pageW - marginX - 2, y + 5, { align: "right" });
+  y += 8.5;
+
+  for (const tier of estimate.tiers || []) {
+    const descParts = [tier.facadeLabel, tier.hardwareLabel, tier.countertopLabel || ""].filter(Boolean).join(" • ");
+    const descLines = doc.splitTextToSize(descParts, 96);
+    const rowH = Math.max(9, descLines.length * 4.2 + 4);
+    ensureSpace(rowH + 2);
+
+    doc.setDrawColor(226, 232, 240);
+    doc.rect(marginX, y - 1, contentW, rowH);
+
+    doc.setFont(fontName, "bold");
+    doc.setFontSize(9);
+    doc.setTextColor(15, 23, 42);
+    doc.text(tier.tierName, marginX + 2, y + 4);
+
+    doc.setFont(fontName, "normal");
+    doc.setFontSize(8.2);
+    doc.setTextColor(51, 65, 85);
+    doc.text(descLines, marginX + 45, y + 4);
+
+    doc.setFont(fontName, "bold");
+    doc.setFontSize(9.5);
+    doc.setTextColor(15, 23, 42);
+    doc.text(`${Number(tier.totalClientPriceRub || 0).toLocaleString("ru-RU")} ₽`, pageW - marginX - 2, y + 4.5, {
+      align: "right",
+    });
+    y += rowH + 1.5;
+  }
+
+  y += 3;
+
+  // What is included in contract price
+  const csi = estimate.contractSumIncludes || specCfg.contractSumIncludes || {};
+  const includedParts: string[] = ["материалы", "фурнитура", "изготовление"];
+  if (csi.delivery === true) includedParts.push("доставка");
+  if (csi.assembly !== false) includedParts.push("сборка и монтаж");
+  const extraNotes: string[] = [];
+  if (csi.delivery !== true && Number(estimate.separateDeliveryCostRub) > 0) {
+    extraNotes.push(`доставка ориентировочно от ${estimate.separateDeliveryCostRub!.toLocaleString("ru-RU")} ₽`);
+  }
+  if (csi.assembly === false && Number(estimate.separateAssemblyCostRub) > 0) {
+    extraNotes.push(`сборка/монтаж отдельно ~${estimate.separateAssemblyCostRub!.toLocaleString("ru-RU")} ₽`);
+  }
+  ensureSpace(14);
+  doc.setFillColor(248, 250, 252);
+  doc.rect(marginX, y, contentW, extraNotes.length > 0 ? 12 : 8, "F");
+  doc.setFont(fontName, "normal");
+  doc.setFontSize(8.3);
+  doc.setTextColor(30, 41, 59);
+  doc.text(`В стоимость расчёта включены: ${includedParts.join(", ")}.`, marginX + 3, y + 5);
+  if (extraNotes.length > 0) {
+    doc.text(`Дополнительные услуги (не входят в сумму): ${extraNotes.join("; ")}.`, marginX + 3, y + 9.8);
+    y += 15;
+  } else {
+    y += 11;
+  }
+
+  // Materials & Hardware specification from primary variant
+  const projData = primaryVariantDoc?.data || {};
+  const showHardwarePrices = specCfg.showHardwarePrices !== false;
+  const selDecor = projData.selectedDecor || {};
+  const edgeDec = projData.edgeDecor || {};
+  const edgeTh = projData.edgeThickness || {};
+  const addedProducts: any[] = Array.isArray(projData.addedProducts) ? projData.addedProducts : [];
+
+  ensureSpace(24);
+  doc.setFont(fontName, "bold");
+  doc.setFontSize(10.5);
+  doc.setTextColor(15, 23, 42);
+  doc.text("Спецификация материалов и фурнитуры (вариант Оптима):", marginX, y);
+  y += 5.5;
+
+  doc.setFont(fontName, "normal");
+  doc.setFontSize(8.5);
+  doc.setTextColor(51, 65, 85);
+  for (const [key, val] of Object.entries(selDecor)) {
+    const typeLabel = key.split("|")[0] || "Материал";
+    const edgeInfo = edgeDec[key] ? `  |  Кромка: ${edgeDec[key]} (${edgeTh[key] || "0.4"} мм)` : "";
+    const lineText = `• ${typeLabel}: ${val}${edgeInfo}`;
+    const wrapped = doc.splitTextToSize(lineText, contentW);
+    ensureSpace(wrapped.length * 4.2 + 1);
+    doc.text(wrapped, marginX + 1, y);
+    y += wrapped.length * 4.2 + 1;
+  }
+
+  if (addedProducts.length > 0) {
+    y += 3;
+    ensureSpace(14);
+    doc.setFillColor(241, 245, 249);
+    doc.rect(marginX, y, contentW, 6.5, "F");
+    doc.setFont(fontName, "bold");
+    doc.setFontSize(8.3);
+    doc.setTextColor(15, 23, 42);
+    doc.text("Комплектующие и фурнитура", marginX + 2, y + 4.5);
+    doc.text("Кол-во", pageW - marginX - (showHardwarePrices ? 34 : 4), y + 4.5, { align: "right" });
+    if (showHardwarePrices) {
+      doc.text("Цена/ед.", pageW - marginX - 2, y + 4.5, { align: "right" });
+    }
+    y += 7.5;
+
+    for (const item of addedProducts.slice(0, 22)) {
+      const nameStr = String(item.name || "Комплектующее");
+      const qtyStr = `${Number(item.qty || item.quantity || 1)} ${item.unit || "шт."}`;
+      const priceVal = Number(item.price || 0);
+      const wrappedName = doc.splitTextToSize(nameStr, showHardwarePrices ? contentW - 58 : contentW - 30);
+      const rH = Math.max(5.5, wrappedName.length * 4 + 1.5);
+      ensureSpace(rH + 1);
+      doc.setFont(fontName, "normal");
+      doc.setFontSize(8.2);
+      doc.setTextColor(30, 41, 59);
+      doc.text(wrappedName, marginX + 2, y + 3.5);
+      doc.text(qtyStr, pageW - marginX - (showHardwarePrices ? 34 : 4), y + 3.5, { align: "right" });
+      if (showHardwarePrices) {
+        doc.text(priceVal > 0 ? `${priceVal.toLocaleString("ru-RU")} ₽` : "по каталогу", pageW - marginX - 2, y + 3.5, {
+          align: "right",
+        });
+      }
+      doc.setDrawColor(241, 245, 249);
+      doc.line(marginX, y + rH, pageW - marginX, y + rH);
+      y += rH + 0.5;
+    }
+  }
+
+  y += 5;
+  ensureSpace(14);
+  doc.setFont(fontName, "normal");
+  doc.setFontSize(8);
+  doc.setTextColor(100, 116, 139);
+  doc.text(
+    "Расчет является предварительным. Точная смета и 3D-проект фиксируются после бесплатного замера помещения.",
+    marginX,
+    y,
+  );
+
+  const arrBuf = doc.output("arraybuffer");
+  return Buffer.from(arrBuf);
+}
+
 // ---------------------------------------------------------------------------
 // MAIN REGISTRATION FUNCTION
 // ---------------------------------------------------------------------------
@@ -340,6 +653,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     jwtSecret,
     superAdminEmails,
     resolveBitrixPortalTransport,
+    invalidateCache,
   } = deps;
 
   // In-memory dedupe set + 6-second debounce buffers per (companyId:peerId)
@@ -382,6 +696,11 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
   async function writeDocJson(docPath: string, collection: string, docId: string, obj: any): Promise<void> {
     const str = JSON.stringify(obj);
     localStore.setDoc(docPath, collection, docId, str, false, !isPostgresAvailable());
+    if (typeof invalidateCache === "function") {
+      try {
+        invalidateCache(docPath);
+      } catch (_) {}
+    }
     if (isPostgresAvailable()) {
       try {
         await dbQueryWithRetry(() =>
@@ -393,6 +712,12 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         );
       } catch (e: any) {
         console.warn(`[VK-BOT] writeDocJson PG fallback for ${docPath}:`, e?.message || e);
+        localStore.setDoc(docPath, collection, docId, str, false, true);
+        if (typeof invalidateCache === "function") {
+          try {
+            invalidateCache(docPath);
+          } catch (_) {}
+        }
       }
     }
   }
@@ -505,7 +830,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     const resolved: SystemAiTariffSettings = {
       aiTariffInputRubPer1k: dbInput !== null ? dbInput : envDefaults.inputRubPer1k,
       aiTariffOutputRubPer1k: dbOutput !== null ? dbOutput : envDefaults.outputRubPer1k,
-      welcomeAiBonusRub: dbBonus !== null ? dbBonus : 0,
+      welcomeAiBonusRub: dbBonus !== null ? dbBonus : DEFAULT_WELCOME_BONUS_RUB,
       source: dbInput !== null || dbOutput !== null ? "database" : "env",
       updatedAt,
       updatedBy,
@@ -935,6 +1260,8 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
 
   // --- Bot-Sent Message Registry (for message_reply human/robot takeover detection) ---
   const recentBotSentMessageIds = new Set<string>();
+  // Track random_id generated BEFORE calling VK API so late/out-of-order `message_reply` callbacks never self-pause
+  const recentBotSentRandomIds = new Set<string>();
   // Pre-send lock (`${groupId}_${peerId}` -> timestamp ms) to avoid race condition where VK fires
   // `message_reply` before `messages.send` returns and records the message ID.
   const botSendingTimestamps = new Map<string, number>();
@@ -1004,13 +1331,15 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     peerId: string;
     text: string;
     useUserId?: boolean;
+    attachments?: string[];
   }): Promise<{ ok: boolean; messageIds: string[]; errorCode?: number; error?: string }> {
-    const { companyId, vkGroupId, accessToken, peerId, text, useUserId } = params;
+    const { companyId, vkGroupId, accessToken, peerId, text, useUserId, attachments } = params;
     const chunks = splitLongVkMessage(text);
     const messageIds: string[] = [];
 
     const lockKey = `${vkGroupId}_${peerId}`;
-    for (const chunk of chunks) {
+    for (let cIdx = 0; cIdx < chunks.length; cIdx++) {
+      const chunk = chunks[cIdx];
       const randomId = crypto.randomInt(1, 2147483647);
       const payload: Record<string, string | number> = {
         random_id: randomId,
@@ -1021,8 +1350,17 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       } else {
         payload.peer_id = String(peerId);
       }
+      if (cIdx === chunks.length - 1 && Array.isArray(attachments) && attachments.length > 0) {
+        payload.attachment = attachments.join(",");
+      }
 
-      // Set 10-second pre-send lock BEFORE calling VK API so fast `message_reply` callbacks never self-pause the bot
+      // Pre-register random_id & 20-second lock BEFORE calling VK API so fast/late `message_reply` callbacks never self-pause
+      const randomIdKey = `${vkGroupId}:${randomId}`;
+      recentBotSentRandomIds.add(randomIdKey);
+      if (recentBotSentRandomIds.size > 5000) {
+        const first = recentBotSentRandomIds.values().next().value;
+        if (first) recentBotSentRandomIds.delete(first);
+      }
       botSendingTimestamps.set(lockKey, Date.now());
       if (botSendingTimestamps.size > 2000) {
         const cutoff = Date.now() - 60_000;
@@ -1036,19 +1374,121 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         return { ok: false, messageIds, errorCode: res.errorCode, error: res.error };
       }
       botSendingTimestamps.set(lockKey, Date.now());
-      const msgId = String(res.response ?? "");
+      const rawResp = res.response;
+      const msgId = String(
+        typeof rawResp === "object" && rawResp !== null
+          ? (Array.isArray(rawResp) ? rawResp[0]?.message_id : rawResp.message_id) ?? ""
+          : rawResp ?? "",
+      ).trim();
       if (msgId && msgId !== "0") {
         messageIds.push(msgId);
         await recordBotSentMessage(companyId, vkGroupId, String(peerId), msgId);
       }
+      // Also persist randomId in localStore so even server restarts don't cause false pause on delayed retries
+      localStore.setDoc(
+        `${LOCAL_SENT_COL}/${vkGroupId}/rand_${randomId}`,
+        `${LOCAL_SENT_COL}/${vkGroupId}`,
+        `rand_${randomId}`,
+        JSON.stringify({ companyId, vkGroupId, vkPeerId: String(peerId), randomId: String(randomId), createdAt: new Date().toISOString() }),
+        false,
+        false,
+      );
     }
     return { ok: true, messageIds };
   }
 
-  // --- Low / Zero Balance Email Notification to Company Owner ---
+  interface VkBotAlertSettings {
+    lowBalanceThresholdRub: number;
+    notifyChannel: "app" | "email" | "both";
+    hasToppedUp: boolean;
+    updatedAt?: string;
+  }
+
+  async function getVkAlertSettings(
+    companyId: string,
+    existingIntegration?: VkIntegrationRecord | null,
+  ): Promise<VkBotAlertSettings> {
+    const raw = await readDocJson(`companies/${companyId}/settings/vk_bot_alerts`);
+    let hasToppedUp = Boolean(raw?.hasToppedUp);
+    if (!hasToppedUp) {
+      const topups = await readCollectionDocs(`companies/${companyId}/vk_bot_topups`);
+      if (Array.isArray(topups) && topups.length > 0) {
+        hasToppedUp = true;
+      } else if (existingIntegration && Number(existingIntegration.aiBalanceRub || 0) > DEFAULT_WELCOME_BONUS_RUB + 0.01) {
+        hasToppedUp = true;
+      }
+    }
+    const rawThresh = Number(raw?.lowBalanceThresholdRub);
+    const lowBalanceThresholdRub =
+      Number.isFinite(rawThresh) && rawThresh >= 1 && rawThresh <= 50000
+        ? Math.round(rawThresh)
+        : LOW_BALANCE_THRESHOLD_RUB;
+    const notifyChannel: "app" | "email" | "both" =
+      raw?.notifyChannel === "app" || raw?.notifyChannel === "email" || raw?.notifyChannel === "both"
+        ? raw.notifyChannel
+        : "both";
+    return {
+      lowBalanceThresholdRub,
+      notifyChannel,
+      hasToppedUp,
+      updatedAt: raw?.updatedAt || undefined,
+    };
+  }
+
+  async function saveVkAlertSettings(
+    companyId: string,
+    patch: Partial<VkBotAlertSettings>,
+    existingIntegration?: VkIntegrationRecord | null,
+  ): Promise<VkBotAlertSettings> {
+    const current = await getVkAlertSettings(companyId, existingIntegration);
+    const next: VkBotAlertSettings = {
+      lowBalanceThresholdRub:
+        patch.lowBalanceThresholdRub !== undefined &&
+        Number.isFinite(patch.lowBalanceThresholdRub) &&
+        patch.lowBalanceThresholdRub >= 1 &&
+        patch.lowBalanceThresholdRub <= 50000
+          ? Math.round(patch.lowBalanceThresholdRub)
+          : current.lowBalanceThresholdRub,
+      notifyChannel:
+        patch.notifyChannel === "app" || patch.notifyChannel === "email" || patch.notifyChannel === "both"
+          ? patch.notifyChannel
+          : current.notifyChannel,
+      hasToppedUp: patch.hasToppedUp !== undefined ? Boolean(patch.hasToppedUp) : current.hasToppedUp,
+      updatedAt: new Date().toISOString(),
+    };
+    await writeDocJson(`companies/${companyId}/settings/vk_bot_alerts`, `companies/${companyId}/settings`, "vk_bot_alerts", next);
+    return next;
+  }
+
+  async function getCompanyAdminEmails(companyId: string, compData: any): Promise<string[]> {
+    const emails = new Set<string>();
+    const addEmail = (val: any) => {
+      const em = String(val || "").toLowerCase().trim();
+      if (em && em.includes("@") && !em.endsWith("@bitrix24.ru")) {
+        emails.add(em);
+      }
+    };
+    addEmail(compData?.ownerEmail);
+    addEmail(compData?.adminEmail);
+    const emps = await readCollectionDocs(`companies/${companyId}/employees`);
+    for (const emp of emps) {
+      const empData = emp?.data || {};
+      if (String(empData.role || "").toLowerCase() === "admin") {
+        addEmail(empData.email);
+      }
+    }
+    if (emails.size === 0) {
+      addEmail(compData?.email);
+    }
+    return Array.from(emails);
+  }
+
+  // --- Low / Zero Balance Notification to Company Admins Only ---
   async function maybeSendBalanceAlert(integration: VkIntegrationRecord, newBalanceRub: number): Promise<void> {
+    const alertCfg = await getVkAlertSettings(integration.companyId, integration);
+    const threshold = alertCfg.lowBalanceThresholdRub;
     const isZero = newBalanceRub <= 0;
-    const isLow = !isZero && newBalanceRub < LOW_BALANCE_THRESHOLD_RUB;
+    const isLow = !isZero && newBalanceRub < threshold;
     if (!isZero && !isLow) return;
 
     if (isZero && integration.zeroBalanceNotifiedAt) return;
@@ -1083,13 +1523,15 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       false,
     );
 
+    if (alertCfg.notifyChannel === "app") return;
+
     try {
       const compData = await readDocJson(`companies/${integration.companyId}`);
-      const ownerEmail = String(compData?.ownerEmail || compData?.email || "").trim();
+      const adminEmails = await getCompanyAdminEmails(integration.companyId, compData);
       const smtpHost = String(process.env.SMTP_HOST || "").trim();
       const smtpUser = String(process.env.SMTP_USER || "").trim();
       const smtpPass = String(process.env.SMTP_PASS || "").trim();
-      if (!ownerEmail || !smtpHost || !smtpUser || !smtpPass) return;
+      if (adminEmails.length === 0 || !smtpHost || !smtpUser || !smtpPass) return;
 
       const smtpPort = Number(process.env.SMTP_PORT || 465);
       const transporter = nodemailer.createTransport({
@@ -1106,11 +1548,11 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         : `Мебель План: низкий баланс ИИ-менеджера ВКонтакте (${newBalanceRub.toFixed(2)} ₽)`;
       const bodyText = isZero
         ? `Здравствуйте!\n\nБаланс ИИ-менеджера ВКонтакте компании «${compData?.name || integration.companyId}» достиг 0 ₽. Бот временно приостановил ответы покупателям.\n\nПополните баланс в разделе «Настройки → Бот ВКонтакте (ИИ)»: ${appUrl}`
-        : `Здравствуйте!\n\nНа балансе ИИ-менеджера ВКонтакте компании «${compData?.name || integration.companyId}» осталось ${newBalanceRub.toFixed(2)} ₽ (менее 50 ₽).\n\nРекомендуем пополнить баланс в разделе «Настройки → Бот ВКонтакте (ИИ)», чтобы бот не прерывал диалоги с клиентами: ${appUrl}`;
+        : `Здравствуйте!\n\nНа балансе ИИ-менеджера ВКонтакте компании «${compData?.name || integration.companyId}» осталось ${newBalanceRub.toFixed(2)} ₽ (порог уведомления: ${threshold} ₽).\n\nРекомендуем пополнить баланс в разделе «Настройки → Бот ВКонтакте (ИИ)», чтобы бот не прерывал диалоги с клиентами: ${appUrl}`;
 
       await transporter.sendMail({
         from: process.env.SMTP_FROM || `"Мебель План" <${smtpUser}>`,
-        to: ownerEmail,
+        to: adminEmails.join(", "),
         subject,
         text: bodyText,
       });
@@ -1218,10 +1660,13 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     note?: string,
   ): Promise<VkIntegrationRecord> {
     let existing = await getIntegrationByCompanyId(companyId);
+    const alertCfg = await getVkAlertSettings(companyId, existing);
     const cleanAmount = Number(amountRub.toFixed(2));
 
     // Allow SuperAdmin to top up AI balance even before the company finishes VK group setup
     if (!existing) {
+      const sysSettings = await getSystemAiSettings();
+      const startingBalance = Number(((sysSettings.welcomeAiBonusRub || DEFAULT_WELCOME_BONUS_RUB) + cleanAmount).toFixed(2));
       const placeholderGroupId = `pending_${companyId}`;
       const nowIso = new Date().toISOString();
       if (isPostgresAvailable() && prisma.vkBotIntegration) {
@@ -1238,7 +1683,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
                 isActive: false,
                 sendToBitrix24: false,
                 followUpEnabled: false,
-                aiBalanceRub: cleanAmount,
+                aiBalanceRub: startingBalance,
                 totalTokensUsed: BigInt(0),
               },
             }),
@@ -1255,6 +1700,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             note: note || "Пополнение ИИ-баланса администратором",
             createdAt: nowIso,
           });
+          await saveVkAlertSettings(companyId, { hasToppedUp: true }, norm);
           return norm;
         } catch (e: any) {
           console.warn("[VK-BOT] PG create-on-topUp fallback to localStore:", e?.message || e);
@@ -1273,7 +1719,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         sendToBitrix24: false,
         followUpEnabled: false,
         leadMagnetText: null,
-        aiBalanceRub: cleanAmount,
+        aiBalanceRub: startingBalance,
         totalTokensUsed: 0,
         customPromptNote: null,
         lowBalanceNotifiedAt: null,
@@ -1283,12 +1729,13 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       };
       localStore.setDoc(`${LOCAL_INT_COL}/${companyId}`, LOCAL_INT_COL, companyId, JSON.stringify(createdLocal), false, true);
       localStore.flushNow?.();
+      await saveVkAlertSettings(companyId, { hasToppedUp: true }, createdLocal);
       return createdLocal;
     }
 
     const projectedBalance = existing.aiBalanceRub + cleanAmount;
     const resetFlags = {
-      ...(projectedBalance >= LOW_BALANCE_THRESHOLD_RUB ? { lowBalanceNotifiedAt: null } : {}),
+      ...(projectedBalance >= alertCfg.lowBalanceThresholdRub ? { lowBalanceNotifiedAt: null } : {}),
       ...(projectedBalance > 0 ? { zeroBalanceNotifiedAt: null } : {}),
     };
 
@@ -1315,7 +1762,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       updatedRec = {
         ...existing,
         aiBalanceRub: Number((existing.aiBalanceRub + cleanAmount).toFixed(4)),
-        ...(projectedBalance >= LOW_BALANCE_THRESHOLD_RUB ? { lowBalanceNotifiedAt: null } : {}),
+        ...(projectedBalance >= alertCfg.lowBalanceThresholdRub ? { lowBalanceNotifiedAt: null } : {}),
         ...(projectedBalance > 0 ? { zeroBalanceNotifiedAt: null } : {}),
         updatedAt: new Date().toISOString(),
       };
@@ -1338,6 +1785,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         createdAt: new Date().toISOString(),
       },
     );
+    await saveVkAlertSettings(companyId, { hasToppedUp: true }, updatedRec);
 
     return updatedRec;
   }
@@ -1518,14 +1966,181 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     return out;
   }
 
+  const CALC_TPL_COL = "vk_bot_calc_templates";
+  const DELAYED_EST_COL = "vk_bot_delayed_estimates";
+
+  interface DelayedEstimateJob {
+    id: string;
+    companyId: string;
+    vkGroupId: string;
+    vkPeerId: string;
+    sendAt: string;
+    replyText: string;
+    sendPdfKp: boolean;
+    companyName: string;
+    clientName?: string;
+    estimate: FurnitureThreeTierEstimateResult;
+    primaryVariantDoc?: any;
+    dealId?: string;
+    createdAt: string;
+  }
+
+  const activeTurnResults = new Map<
+    string,
+    {
+      delayed?: boolean;
+      estimate?: FurnitureThreeTierEstimateResult;
+      primaryVariantDoc?: any;
+      companyName?: string;
+      generalDoc?: any;
+      compData?: any;
+      sendPdfKp?: boolean;
+      clientName?: string;
+      createdAt: number;
+    }
+  >();
+
+  function getDefaultBotCalcTemplate(): VkBotCalcTemplateConfig {
+    return {
+      basicLdspDecor: "",
+      premiumLdspDecor: "",
+      edgeThicknessCarcass: "0.4",
+      edgeThicknessFacade: "1.0",
+      defaultDrawerDepthMm: 500,
+      tiers: {
+        basic: { facadeType: "ЛДСП" },
+        optimal: { facadeType: "Пленка" },
+        premium: { facadeType: "Эмаль" },
+      },
+      askQuestionsBeforeCalc: true,
+      qualifyingChecklist: {
+        dishwasher: true,
+        washer: true,
+        fridgeType: true,
+        microwave: true,
+        countertopMaterial: true,
+        sinkType: true,
+        appliancesDimensions: true,
+      },
+      customQuestionsNote: "",
+      estimateDelayMinutes: 0,
+      delayAckMessage: "",
+      sendPdfKp: true,
+    };
+  }
+
+  async function getBotCalcTemplate(companyId: string): Promise<VkBotCalcTemplateConfig> {
+    const def = getDefaultBotCalcTemplate();
+    const raw = await readDocJson(`${CALC_TPL_COL}/${companyId}`);
+    if (!raw || typeof raw !== "object") return def;
+    return {
+      ...def,
+      ...raw,
+      defaultDrawerDepthMm: Math.max(250, Math.min(550, Math.round(Number(raw.defaultDrawerDepthMm) || 500))),
+      estimateDelayMinutes: Math.max(0, Math.min(60, Math.round(Number(raw.estimateDelayMinutes) || 0))),
+      tiers: {
+        basic: { ...(def.tiers?.basic || {}), ...(raw.tiers?.basic || {}) },
+        optimal: { ...(def.tiers?.optimal || {}), ...(raw.tiers?.optimal || {}) },
+        premium: { ...(def.tiers?.premium || {}), ...(raw.tiers?.premium || {}) },
+      },
+      qualifyingChecklist: {
+        ...(def.qualifyingChecklist || {}),
+        ...(raw.qualifyingChecklist || {}),
+      },
+    };
+  }
+
+  async function saveBotCalcTemplate(companyId: string, tpl: VkBotCalcTemplateConfig): Promise<VkBotCalcTemplateConfig> {
+    const def = getDefaultBotCalcTemplate();
+    const clean: VkBotCalcTemplateConfig = {
+      ...def,
+      ...tpl,
+      defaultDrawerDepthMm: Math.max(250, Math.min(550, Math.round(Number(tpl.defaultDrawerDepthMm) || 500))),
+      estimateDelayMinutes: Math.max(0, Math.min(60, Math.round(Number(tpl.estimateDelayMinutes) || 0))),
+      tiers: {
+        basic: { ...(def.tiers?.basic || {}), ...(tpl.tiers?.basic || {}) },
+        optimal: { ...(def.tiers?.optimal || {}), ...(tpl.tiers?.optimal || {}) },
+        premium: { ...(def.tiers?.premium || {}), ...(tpl.tiers?.premium || {}) },
+      },
+      qualifyingChecklist: {
+        ...(def.qualifyingChecklist || {}),
+        ...(tpl.qualifyingChecklist || {}),
+      },
+    };
+    await writeDocJson(`${CALC_TPL_COL}/${companyId}`, CALC_TPL_COL, companyId, clean);
+    return clean;
+  }
+
+  async function loadCompanyCatalogProducts(
+    companyId: string,
+    compData: any,
+    prodDoc: any,
+  ): Promise<any[]> {
+    const linkedMfgId = String(compData?.manufacturerId || prodDoc?.productionId || "").trim();
+    const [rawCatalogProducts, rawMfgCatalogProducts] = await Promise.all([
+      readCollectionDocs(`companies/${companyId}/products`),
+      linkedMfgId && linkedMfgId !== companyId
+        ? readCollectionDocs(`companies/${linkedMfgId}/products`)
+        : Promise.resolve([]),
+    ]);
+    const seenIds = new Set<string>();
+    const list: any[] = [];
+    for (const entry of rawCatalogProducts) {
+      if (!entry || !entry.id) continue;
+      seenIds.add(String(entry.id));
+      list.push({ id: entry.id, ...(entry.data && typeof entry.data === "object" ? entry.data : {}) });
+    }
+    for (const entry of rawMfgCatalogProducts) {
+      if (!entry || !entry.id || seenIds.has(String(entry.id))) continue;
+      seenIds.add(String(entry.id));
+      list.push({
+        id: entry.id,
+        ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
+        isManufacturer: true,
+        fromProduction: true,
+        source: "manufacturer",
+      });
+    }
+    return list;
+  }
+
+  function buildDelayedEstimateBuyerText(estimate: FurnitureThreeTierEstimateResult): string {
+    const lines: string[] = [
+      `Готов предварительный расчет: ${estimate.furnitureLabel} (${estimate.dimensionsSummary})`,
+      ``,
+    ];
+    for (const t of estimate.tiers || []) {
+      lines.push(
+        `• ${t.tierName}: ~${Number(t.totalClientPriceRub || 0).toLocaleString("ru-RU")} ₽ (${t.facadeLabel}; ${t.hardwareLabel}${t.countertopLabel ? `; ${t.countertopLabel}` : ""})`,
+      );
+    }
+    const csi = estimate.contractSumIncludes;
+    const notes: string[] = [];
+    if (csi?.delivery === false && Number(estimate.separateDeliveryCostRub) > 0) {
+      notes.push(`доставка от ${estimate.separateDeliveryCostRub!.toLocaleString("ru-RU")} ₽`);
+    }
+    if (csi?.assembly === false && Number(estimate.separateAssemblyCostRub) > 0) {
+      notes.push(`сборка ~${estimate.separateAssemblyCostRub!.toLocaleString("ru-RU")} ₽`);
+    }
+    if (notes.length > 0) {
+      lines.push(``, `Дополнительно (в базовую сумму не включено): ${notes.join(", ")}.`);
+    }
+    lines.push(
+      ``,
+      `Если хотите уточнить материалы или записаться на бесплатный замер с образцами — напишите удобный день и номер телефона, наш дизайнер свяжется с вами.`,
+    );
+    return lines.join("\n");
+  }
+
   async function loadCompanyPricingContext(
     companyId: string,
-  ): Promise<{ ctx: CompanyPricingContext; compData: any; manufacturerId?: string }> {
-    const [compData, generalDoc, prodDoc, pricesDoc] = await Promise.all([
+  ): Promise<{ ctx: CompanyPricingContext; compData: any; manufacturerId?: string; generalDoc?: any }> {
+    const [compData, generalDoc, prodDoc, pricesDoc, botTemplate] = await Promise.all([
       readDocJson(`companies/${companyId}`),
       readDocJson(`companies/${companyId}/settings/general`),
       readDocJson(`companies/${companyId}/settings/production`),
       readDocJson(`companies/${companyId}/settings/prices`),
+      getBotCalcTemplate(companyId),
     ]);
 
     const manufacturerId = String(compData?.manufacturerId || prodDoc?.productionId || "").trim();
@@ -1569,6 +2184,17 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       mergedProduction.extraFacadeTypes = mfgProdDoc.extraFacadeTypes;
     }
 
+    const rawCsi = generalDoc?.specificationConfig?.contractSumIncludes;
+    const contractSumIncludes: ContractSumIncludesConfig = rawCsi && typeof rawCsi === "object"
+      ? {
+          materials: rawCsi.materials !== false,
+          hardware: rawCsi.hardware !== false,
+          services: rawCsi.services !== false,
+          delivery: Boolean(rawCsi.delivery),
+          assembly: rawCsi.assembly !== false,
+        }
+      : { materials: true, hardware: true, services: true, delivery: false, assembly: true };
+
     const ctx: CompanyPricingContext = {
       companyId,
       companyName: compData?.name || generalDoc?.companyInfo?.name || "Мебельная компания",
@@ -1577,11 +2203,13 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       production: mergedProduction,
       prices: mergeNonZeroPriceMap(mfgPricesDoc?.prices, pricesDoc?.prices),
       edgePrices: mergeNonZeroPriceMap(mfgPricesDoc?.edgePrices, pricesDoc?.edgePrices),
+      botTemplate,
+      contractSumIncludes,
     };
-    return { ctx, compData: compData || {}, manufacturerId: manufacturerId || undefined };
+    return { ctx, compData: compData || {}, manufacturerId: manufacturerId || undefined, generalDoc: generalDoc || {} };
   }
 
-  // --- Verify JWT and resolve user's authorized companyId ---
+  // --- Verify JWT and resolve user's authorized companyId and admin privileges ---
   async function resolveAuthenticatedUser(req: express.Request): Promise<{
     ok: boolean;
     status?: number;
@@ -1589,6 +2217,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     uid?: string;
     email?: string;
     isSuperAdmin?: boolean;
+    isAdmin?: boolean;
     companyId?: string;
   }> {
     const authHeader = String(req.headers.authorization || "");
@@ -1608,14 +2237,22 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
     const uid = String(decoded?.uid || "");
     const email = String(decoded?.email || "").toLowerCase().trim();
     const isSuperAdmin =
-      (email && superAdminEmails.has(email)) || decoded?.role === "superadmin" || Boolean(decoded?.isRoot);
+      (email && superAdminEmails.has(email)) ||
+      decoded?.role === "superadmin" ||
+      Boolean(decoded?.isRoot) ||
+      Boolean(decoded?.isSuperAdmin);
 
     const requestedCompanyId = String(req.query.companyId || req.body?.companyId || "").trim();
 
     let userCompanyId = "";
+    let userRole = String(decoded?.role || "");
     if (uid) {
       const userProfile = await readDocJson(`users/${uid}`);
       if (userProfile?.companyId) userCompanyId = String(userProfile.companyId);
+      if (userProfile?.role) userRole = String(userProfile.role);
+    }
+    if (!userCompanyId && decoded?.companyId) {
+      userCompanyId = String(decoded.companyId);
     }
     if (!userCompanyId && email) {
       const allCompanies = localStore.getCollection("companies") || [];
@@ -1625,6 +2262,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           const cid = String(comp?.id || compDoc.docId || "");
           if (comp?.ownerEmail && String(comp.ownerEmail).toLowerCase().trim() === email) {
             userCompanyId = cid;
+            userRole = "admin";
             break;
           }
           const emps = localStore.getCollection(`companies/${cid}/employees`) || [];
@@ -1632,6 +2270,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             const emp = typeof empDoc.data === "string" ? JSON.parse(empDoc.data) : empDoc.data;
             if (emp?.email && String(emp.email).toLowerCase().trim() === email) {
               userCompanyId = cid;
+              if (emp.role) userRole = String(emp.role);
               break;
             }
           }
@@ -1640,12 +2279,36 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       }
     }
 
+    let isAdmin = isSuperAdmin || userRole.toLowerCase() === "admin";
+    if (!isAdmin && userCompanyId) {
+      try {
+        const compDoc = await readDocJson(`companies/${userCompanyId}`);
+        const ownerEm = String(compDoc?.ownerEmail || compDoc?.adminEmail || "").toLowerCase().trim();
+        if (email && ownerEm && ownerEm === email) {
+          isAdmin = true;
+        } else if (uid || email) {
+          const emps = await readCollectionDocs(`companies/${userCompanyId}/employees`);
+          const matchedEmp = emps.find((e) => {
+            const ed = e?.data || {};
+            return (
+              (uid && (String(e.id || "") === uid || String(ed.uid || "") === uid)) ||
+              (email && String(ed.email || "").toLowerCase().trim() === email)
+            );
+          });
+          if (matchedEmp?.data?.role) {
+            isAdmin = String(matchedEmp.data.role).toLowerCase() === "admin";
+          }
+        }
+      } catch (_) {}
+    }
+
     if (isSuperAdmin) {
       return {
         ok: true,
         uid,
         email,
         isSuperAdmin: true,
+        isAdmin: true,
         companyId: requestedCompanyId || userCompanyId,
       };
     }
@@ -1662,6 +2325,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       uid,
       email,
       isSuperAdmin: false,
+      isAdmin,
       companyId: userCompanyId,
     };
   }
@@ -1995,21 +2659,71 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       };
     }
 
+    let tenantBotTpl: VkBotCalcTemplateConfig | null = null;
+    let tenantCsi: ContractSumIncludesConfig | null = null;
+    try {
+      let resolvedCid = "";
+      if (params.vkGroupIdForTools.startsWith("sandbox:")) {
+        resolvedCid = params.vkGroupIdForTools.slice("sandbox:".length).trim();
+      } else {
+        const integ = await getIntegrationByGroupId(params.vkGroupIdForTools);
+        resolvedCid = integ?.companyId || "";
+      }
+      if (resolvedCid) {
+        const loaded = await loadCompanyPricingContext(resolvedCid);
+        tenantBotTpl = loaded.ctx.botTemplate || null;
+        tenantCsi = loaded.ctx.contractSumIncludes || null;
+      }
+    } catch (_) {}
+
+    const checklistLabels: string[] = [];
+    if (tenantBotTpl?.askQuestionsBeforeCalc !== false && tenantBotTpl?.qualifyingChecklist) {
+      const qc = tenantBotTpl.qualifyingChecklist;
+      if (qc.dishwasher) checklistLabels.push("будет ли посудомоечная машина (встроенная 450/600 мм или отдельностоящая)");
+      if (qc.washer) checklistLabels.push("планируется ли стиральная машина");
+      if (qc.fridgeType) checklistLabels.push("тип холодильника (встроенный или отдельностоящий)");
+      if (qc.microwave) checklistLabels.push("будет ли встроенная СВЧ и духовка в пенале или под столешницей");
+      if (qc.countertopMaterial) checklistLabels.push("пожелания по материалу столешницы (пластик 38 мм или компакт/камень)");
+      if (qc.sinkType) checklistLabels.push("тип мойки (накладная или подстольного монтажа)");
+      if (qc.appliancesDimensions) checklistLabels.push("габариты стен/ниши и высота потолков");
+    }
+
+    const delayMins = !params.isSandbox ? Math.max(0, Math.min(60, Math.round(Number(tenantBotTpl?.estimateDelayMinutes) || 0))) : 0;
+
     const systemContextLines = [
       `КОНТЕКСТ ТЕКУЩЕГО ДИАЛОГА (ОБЯЗАТЕЛЬНО ИСПОЛЬЗОВАТЬ В MCP-ИНСТРУМЕНТАХ):`,
-      `- vk_group_id: "${params.vkGroupIdForTools}" (передавай это точное значение в каждый вызов get_pricelists, calculate_furniture и save_client_contact!)`,
-      `- vk_peer_id: "${params.vkPeerId}" (передавай в calculate_furniture и save_client_contact)`,
+      `- vk_group_id: "${params.vkGroupIdForTools}" (передавай это точное значение в каждый вызов get_pricelists, calculate_furniture, save_client_contact и handoff_to_manager!)`,
+      `- vk_peer_id: "${params.vkPeerId}" (передавай в calculate_furniture, save_client_contact и handoff_to_manager)`,
       `- default_price_profile: "${params.defaultPriceProfile}"`,
       `- default_calc_method: "${params.defaultCalcMethod}"`,
       `- Формат ответа: пиши чистым текстом БЕЗ Markdown-звездочек (** / * / ### / \`). При расчете озвучивай все 3 комплектации (Базовый, Оптима, Премиум) из результата calculate_furniture. Никогда не упоминай в тексте клиенту CRM, Битрикс24, ID сделок, ID проектов или закупочные цены.`,
-      `- РАСЧЕТ КУХНИ ПО ФОТО (3D-СЦЕНА): при вызове calculate_furniture для кухни ОБЯЗАТЕЛЬНО точно определяй форму кухни по фото или описанию клиента и НЕ передавай "straight", если кухня угловая или П-образная!
-  1) layout_type: "straight" (прямая) | "l_left" (крыло слева от зрителя) | "l_right" (крыло справа от зрителя) | "u_shape" (П-образная).
-  2) Всегда передавай длины ВСЕХ стен в мм: wall_center_length, wall_left_length (если есть левое крыло), wall_right_length (если есть правое крыло).
-  3) Порядок modules[]: на "center" строго слева направо; на "left" и "right" строго от угла к зрителю (к краю кухни). УГЛОВОЙ модуль (L-1000-CORNER / L-900-CORNER-SINK / U-600-CORNER) ВСЕГДА относи к wall: "center" и НЕ дублируй на боковых крыльях!
-  4) НЕ ставь верхние шкафы поверх пеналов (T-*). Если на фото ракурс спорный или без размеров — сначала перечисли, какие шкафы и какую форму видишь, и явно укажи ориентировочные габариты, либо задай 1–2 коротких уточняющих вопроса.
-  5) Коды модулей: угловые L-1000-CORNER / L-900-CORNER-SINK / U-600-CORNER, пеналы T-600-FRIDGE / T-600-OVEN-MW-2D / T-450-PANTRY, антресоли A-600-LIFT / A-600-UPPER, нижние L-600-SINK / L-600-3DR / L-800-2DR / L-600-OVEN / L-600-DW / L-600-2D / L-450-1D / L-200-BOTTLE, верхние U-600-DRYER / U-600-HOOD / U-600-2D / U-450-1D / U-800-LIFT.
-  6) СТОЛЕШНИЦА: если длина рабочей зоны <= 3000 мм, прямо говори клиенту, что достаточно 1 целого полотна 3000 мм (из результата calculate_furniture -> layoutSummary.countertopSlabsCount).`,
-    ];
+      tenantCsi
+        ? `- ПОЛИТИКА ДОСТАВКИ И СБОРКИ КОМПАНИИ: Доставка ${tenantCsi.delivery ? "ВКЛЮЧЕНА" : "НЕ включена (считается отдельно)"}; Сборка и монтаж ${tenantCsi.assembly !== false ? "ВКЛЮЧЕНА" : "НЕ включена (считается отдельно)"}. Обязательно честно уточняй это клиенту при озвучивании стоимости (не говори «под ключ со сборкой», если сборка/доставка не включены!).`
+        : "",
+      tenantBotTpl
+        ? `- СТАНДАРТ КРОМКИ И ЯЩИКОВ КОМПАНИИ: кромка корпуса ${tenantBotTpl.edgeThicknessCarcass || "0.4"} мм, фасадов ${tenantBotTpl.edgeThicknessFacade || "1.0"} мм, стандартная глубина ящиков ${tenantBotTpl.defaultDrawerDepthMm || 500} мм.${tenantBotTpl.sendPdfKp ? " После расчета система автоматически сформирует и прикрепит PDF коммерческое предложение." : ""}`
+        : "",
+      checklistLabels.length > 0 || tenantBotTpl?.customQuestionsNote?.trim()
+        ? `- УТОЧНЯЮЩИЕ ВОПРОСЫ ДО РАСЧЕТА (ОБЯЗАТЕЛЬНО): если клиент еще не ответил на важные вопросы по составу мебели и сам явно не настаивает «посчитайте прямо сейчас примерно без вопросов» — ПЕРЕД вызовом calculate_furniture сначала вежливо поблагодари за обращение/фото и в одном компактном сообщении уточни недостающие пункты: ${checklistLabels.join("; ")}.${tenantBotTpl?.customQuestionsNote?.trim() ? ` Дополнительно уточни: ${tenantBotTpl.customQuestionsNote.trim()}` : ""} Как только клиент ответит (или если эти данные уже есть в переписке), сразу вызывай calculate_furniture.`
+        : "",
+      delayMins > 0
+        ? `- ОТЛОЖЕННАЯ ОТПРАВКА РАСЧЕТА (${delayMins} мин): при вызове calculate_furniture система вернет delayedMode: true и поставит отправку готового 3-вариантного расчета (и PDF КП) в отложенную очередь на ${delayMins} мин. В таком случае НЕ озвучивай цены и НЕ придумывай цифры в текущем ответе — просто напиши клиенту живое подтверждение: «${tenantBotTpl?.delayAckMessage?.trim() || `Принял ваши параметры, передаю конструктору на просчёт! Вернусь с подробным расчётом в 3 комплектациях примерно через ${delayMins} мин.`}»`
+        : "",
+      `- ПЕРЕДАЧА МЕНЕДЖЕРУ (handoff_to_manager): как только клиент соглашается на замер, называет удобную дату/время ("удобно в среду", "давайте на выходных"), оставляет телефон или просит связаться с менеджером/дизайнером — ОБЯЗАТЕЛЬНО вызови save_client_contact (если есть контакты/время) И handoff_to_manager с причиной, чтобы мгновенно пригласить ответственного менеджера и уведомить его.`,
+      `- РАСЧЕТ КУХНИ ПО ФОТО (3D-СЦЕНА — СТРОГО ПОВТОРЯЙ СТРУКТУРУ ФОТО):
+  1) layout_type: "straight" (прямая) | "l_left" (крыло слева от зрителя) | "l_right" (крыло справа от зрителя) | "u_shape" (П-образная). НИКОГДА не ставь "straight", если на фото есть угол!
+  2) Всегда передавай длины ВСЕХ стен в мм: wall_center_length, wall_left_length (если есть левое крыло), wall_right_length (если есть правое крыло). Сумма ширин нижних модулей на каждой стене должна быть близка к длине этой стены (не оставляй пустые дыры между духовкой и углом!).
+  3) СКАНИРУЙ КАЖДУЮ СТЕНУ ПОЛНОСТЬЮ ОТ КРАЯ ДО КРАЯ:
+     - НИКОГДА не теряй холодильник на краю стены! Встроенный пенал = T-600-FRIDGE, отдельностоящий холодильник = T-600-FRIDGE-FREE.
+     - Если над холодильником есть шкаф/антресоль — ОБЯЗАТЕЛЬНО добавляй A-600-UPPER или A-600-LIFT (он не считается верхним шкафом с фартуком).
+     - Если есть открытые полки/ниши без фасадов под верхними шкафами — используй U-600-OPEN.
+     - Различай количество ящиков: 2 глубоких = L-800-2DR, 3 ящика = L-600-3DR, 4 ящика = L-400-4DR.
+  4) ВЕНТИЛЯЦИОННАЯ ШАХТА / ВЫСТУП СТЕНЫ / КОЛОННА: если на фото виден короб/выступ стены (вентшахта), который прерывает верхние шкафы (при этом столешница и нижние шкафы могут идти перед ним) — ОБЯЗАТЕЛЬНО передай его в obstacles[] с точными wall, type: "vent_shaft", position_x_mm (расстояние от угла/начала стены), width_mm и depth_mm! Верхние шкафы автоматически обойдут шахту.
+  5) Порядок modules[]: на "center" строго слева направо; на "left" и "right" строго от угла к зрителю (к краю кухни). УГЛОВОЙ модуль (L-1000-CORNER / L-900-CORNER-SINK / U-600-CORNER) ВСЕГДА относи к wall: "center" и НЕ дублируй на боковых крыльях!
+  6) НЕ ставь верхние шкафы (U-*) поверх пеналов (T-*). Если на фото ракурс спорный или без размеров — сначала перечисли, какие шкафы/холодильник/вентшахту видишь, и явно укажи ориентировочные габариты, либо задай 1–2 коротких уточняющих вопроса.
+  7) Коды модулей: угловые L-1000-CORNER / L-900-CORNER-SINK / U-600-CORNER, пеналы T-600-FRIDGE / T-600-FRIDGE-FREE / T-600-OVEN-MW-2D / T-450-PANTRY, антресоли A-600-LIFT / A-600-UPPER, нижние L-600-SINK / L-600-3DR / L-800-2DR / L-600-OVEN / L-600-DW / L-600-2D / L-450-1D / L-200-BOTTLE, верхние U-600-DRYER / U-600-HOOD / U-600-2D / U-450-1D / U-800-LIFT / U-600-OPEN.
+  8) СТОЛЕШНИЦА: если длина рабочей зоны <= 3000 мм, прямо говори клиенту, что достаточно 1 целого полотна 3000 мм (из результата calculate_furniture -> layoutSummary.countertopSlabsCount).`,
+    ].filter(Boolean);
     if (params.isSandbox) {
       systemContextLines.push(`- РЕЖИМ ПЕСОЧНИЦЫ: это тестовый чат владельца компании в личном кабинете для проверки расчетов по его прайсам.`);
     }
@@ -2283,13 +2997,40 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         await sleep(waitMs);
       }
 
-      // Send reply to VK & record sent message_id
+      // Send reply to VK & record sent message_id (attach branded PDF KP when immediate calc produced one)
+      const turnKey = `${companyId}:${peerId}`;
+      const turnInfo = activeTurnResults.get(turnKey);
+      if (turnInfo) activeTurnResults.delete(turnKey);
+      const attachments: string[] = [];
+      if (turnInfo && !turnInfo.delayed && turnInfo.sendPdfKp && turnInfo.estimate) {
+        try {
+          const pdfBuf = generateKpPdfBuffer({
+            companyName: turnInfo.companyName || "Мебельная компания",
+            generalDoc: turnInfo.generalDoc || {},
+            compData: turnInfo.compData || compData || {},
+            clientName: turnInfo.clientName || latestSession?.clientName || undefined,
+            estimate: turnInfo.estimate,
+            primaryVariantDoc: turnInfo.primaryVariantDoc,
+          });
+          const docAtt = await uploadVkDocumentAttachment(
+            fresh.vkAccessToken,
+            peerId,
+            pdfBuf,
+            `КП_${(turnInfo.estimate.furnitureLabel || "Мебель").replace(/[^a-zA-Zа-яА-Я0-9_-]/g, "_")}.pdf`,
+          );
+          if (docAtt) attachments.push(docAtt);
+        } catch (pdfErr: any) {
+          console.warn("[VK-BOT] PDF KP generation/upload failed:", pdfErr?.message || pdfErr);
+        }
+      }
+
       const vkSend = await sendTrackedVkMessage({
         companyId,
         vkGroupId: fresh.vkGroupId,
         accessToken: fresh.vkAccessToken,
         peerId,
         text: cleanReply,
+        attachments,
       });
 
       if (!vkSend.ok) {
@@ -2304,7 +3045,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         vkPeerId: peerId,
         vkEventId: null,
         role: "assistant",
-        content: cleanReply,
+        content: attachments.length > 0 ? `${cleanReply}\n[Прикреплено PDF КП]` : cleanReply,
         imageUrl: null,
       });
 
@@ -2501,31 +3242,51 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             const msg = body?.object;
             const peerId = String(msg?.peer_id || "");
             const msgId = String(msg?.id || "");
-            if (!peerId || !msgId) return;
+            const randomId = String(msg?.random_id || "");
+            if (!peerId) return;
 
-            // Ignore `message_reply` emitted during/right after our own bot's `messages.send` (10s window)
+            // 1. Exact deterministic match by random_id generated BEFORE our `messages.send` call
+            if (randomId && randomId !== "0") {
+              if (recentBotSentRandomIds.has(`${integration.vkGroupId}:${randomId}`)) {
+                return;
+              }
+              const localRand = localStore.getDoc(`${LOCAL_SENT_COL}/${integration.vkGroupId}/rand_${randomId}`);
+              if (localRand) {
+                return;
+              }
+            }
+
+            // 2. Exact match by returned VK message_id
+            const isOurBot = msgId ? await wasMessageSentByOurBot(integration.vkGroupId, msgId) : false;
+            if (isOurBot) return;
+
+            // 3. Short pre-send race lock ONLY if message wasn't explicitly sent by a human VK admin
+            const adminAuthorId = Number(msg?.admin_author_id || 0);
             const lockKey = `${integration.vkGroupId}_${peerId}`;
             const lastBotSendTs = botSendingTimestamps.get(lockKey);
-            if (lastBotSendTs && Date.now() - lastBotSendTs < 10_000) {
+            if (!adminAuthorId && lastBotSendTs && Date.now() - lastBotSendTs < 20_000) {
+              console.log(`[VK-BOT] Ignored message_reply during pre-send lock peer=${peerId}, msgId=${msgId}, randomId=${randomId}`);
               return;
             }
 
-            const isOurBot = await wasMessageSentByOurBot(integration.vkGroupId, msgId);
-            if (!isOurBot) {
-              // Cancel any pending debounce buffer for this peer so bot doesn't talk over the manager!
-              const bufKey = `${integration.companyId}:${peerId}`;
-              const pending = debounceBuffers.get(bufKey);
-              if (pending) {
-                clearTimeout(pending.timer);
-                debounceBuffers.delete(bufKey);
-              }
-              await upsertDialogSession(integration.companyId, integration.vkGroupId, peerId, {
-                isPaused: true,
-                pausedReason: "Менеджер или робот Битрикс24 ответил в чате",
-                pausedAt: new Date().toISOString(),
-              });
-              console.log(`[VK-BOT] Human/robot takeover detected via message_reply -> paused peer=${peerId}`);
+            // Cancel any pending debounce buffer for this peer so bot doesn't talk over the manager!
+            const bufKey = `${integration.companyId}:${peerId}`;
+            const pending = debounceBuffers.get(bufKey);
+            if (pending) {
+              clearTimeout(pending.timer);
+              debounceBuffers.delete(bufKey);
             }
+            const pauseReason = adminAuthorId
+              ? `Менеджер ответил в чате ВК (admin #${adminAuthorId})`
+              : "Менеджер или робот Битрикс24 ответил в чате";
+            await upsertDialogSession(integration.companyId, integration.vkGroupId, peerId, {
+              isPaused: true,
+              pausedReason: pauseReason,
+              pausedAt: new Date().toISOString(),
+            });
+            console.log(
+              `[VK-BOT] Human/robot takeover detected via message_reply -> paused peer=${peerId}, msgId=${msgId}, randomId=${randomId}, adminAuthorId=${adminAuthorId}`,
+            );
           } catch (err) {
             console.error("[VK-BOT] message_reply error:", err);
           }
@@ -2731,6 +3492,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
                     "L-450-1D",
                     "L-200-BOTTLE",
                     "U-600-CORNER",
+                    "U-600-OPEN",
                     "U-600-DRYER",
                     "U-600-HOOD",
                     "U-600-2D",
@@ -2740,6 +3502,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
                     "T-600-OVEN-MW-2D",
                     "T-600-OVEN-MW",
                     "T-600-FRIDGE",
+                    "T-600-FRIDGE-FREE",
                     "T-450-PANTRY",
                     "A-600-LIFT",
                     "A-600-UPPER",
@@ -2749,6 +3512,31 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
                 width_mm: { type: "number", description: "Ширина модуля в мм." },
               },
               required: ["wall", "category", "template_code"],
+            },
+          },
+          obstacles: {
+            type: "array",
+            description:
+              "Архитектурные выступы помещения (вентшахта, короб, колонна, простенок), которые необходимо отобразить в 3D-сцене и обойти верхними шкафами.",
+            items: {
+              type: "object",
+              properties: {
+                type: {
+                  type: "string",
+                  enum: ["vent_shaft", "column", "partition_wall", "window", "door"],
+                  description: "Тип выступа/препятствия.",
+                },
+                wall: {
+                  type: "string",
+                  enum: ["center", "left", "right"],
+                  description: "Стена, на которой находится выступ.",
+                },
+                position_x_mm: { type: "number", description: "Расстояние от начала стены (от угла для left/right) в мм." },
+                width_mm: { type: "number", description: "Ширина выступа вдоль стены в мм." },
+                depth_mm: { type: "number", description: "Глубина выступа в помещение в мм." },
+                height_mm: { type: "number", description: "Высота выступа в мм (обычно 2600 для вентшахты)." },
+              },
+              required: ["type", "wall", "position_x_mm", "width_mm"],
             },
           },
           layout_shape: { type: "string", enum: ["straight", "l_shaped", "u_shaped"], description: "Устаревший алиас формы кухни (предпочтительно использовать layout_type)." },
@@ -2795,6 +3583,22 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           },
           preferred_call_time: { type: "string", description: "Удобное время для звонка или замера." },
           client_comment: { type: "string", description: "Дополнительный комментарий (адрес, пожелания)." },
+          ready_for_handoff: { type: "boolean", description: "true, если клиент готов к замеру/звонку и нужно сразу передать диалог менеджеру." },
+        },
+        required: ["vk_group_id", "vk_peer_id"],
+      },
+    },
+    {
+      name: "handoff_to_manager",
+      description:
+        "Приглашает ответственного менеджера из очереди в диалог (ставит бота на паузу, назначает сделку в Битрикс24, отправляет уведомление колокольчиком и задачу менеджеру).",
+      inputSchema: {
+        type: "object",
+        properties: {
+          vk_group_id: { type: "string", description: "ID группы ВКонтакте из системного контекста." },
+          vk_peer_id: { type: "string", description: "ID диалога ВК из системного контекста." },
+          reason: { type: "string", description: "Причина передачи (например: клиент согласен на замер в среду)." },
+          preferred_time: { type: "string", description: "Удобная дата/время для замера или звонка." },
         },
         required: ["vk_group_id", "vk_peer_id"],
       },
@@ -3016,6 +3820,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             wall_left_length: wallLeftLen,
             wall_right_length: wallRightLen,
             modules: parsedModules && parsedModules.length > 0 ? parsedModules : undefined,
+            obstacles: Array.isArray(args.obstacles) ? args.obstacles : undefined,
             layout_shape: derivedLayoutShape,
             second_wall_mm: secondWallLen ?? wallLeftLen ?? wallRightLen ?? undefined,
             third_wall_mm:
@@ -3040,35 +3845,10 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           };
 
           // Load company's + linked manufacturer's catalog products BEFORE pricing so countertops/materials use real prices
-          const linkedMfgId = String(compData?.manufacturerId || (ctx.production as any)?.productionId || "").trim();
-          const [rawCatalogProducts, rawMfgCatalogProducts, existingProjectsList] = await Promise.all([
-            readCollectionDocs(`companies/${tenantCompanyId}/products`),
-            linkedMfgId && linkedMfgId !== tenantCompanyId
-              ? readCollectionDocs(`companies/${linkedMfgId}/products`)
-              : Promise.resolve([]),
+          const [catalogProducts, existingProjectsList] = await Promise.all([
+            loadCompanyCatalogProducts(tenantCompanyId, compData, ctx.production),
             isSandboxCall ? Promise.resolve([]) : readCollectionDocs(`companies/${tenantCompanyId}/projects`),
           ]);
-          const seenProductIds = new Set<string>();
-          const catalogProducts: any[] = [];
-          for (const entry of rawCatalogProducts) {
-            if (!entry || !entry.id) continue;
-            seenProductIds.add(String(entry.id));
-            catalogProducts.push({
-              id: entry.id,
-              ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
-            });
-          }
-          for (const entry of rawMfgCatalogProducts) {
-            if (!entry || !entry.id || seenProductIds.has(String(entry.id))) continue;
-            seenProductIds.add(String(entry.id));
-            catalogProducts.push({
-              id: entry.id,
-              ...(entry.data && typeof entry.data === "object" ? entry.data : {}),
-              isManufacturer: true,
-              fromProduction: true,
-              source: "manufacturer",
-            });
-          }
 
           const ctxWithCatalog = { ...ctx, catalogProducts };
           const estimate = calculateFurnitureWithTiers(ctxWithCatalog, calcRequest, defaultPriceProfile, defaultCalcMethod);
@@ -3079,6 +3859,9 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             dimensionsSummary: estimate.dimensionsSummary,
             calcMethodUsed: estimate.calcMethodUsed,
             priceProfileUsed: estimate.priceProfileUsed,
+            ...(estimate.separateAssemblyCostRub ? { separateAssemblyCostRub: estimate.separateAssemblyCostRub } : {}),
+            ...(estimate.separateDeliveryCostRub ? { separateDeliveryCostRub: estimate.separateDeliveryCostRub } : {}),
+            ...(estimate.contractSumIncludes ? { contractSumIncludes: estimate.contractSumIncludes } : {}),
             ...(estimate.layoutSummary ? { layoutSummary: estimate.layoutSummary } : {}),
             tiers: estimate.tiers.map((t) => ({
               tierKey: t.tierKey,
@@ -3151,6 +3934,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           });
 
           const primaryVariantId = variantEntries[1]?.projectId || variantEntries[0]?.projectId;
+          const primaryVariantDoc = variantEntries[1]?.doc || variantEntries[0]?.doc;
           const existingDealId = session?.activeBitrixDealId ? String(session.activeBitrixDealId) : undefined;
 
           // Save all 3 variants IMMEDIATELY so they appear in Projects without waiting for Bitrix24 network latency
@@ -3216,6 +4000,68 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
               ...(clientCommentResolved ? { clientComment: clientCommentResolved } : {}),
               lastCalculatedAt: new Date().toISOString(),
               lastEstimateSummary: `${estimate.furnitureLabel} (${estimate.dimensionsSummary}) — от ${estimate.tiers[0].totalClientPriceRub.toLocaleString("ru-RU")} до ${estimate.tiers[2].totalClientPriceRub.toLocaleString("ru-RU")} ₽`,
+            });
+          }
+
+          const botTpl = ctx.botTemplate;
+          const delayMins = vkPeerId ? Math.max(0, Math.min(60, Math.round(Number(botTpl?.estimateDelayMinutes) || 0))) : 0;
+          if (vkPeerId && delayMins > 0) {
+            const jobId = `${tenantCompanyId}_${vkPeerId}`;
+            const job: DelayedEstimateJob = {
+              id: jobId,
+              companyId: tenantCompanyId,
+              vkGroupId,
+              vkPeerId,
+              sendAt: new Date(Date.now() + delayMins * 60_000).toISOString(),
+              replyText: buildDelayedEstimateBuyerText(estimate),
+              sendPdfKp: Boolean(botTpl?.sendPdfKp),
+              companyName: ctx.companyName || compData?.name || "Мебельная компания",
+              clientName: clientNameResolved,
+              estimate,
+              primaryVariantDoc,
+              dealId: dealIdForProj,
+              createdAt: new Date().toISOString(),
+            };
+            await writeDocJson(`${DELAYED_EST_COL}/${jobId}`, DELAYED_EST_COL, jobId, job);
+            activeTurnResults.set(`${tenantCompanyId}:${vkPeerId}`, {
+              delayed: true,
+              createdAt: Date.now(),
+            });
+            return res.json({
+              jsonrpc: "2.0",
+              id: rpcId,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify(
+                      {
+                        delayedMode: true,
+                        delayMinutes: delayMins,
+                        ackInstruction:
+                          botTpl?.delayAckMessage?.trim() ||
+                          `Принял ваши параметры, передаю конструктору на просчёт! Вернусь с подробным расчётом в 3 комплектациях примерно через ${delayMins} мин.`,
+                      },
+                      null,
+                      2,
+                    ),
+                  },
+                ],
+              },
+            });
+          }
+
+          if (vkPeerId) {
+            activeTurnResults.set(`${tenantCompanyId}:${vkPeerId}`, {
+              delayed: false,
+              estimate,
+              primaryVariantDoc,
+              companyName: ctx.companyName || compData?.name || "Мебельная компания",
+              generalDoc: ctx.general,
+              compData,
+              sendPdfKp: Boolean(botTpl?.sendPdfKp),
+              clientName: clientNameResolved,
+              createdAt: Date.now(),
             });
           }
 
@@ -3356,6 +4202,20 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
             }
           }
 
+          if (args.ready_for_handoff || cleanCallTime) {
+            await triggerDialogHandoff({
+              companyId: tenantCompanyId,
+              vkGroupId: integration!.vkGroupId,
+              vkPeerId,
+              session,
+              compData,
+              reason: cleanCallTime
+                ? `Клиент согласовал время замера/звонка: ${cleanCallTime}`
+                : "Клиент оставил заявку и готов к передаче менеджеру",
+              preferredTime: cleanCallTime,
+            }).catch((err) => console.error("[VK-BOT] handoff error on save_client_contact:", err));
+          }
+
           // Return strictly buyer-safe confirmation (zero CRM/deal/contact IDs)
           return res.json({
             jsonrpc: "2.0",
@@ -3375,6 +4235,53 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
                     null,
                     2,
                   ),
+                },
+              ],
+            },
+          });
+        }
+
+        // 4. handoff_to_manager
+        if (toolName === "handoff_to_manager") {
+          if (isSandboxCall) {
+            return res.json({
+              jsonrpc: "2.0",
+              id: rpcId,
+              result: {
+                content: [{ type: "text", text: JSON.stringify({ handedOff: true, sandbox: true }) }],
+              },
+            });
+          }
+          const vkPeerId = String(args.vk_peer_id || "").trim();
+          if (!vkPeerId) {
+            return res.json({
+              jsonrpc: "2.0",
+              id: rpcId,
+              result: { isError: true, content: [{ type: "text", text: "Не передан vk_peer_id." }] },
+            });
+          }
+          const session = await getDialogSession(tenantCompanyId, vkPeerId);
+          const handoffRes = await triggerDialogHandoff({
+            companyId: tenantCompanyId,
+            vkGroupId: integration!.vkGroupId,
+            vkPeerId,
+            session,
+            compData,
+            reason: args.reason ? String(args.reason).trim() : "Клиент готов к замеру / запросил менеджера",
+            preferredTime: args.preferred_time ? String(args.preferred_time).trim() : undefined,
+          });
+          return res.json({
+            jsonrpc: "2.0",
+            id: rpcId,
+            result: {
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    handedOff: true,
+                    assignedManagerName: handoffRes?.assignedUserName || null,
+                    message: "Ответственный менеджер уведомлён и скоро подключится к диалогу.",
+                  }),
                 },
               ],
             },
@@ -3519,6 +4426,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         loadCompanyPricingContext(companyId),
       ]);
 
+      const alertCfg = await getVkAlertSettings(companyId, integration);
       const publicPricelists = extractPublicPricelists(
         pricingBundle.ctx,
         integration?.defaultPriceProfile || "retail",
@@ -3533,17 +4441,31 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         inputRubPer1k: sysAi.aiTariffInputRubPer1k,
         outputRubPer1k: sysAi.aiTariffOutputRubPer1k,
       };
-      const bal = integration ? Number(integration.aiBalanceRub.toFixed(2)) : 0;
+      const bal = integration
+        ? Number(integration.aiBalanceRub.toFixed(2))
+        : Number(sysAi.welcomeAiBonusRub.toFixed(2));
       const visibleGroupId =
         integration && !integration.vkGroupId.startsWith("pending_") ? integration.vkGroupId : "";
+      const alertState =
+        !auth.isAdmin
+          ? "ok"
+          : bal <= 0
+            ? "zero"
+            : bal < alertCfg.lowBalanceThresholdRub
+              ? "low"
+              : "ok";
 
       res.json({
         companyId,
         isSuperAdmin: Boolean(auth.isSuperAdmin),
+        isAdmin: Boolean(auth.isAdmin),
         webhookUrl: `${baseAppUrl}/api/vk/webhook`,
         bitrix24Connected,
         tariffs,
-        lowBalanceAlert: bal <= 0 ? "zero" : bal < LOW_BALANCE_THRESHOLD_RUB ? "low" : "ok",
+        lowBalanceThresholdRub: alertCfg.lowBalanceThresholdRub,
+        notifyChannel: alertCfg.notifyChannel,
+        hasToppedUp: alertCfg.hasToppedUp,
+        lowBalanceAlert: alertState,
         availablePriceProfiles: publicPricelists.priceProfiles,
         availableCalcMethods: publicPricelists.availableCalcMethods,
         config: integration
@@ -3578,13 +4500,43 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
               sendToBitrix24: false,
               followUpEnabled: false,
               leadMagnetText: "",
-              aiBalanceRub: 0,
+              aiBalanceRub: bal,
               totalTokensUsed: 0,
               customPromptNote: "",
             },
       });
     } catch (e: any) {
       res.status(500).json({ error: e?.message || "Ошибка загрузки настроек ИИ-бота" });
+    }
+  });
+
+  app.get("/api/vk-bot/admin-alert", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      if (!auth.isAdmin) {
+        return res.json({ showAlert: false });
+      }
+      const companyId = auth.companyId;
+      const integration = await getIntegrationByCompanyId(companyId);
+      if (!integration) {
+        return res.json({ showAlert: false });
+      }
+      const alertCfg = await getVkAlertSettings(companyId, integration);
+      const bal = Number(integration.aiBalanceRub.toFixed(2));
+      const level = bal <= 0 ? "zero" : bal < alertCfg.lowBalanceThresholdRub ? "low" : "ok";
+      const channelAllowsApp = alertCfg.notifyChannel === "app" || alertCfg.notifyChannel === "both";
+      res.json({
+        showAlert: channelAllowsApp && level !== "ok",
+        level,
+        balanceRub: bal,
+        thresholdRub: alertCfg.lowBalanceThresholdRub,
+        notifyChannel: alertCfg.notifyChannel,
+      });
+    } catch (e: any) {
+      res.status(500).json({ showAlert: false });
     }
   });
 
@@ -3596,6 +4548,30 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       }
       const companyId = auth.companyId;
       const existing = await getIntegrationByCompanyId(companyId);
+
+      // Update admin-only balance notification preferences if supplied
+      const hasAlertFields =
+        req.body?.lowBalanceThresholdRub !== undefined || req.body?.notifyChannel !== undefined;
+      if (hasAlertFields && !auth.isAdmin) {
+        return res.status(403).json({
+          error: "Настраивать порог уведомлений о балансе может только администратор компании.",
+        });
+      }
+
+      let savedAlertCfg = await getVkAlertSettings(companyId, existing);
+      if (auth.isAdmin && hasAlertFields && savedAlertCfg.hasToppedUp) {
+        savedAlertCfg = await saveVkAlertSettings(
+          companyId,
+          {
+            lowBalanceThresholdRub:
+              req.body?.lowBalanceThresholdRub !== undefined
+                ? Number(req.body.lowBalanceThresholdRub)
+                : undefined,
+            notifyChannel: req.body?.notifyChannel,
+          },
+          existing,
+        );
+      }
 
       const vkGroupId = String(req.body?.vkGroupId || "").replace(/\D+/g, "");
       if (!vkGroupId) {
@@ -3647,6 +4623,9 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
 
       res.json({
         success: true,
+        lowBalanceThresholdRub: savedAlertCfg.lowBalanceThresholdRub,
+        notifyChannel: savedAlertCfg.notifyChannel,
+        hasToppedUp: savedAlertCfg.hasToppedUp,
         config: {
           vkGroupId: saved.vkGroupId,
           hasAccessToken: Boolean(saved.vkAccessToken),
@@ -3709,8 +4688,11 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
         return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
       }
       const sessions = await listDialogSessions(auth.companyId, 100);
+      const handoffStates = await Promise.all(
+        sessions.map((s) => getDialogHandoffState(auth.companyId!, s.vkPeerId)),
+      );
       res.json({
-        dialogs: sessions.map((s) => ({
+        dialogs: sessions.map((s, idx) => ({
           vkPeerId: s.vkPeerId,
           vkGroupId: s.vkGroupId,
           vkDialogUrl: s.vkGroupId ? `https://vk.com/gim${s.vkGroupId}?sel=${s.vkPeerId}` : "",
@@ -3729,6 +4711,7 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
           lastUserMessageAt: s.lastUserMessageAt,
           lastBotMessageAt: s.lastBotMessageAt,
           updatedAt: s.updatedAt,
+          handoff: handoffStates[idx] || null,
         })),
       });
     } catch (e: any) {
@@ -4136,4 +5119,720 @@ export function registerVkAiManagerRoutes(app: express.Application, deps: VkAiMa
       res.status(500).json({ error: e?.message || "Ошибка загрузки ИИ-балансов компаний" });
     }
   });
+
+  // =========================================================================
+  // --- Manager Handoff Queue, Bitrix24 Notifications & Escalation Worker ---
+  // =========================================================================
+  const HANDOFF_CFG_COL = "vk_bot_handoff_configs";
+  const handoffSessionCol = (companyId: string) => `vk_bot_handoff_sessions_${companyId}`;
+
+  interface HandoffManagerItem {
+    bitrixUserId: string;
+    name: string;
+  }
+
+  interface HandoffConfig {
+    enabled: boolean;
+    queue: HandoffManagerItem[];
+    timeoutMinutes: number;
+    handoffStageId: string;
+  }
+
+  interface HandoffSessionState {
+    vkPeerId: string;
+    status: "none" | "waiting" | "accepted";
+    queueIndex: number;
+    assignedUserId: string | null;
+    assignedUserName: string | null;
+    startedAt: string | null;
+    lastNotifiedAt: string | null;
+    acceptedAt: string | null;
+    acceptedByName: string | null;
+    reason: string | null;
+    preferredTime: string | null;
+  }
+
+  async function getHandoffConfig(companyId: string): Promise<HandoffConfig> {
+    const raw = await readDocJson(`${HANDOFF_CFG_COL}/${companyId}`);
+    return {
+      enabled: Boolean(raw?.enabled),
+      queue: Array.isArray(raw?.queue)
+        ? raw.queue
+            .filter((q: any) => q && String(q.bitrixUserId || "").trim())
+            .map((q: any) => ({
+              bitrixUserId: String(q.bitrixUserId).trim(),
+              name: String(q.name || `Пользователь #${q.bitrixUserId}`).trim(),
+            }))
+        : [],
+      timeoutMinutes: Math.max(5, Math.min(1440, Math.round(Number(raw?.timeoutMinutes) || 60))),
+      handoffStageId: typeof raw?.handoffStageId === "string" ? raw.handoffStageId.trim() : "",
+    };
+  }
+
+  async function saveHandoffConfig(companyId: string, cfg: HandoffConfig): Promise<void> {
+    await writeDocJson(`${HANDOFF_CFG_COL}/${companyId}`, HANDOFF_CFG_COL, companyId, cfg);
+  }
+
+  async function getDialogHandoffState(companyId: string, vkPeerId: string): Promise<HandoffSessionState | null> {
+    const col = handoffSessionCol(companyId);
+    const raw = await readDocJson(`${col}/${vkPeerId}`);
+    if (!raw || !raw.status) return null;
+    return raw as HandoffSessionState;
+  }
+
+  async function saveDialogHandoffState(companyId: string, state: HandoffSessionState): Promise<void> {
+    const col = handoffSessionCol(companyId);
+    await writeDocJson(`${col}/${state.vkPeerId}`, col, state.vkPeerId, state);
+  }
+
+  async function notifyBitrixManagerForHandoff(params: {
+    companyId: string;
+    compData: any;
+    vkGroupId: string;
+    vkPeerId: string;
+    session: VkDialogSessionRecord | null;
+    manager: HandoffManagerItem | null;
+    reason: string;
+    preferredTime?: string;
+    handoffStageId?: string;
+    isEscalation?: boolean;
+    prevManagerName?: string | null;
+  }): Promise<void> {
+    const {
+      companyId,
+      compData,
+      vkGroupId,
+      vkPeerId,
+      session,
+      manager,
+      reason,
+      preferredTime,
+      handoffStageId,
+      isEscalation,
+      prevManagerName,
+    } = params;
+
+    const dealId = session?.activeBitrixDealId || null;
+    const vkDialogUrl = vkGroupId ? `https://vk.com/gim${vkGroupId}?sel=${vkPeerId}` : "";
+    const clientLabel = session?.clientName || `Покупатель ВК #${vkPeerId}`;
+
+    const lines = [
+      isEscalation
+        ? `⏰ Эскалация диалога ВК (${prevManagerName || "предыдущий менеджер"} не принял за установленное время):`
+        : `🔥 Бот ИИ передал диалог менеджеру:`,
+      `Клиент: ${clientLabel}${session?.clientPhone ? ` · ${session.clientPhone}` : ""}`,
+      `Причина: ${reason}`,
+      ...(preferredTime ? [`Удобное время: ${preferredTime}`] : []),
+      ...(session?.lastEstimateSummary ? [`Расчёт: ${session.lastEstimateSummary}`] : []),
+      ...(dealId ? [`Сделка Б24: #${dealId}`] : []),
+      ...(vkDialogUrl ? [`Чат ВК: ${vkDialogUrl}`] : []),
+    ];
+    const message = lines.join("\n");
+
+    try {
+      const transport = await resolveBitrixPortalTransport(companyId, compData);
+      if (!transport.hasTransport) return;
+
+      if (dealId) {
+        const updateFields: Record<string, any> = {};
+        if (manager?.bitrixUserId) updateFields.ASSIGNED_BY_ID = Number(manager.bitrixUserId) || manager.bitrixUserId;
+        if (!isEscalation && handoffStageId) updateFields.STAGE_ID = handoffStageId;
+        if (Object.keys(updateFields).length > 0) {
+          await transport.callMethod("crm.deal.update", { id: dealId, fields: updateFields }).catch(() => {});
+        }
+
+        await addDealTimelineComment(companyId, compData, dealId, message);
+
+        // Create a CRM To-Do activity so it stands out in the deal card
+        const deadlineIso = new Date(Date.now() + 30 * 60_000).toISOString();
+        await transport
+          .callMethod("crm.activity.todo.add", {
+            ownerTypeId: 2, // Deal
+            ownerId: Number(dealId) || dealId,
+            title: isEscalation
+              ? `СРОЧНО (эскалация): связаться с ${clientLabel}`
+              : `Вывести на замер: ${clientLabel}`,
+            description: message,
+            deadline: deadlineIso,
+            ...(manager?.bitrixUserId ? { responsibleId: Number(manager.bitrixUserId) || manager.bitrixUserId } : {}),
+          })
+          .catch(() => {});
+      }
+
+      if (manager?.bitrixUserId) {
+        await transport
+          .callMethod("im.notify.personal.add", {
+            USER_ID: Number(manager.bitrixUserId) || manager.bitrixUserId,
+            MESSAGE: message,
+            TAG: `MEBELPLAN_HANDOFF_${vkPeerId}`,
+          })
+          .catch(() => {});
+      }
+    } catch (err: any) {
+      console.error("[VK-BOT] notifyBitrixManagerForHandoff error:", err?.message || err);
+    }
+  }
+
+  async function triggerDialogHandoff(params: {
+    companyId: string;
+    vkGroupId: string;
+    vkPeerId: string;
+    session: VkDialogSessionRecord | null;
+    compData: any;
+    reason: string;
+    preferredTime?: string;
+  }): Promise<HandoffSessionState | null> {
+    const { companyId, vkGroupId, vkPeerId, session, compData, reason, preferredTime } = params;
+    const cfg = await getHandoffConfig(companyId);
+    const existingState = await getDialogHandoffState(companyId, vkPeerId);
+
+    const firstManager = cfg.enabled && cfg.queue.length > 0 ? cfg.queue[0] : null;
+    const nowIso = new Date().toISOString();
+
+    // Pause bot cleanly so it doesn't talk over the manager
+    await upsertDialogSession(companyId, vkGroupId, vkPeerId, {
+      isPaused: true,
+      pausedReason: firstManager
+        ? `Передано менеджеру: ${firstManager.name} (ожидает принятия)`
+        : `Передано менеджеру: ${reason}`,
+      pausedAt: nowIso,
+      ...(preferredTime ? { preferredCallTime: preferredTime } : {}),
+    });
+
+    const nextState: HandoffSessionState = {
+      vkPeerId,
+      status: firstManager ? "waiting" : "accepted",
+      queueIndex: 0,
+      assignedUserId: firstManager?.bitrixUserId || null,
+      assignedUserName: firstManager?.name || null,
+      startedAt: existingState?.status === "waiting" && existingState.startedAt ? existingState.startedAt : nowIso,
+      lastNotifiedAt: nowIso,
+      acceptedAt: firstManager ? null : nowIso,
+      acceptedByName: null,
+      reason,
+      preferredTime: preferredTime || existingState?.preferredTime || session?.preferredCallTime || null,
+    };
+    await saveDialogHandoffState(companyId, nextState);
+
+    await notifyBitrixManagerForHandoff({
+      companyId,
+      compData,
+      vkGroupId,
+      vkPeerId,
+      session,
+      manager: firstManager,
+      reason,
+      preferredTime,
+      handoffStageId: cfg.handoffStageId || undefined,
+    });
+
+    return nextState;
+  }
+
+  // Background escalation timer (every 60s): move unaccepted handoffs to next manager in queue after timeoutMinutes
+  setInterval(async () => {
+    try {
+      const integrations = await listAllIntegrations();
+      const nowMs = Date.now();
+      for (const integ of integrations) {
+        if (!integ.isActive || !integ.sendToBitrix24) continue;
+        const cfg = await getHandoffConfig(integ.companyId);
+        if (!cfg.enabled || cfg.queue.length < 2) continue;
+
+        const col = handoffSessionCol(integ.companyId);
+        const docs = await readCollectionDocs(col);
+        for (const entry of docs) {
+          const st = entry.data as HandoffSessionState | null;
+          if (!st || st.status !== "waiting" || !st.lastNotifiedAt) continue;
+          const elapsedMs = nowMs - new Date(st.lastNotifiedAt).getTime();
+          if (elapsedMs < cfg.timeoutMinutes * 60_000) continue;
+
+          const nextIdx = st.queueIndex + 1;
+          if (nextIdx >= cfg.queue.length) continue; // Already notified last manager in queue
+
+          const nextManager = cfg.queue[nextIdx];
+          const prevName = st.assignedUserName;
+          const session = await getDialogSession(integ.companyId, st.vkPeerId);
+          // Skip if manager already resumed bot or manually paused
+          if (!session || !session.isPaused) continue;
+
+          const { compData } = await loadCompanyPricingContext(integ.companyId);
+          const nowIso = new Date().toISOString();
+          const escalated: HandoffSessionState = {
+            ...st,
+            queueIndex: nextIdx,
+            assignedUserId: nextManager.bitrixUserId,
+            assignedUserName: nextManager.name,
+            lastNotifiedAt: nowIso,
+          };
+          await saveDialogHandoffState(integ.companyId, escalated);
+          await upsertDialogSession(integ.companyId, integ.vkGroupId, st.vkPeerId, {
+            pausedReason: `Эскалация — передано менеджеру: ${nextManager.name} (ожидает принятия)`,
+          });
+          await notifyBitrixManagerForHandoff({
+            companyId: integ.companyId,
+            compData,
+            vkGroupId: integ.vkGroupId,
+            vkPeerId: st.vkPeerId,
+            session,
+            manager: nextManager,
+            reason: st.reason || "Ожидает ответа менеджера",
+            preferredTime: st.preferredTime || undefined,
+            isEscalation: true,
+            prevManagerName: prevName,
+          });
+          console.log(`[VK-BOT] Handoff escalated peer=${st.vkPeerId}: ${prevName} -> ${nextManager.name}`);
+        }
+      }
+    } catch (err) {
+      console.error("[VK-BOT] Handoff escalation worker error:", err);
+    }
+  }, 60_000);
+
+  // Handoff queue config endpoints
+  app.get("/api/vk-bot/handoff-config", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      const companyId =
+        auth.isSuperAdmin && typeof req.query.companyId === "string" && req.query.companyId.trim()
+          ? req.query.companyId.trim()
+          : auth.companyId;
+      const config = await getHandoffConfig(companyId);
+      res.json({ config });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка загрузки настроек очереди" });
+    }
+  });
+
+  app.post("/api/vk-bot/handoff-config", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      const companyId =
+        auth.isSuperAdmin && typeof req.body?.companyId === "string" && req.body.companyId.trim()
+          ? req.body.companyId.trim()
+          : auth.companyId;
+      const nextCfg: HandoffConfig = {
+        enabled: Boolean(req.body?.enabled),
+        queue: Array.isArray(req.body?.queue)
+          ? req.body.queue
+              .filter((q: any) => q && String(q.bitrixUserId || "").trim())
+              .map((q: any) => ({
+                bitrixUserId: String(q.bitrixUserId).trim(),
+                name: String(q.name || `Пользователь #${q.bitrixUserId}`).trim(),
+              }))
+          : [],
+        timeoutMinutes: Math.max(5, Math.min(1440, Math.round(Number(req.body?.timeoutMinutes) || 60))),
+        handoffStageId: typeof req.body?.handoffStageId === "string" ? req.body.handoffStageId.trim() : "",
+      };
+      await saveHandoffConfig(companyId, nextCfg);
+      res.json({ success: true, config: nextCfg });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка сохранения настроек очереди" });
+    }
+  });
+
+  app.get("/api/vk-bot/bitrix-users", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      const { compData } = await loadCompanyPricingContext(auth.companyId);
+      const transport = await resolveBitrixPortalTransport(auth.companyId, compData);
+      if (!transport.hasTransport) {
+        return res.status(400).json({ error: "Битрикс24 не подключён в настройках компании." });
+      }
+      const resp = await transport.callMethod("user.get", { ACTIVE: true });
+      if (!resp.ok || !Array.isArray(resp.result)) {
+        return res.status(400).json({ error: resp.error || "Не удалось загрузить сотрудников из Битрикс24." });
+      }
+      const users = resp.result.map((u: any) => ({
+        bitrixUserId: String(u.ID),
+        name: [u.NAME, u.LAST_NAME].filter(Boolean).join(" ").trim() || u.EMAIL || `ID ${u.ID}`,
+      }));
+      res.json({ users });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка получения списка сотрудников Битрикс24" });
+    }
+  });
+
+  app.get("/api/vk-bot/bitrix-stages", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      const { compData } = await loadCompanyPricingContext(auth.companyId);
+      const transport = await resolveBitrixPortalTransport(auth.companyId, compData);
+      if (!transport.hasTransport) {
+        return res.status(400).json({ error: "Битрикс24 не подключён в настройках компании." });
+      }
+      const resp = await transport.callMethod("crm.dealcategory.stage.list", { id: 0 });
+      if (!resp.ok || !Array.isArray(resp.result)) {
+        return res.status(400).json({ error: resp.error || "Не удалось загрузить стадии сделок." });
+      }
+      res.json({
+        stages: resp.result.map((s: any) => ({
+          stageId: String(s.STATUS_ID),
+          name: String(s.NAME || s.STATUS_ID),
+        })),
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка загрузки стадий Битрикс24" });
+    }
+  });
+
+  app.post("/api/vk-bot/dialogs/:peerId/accept-handoff", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      const peerId = String(req.params.peerId || "").trim();
+      if (!peerId) return res.status(400).json({ error: "Не указан vk_peer_id" });
+      const existing = await getDialogHandoffState(auth.companyId, peerId);
+      const integration = await getIntegrationByCompanyId(auth.companyId);
+      const nowIso = new Date().toISOString();
+      const acceptedBy = req.body?.managerName || auth.email || "Менеджер";
+      const updatedState: HandoffSessionState = {
+        vkPeerId: peerId,
+        status: "accepted",
+        queueIndex: existing?.queueIndex ?? 0,
+        assignedUserId: existing?.assignedUserId || null,
+        assignedUserName: existing?.assignedUserName || String(acceptedBy),
+        startedAt: existing?.startedAt || nowIso,
+        lastNotifiedAt: existing?.lastNotifiedAt || nowIso,
+        acceptedAt: nowIso,
+        acceptedByName: String(acceptedBy),
+        reason: existing?.reason || null,
+        preferredTime: existing?.preferredTime || null,
+      };
+      await saveDialogHandoffState(auth.companyId, updatedState);
+      await upsertDialogSession(auth.companyId, integration?.vkGroupId || "", peerId, {
+        isPaused: true,
+        pausedReason: `Диалог принят менеджером (${acceptedBy})`,
+        pausedAt: nowIso,
+      });
+      res.json({ success: true, handoff: updatedState });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка принятия диалога" });
+    }
+  });
+
+  // Direct manager reply to VK buyer right from Mebel-Plan (works without Bitrix24 Open Lines!)
+  app.post("/api/vk-bot/dialogs/:peerId/send-reply", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      const peerId = String(req.params.peerId || "").trim();
+      const text = String(req.body?.text || "").trim();
+      if (!peerId || !text) {
+        return res.status(400).json({ error: "Укажите получателя и текст сообщения." });
+      }
+      const integration = await getIntegrationByCompanyId(auth.companyId);
+      if (!integration?.vkAccessToken || !integration?.vkGroupId) {
+        return res.status(400).json({ error: "ВКонтакте не подключён." });
+      }
+      const sent = await sendTrackedVkMessage({
+        companyId: auth.companyId,
+        vkGroupId: integration.vkGroupId,
+        accessToken: integration.vkAccessToken,
+        peerId,
+        text,
+      });
+      if (!sent.ok) {
+        return res.status(400).json({ error: sent.error || "Не удалось отправить сообщение в ВК" });
+      }
+      await saveConversationMessage({
+        companyId: auth.companyId,
+        vkGroupId: integration.vkGroupId,
+        vkPeerId: peerId,
+        vkEventId: null,
+        role: "assistant",
+        content: `[Менеджер] ${text}`,
+        imageUrl: null,
+      });
+      await upsertDialogSession(auth.companyId, integration.vkGroupId, peerId, {
+        isPaused: true,
+        pausedReason: `Диалог ведёт менеджер (${auth.email || "кабинет"})`,
+        pausedAt: new Date().toISOString(),
+      });
+      res.json({ success: true });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка отправки сообщения в ВК" });
+    }
+  });
+
+  // =========================================================================
+  // 5. CALCULATION TEMPLATE ENDPOINTS & DELAYED ESTIMATE WORKER
+  // =========================================================================
+
+  app.get("/api/vk-bot/calc-template", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      const companyId =
+        auth.isSuperAdmin && typeof req.query.companyId === "string" && req.query.companyId.trim()
+          ? req.query.companyId.trim()
+          : auth.companyId;
+
+      const { ctx, compData, generalDoc } = await loadCompanyPricingContext(companyId);
+      const catalogProducts = await loadCompanyCatalogProducts(companyId, compData, ctx.production);
+      const template = ctx.botTemplate || getDefaultBotCalcTemplate();
+      const publicPricelists = extractPublicPricelists(ctx, "retail", "auto");
+
+      // Extract clean unique LDSP decor names from company prices
+      const ldspSet = new Set<string>();
+      for (const [k, rawV] of Object.entries(ctx.prices || {})) {
+        const v = Number(rawV);
+        if (!Number.isFinite(v) || v < 700 || v > 60000) continue;
+        const lk = k.toLowerCase();
+        if (
+          lk.startsWith("manual_") ||
+          lk.startsWith("edgeprice_") ||
+          lk.includes("хдф") ||
+          lk.includes("hdf") ||
+          lk.includes("двп") ||
+          lk.includes("распил") ||
+          lk.includes("обработка") ||
+          lk.includes("радиус") ||
+          lk.includes("кромк") ||
+          lk.includes("столешниц")
+        ) {
+          continue;
+        }
+        const parts = k.split("|");
+        const lastPart = parts[parts.length - 1]?.trim() || "";
+        const base = /^\d{1,2}$/.test(lastPart) && parts.length >= 2 ? parts.slice(0, -1).join("|") : k;
+        const clean = base.replace(/\|+/g, " ").replace(/\s+/g, " ").trim();
+        if (clean.length >= 3) ldspSet.add(clean);
+      }
+
+      const activeCatalog = catalogProducts.filter((p) => {
+        if (!p || p.isDeleted || p.archived) return false;
+        const pr = Number(p.price) || Number(p.purchasePrice) || Number(p.sellingPrice) || Number(p.retailPrice) || 0;
+        const hasVarPr = Array.isArray(p.variations) && p.variations.some((v: any) => (Number(v?.price) || Number(v?.purchasePrice) || 0) > 0);
+        return pr > 0 || hasVarPr;
+      });
+
+      const pickOptions = (
+        keywords: string[],
+        exclude: string[],
+        cats: string[],
+      ) =>
+        activeCatalog
+          .filter((p) => {
+            const catLow = String(p.category || "").toLowerCase().replace(/ё/g, "е");
+            const hay = `${p.name || ""} ${p.category || ""} ${p.subcategory || ""} ${p.brand || ""}`
+              .toLowerCase()
+              .replace(/ё/g, "е");
+            if (exclude.some((ex) => hay.includes(ex))) return false;
+            const catHit = cats.some((c) => catLow.includes(c));
+            const kwHit = keywords.some((k) => hay.includes(k));
+            return catHit || kwHit;
+          })
+          .slice(0, 120)
+          .map((p) => ({
+            id: String(p.id),
+            name: String(p.name || ""),
+            category: String(p.category || ""),
+            price: Number(p.price) || Number(p.purchasePrice) || Number(p.sellingPrice) || 0,
+          }));
+
+      const catalogGroups = {
+        hinges: pickOptions(["петля", "петли"], ["вешал", "ручк", "заглуш", "огранич", "демпфер"], ["петл"]),
+        drawerSlides: pickOptions(
+          ["направляющ", "тандем", "tandem", "legrabox", "ящик", "скрытого", "шариков", "телескоп"],
+          ["вешал", "купе", "заглушк", "держатель"],
+          ["выдвиж"],
+        ),
+        handles: pickOptions(
+          ["ручка", "ручки", "gola", "гола", "скоб", "кнопк"],
+          ["крючок", "вешал", "заглуш", "соединит", "push", "толкат", "магнит", "адаптер", "поводок", "демпфер"],
+          ["ручк", "лицевая фурнитура"],
+        ),
+        countertops: pickOptions(
+          ["столешниц", "постформинг", "слотекс", "скиф", "кедр", "компакт"],
+          ["стеновая", "стеновой", "фартук", "вырез", "стык", "планк", "плинтус", "кромк", "заглуш"],
+          ["столешниц"],
+        ),
+        dryers: pickOptions(
+          ["сушил", "посудосуш", "сушк"],
+          ["поддон для", "держатель", "вставка"],
+          ["сушил", "посудосуш"],
+        ),
+        supports: pickOptions(
+          ["опора", "ножк"],
+          ["цокол", "клипса", "заглуш", "угол", "барн", "столешниц", "v-образ", "подстоль"],
+          ["опор"],
+        ),
+        plinths: pickOptions(
+          ["цоколь", "цокольный"],
+          ["угол", "углов", "соединен", "стык", "заглуш", "клипса", "опора", "ножк"],
+          ["цокол"],
+        ),
+        plinthCorners: activeCatalog
+          .filter((p) => {
+            const hay = `${p.name || ""} ${p.category || ""}`.toLowerCase().replace(/ё/g, "е");
+            return hay.includes("цокол") && (hay.includes("угол") || hay.includes("соедин"));
+          })
+          .map((p) => ({
+            id: String(p.id),
+            name: String(p.name || ""),
+            category: String(p.category || ""),
+            price: Number(p.price) || Number(p.purchasePrice) || 0,
+          })),
+        lifts: pickOptions(
+          ["подъем", "подъём", "газлифт", "aventos", "авентос", "лифт"],
+          ["выдвиж", "бутылоч"],
+          ["подъем", "подъём"],
+        ),
+      };
+
+      res.json({
+        template,
+        options: {
+          ldspDecors: Array.from(ldspSet).sort((a, b) => a.localeCompare(b, "ru")),
+          facadeTypes: publicPricelists.facadeTypes,
+          catalogGroups,
+          specificationSummary: {
+            contractSumIncludes: ctx.contractSumIncludes,
+            assemblyPercentage: Number(generalDoc?.assemblyPercentage || 0),
+            minAssemblyPrice: Number(generalDoc?.minAssemblyPrice || 0),
+            deliveryBasePrice: Number(generalDoc?.deliveryTariffs?.basePrice || 0),
+          },
+        },
+      });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка загрузки шаблона расчёта ИИ-бота" });
+    }
+  });
+
+  app.post("/api/vk-bot/calc-template", async (req, res) => {
+    try {
+      const auth = await resolveAuthenticatedUser(req);
+      if (!auth.ok || !auth.companyId) {
+        return res.status(auth.status || 401).json({ error: auth.error || "Требуется авторизация" });
+      }
+      const companyId =
+        auth.isSuperAdmin && typeof req.body?.companyId === "string" && req.body.companyId.trim()
+          ? req.body.companyId.trim()
+          : auth.companyId;
+      const incoming = (req.body?.template && typeof req.body.template === "object"
+        ? req.body.template
+        : req.body) as VkBotCalcTemplateConfig;
+      const saved = await saveBotCalcTemplate(companyId, incoming);
+      res.json({ success: true, template: saved });
+    } catch (e: any) {
+      res.status(500).json({ error: e?.message || "Ошибка сохранения шаблона расчёта ИИ-бота" });
+    }
+  });
+
+  // Background delayed estimate worker (every 10s)
+  if (!delayedEstimateWorkerStarted) {
+    delayedEstimateWorkerStarted = true;
+    setInterval(async () => {
+      try {
+        // Cleanup stale activeTurnResults (> 10 min)
+        const nowMs = Date.now();
+        for (const [k, v] of activeTurnResults.entries()) {
+          if (nowMs - v.createdAt > 10 * 60_000) activeTurnResults.delete(k);
+        }
+
+        const jobs = await readCollectionDocs(DELAYED_EST_COL);
+        for (const entry of jobs) {
+          const job = entry?.data as DelayedEstimateJob | null;
+          if (!job || !job.sendAt || !job.companyId || !job.vkPeerId) continue;
+          if (new Date(job.sendAt).getTime() > nowMs) continue;
+
+          // Delete job immediately to avoid double-sends across ticks
+          await localStore.deleteDoc?.(`${DELAYED_EST_COL}/${job.id}`);
+          if (isPostgresAvailable()) {
+            try {
+              await dbQueryWithRetry(() =>
+                prisma.dbDocument.deleteMany({ where: { path: `${DELAYED_EST_COL}/${job.id}` } }),
+              );
+            } catch (_) {}
+          }
+
+          const fresh = await getIntegrationByCompanyId(job.companyId);
+          if (!fresh || !fresh.isActive || !fresh.vkAccessToken || Number(fresh.aiBalanceRub) <= 0) continue;
+
+          const session = await getDialogSession(job.companyId, job.vkPeerId);
+          if (session?.isPaused) {
+            console.log(`[VK-BOT] Canceled delayed estimate because dialog is paused: ${job.companyId}:${job.vkPeerId}`);
+            continue;
+          }
+
+          const attachments: string[] = [];
+          if (job.sendPdfKp && job.estimate) {
+            try {
+              const { compData, generalDoc } = await loadCompanyPricingContext(job.companyId);
+              const pdfBuf = generateKpPdfBuffer({
+                companyName: job.companyName || compData?.name || "Мебельная компания",
+                generalDoc: generalDoc || {},
+                compData: compData || {},
+                clientName: job.clientName || session?.clientName || undefined,
+                estimate: job.estimate,
+                primaryVariantDoc: job.primaryVariantDoc,
+              });
+              const docAtt = await uploadVkDocumentAttachment(
+                fresh.vkAccessToken,
+                job.vkPeerId,
+                pdfBuf,
+                `КП_${(job.estimate.furnitureLabel || "Мебель").replace(/[^a-zA-Zа-яА-Я0-9_-]/g, "_")}.pdf`,
+              );
+              if (docAtt) attachments.push(docAtt);
+            } catch (pdfErr: any) {
+              console.warn("[VK-BOT] Delayed PDF KP generation failed:", pdfErr?.message || pdfErr);
+            }
+          }
+
+          const sent = await sendTrackedVkMessage({
+            companyId: job.companyId,
+            vkGroupId: fresh.vkGroupId,
+            accessToken: fresh.vkAccessToken,
+            peerId: job.vkPeerId,
+            text: job.replyText,
+            attachments,
+          });
+          if (sent.ok) {
+            await saveConversationMessage({
+              companyId: job.companyId,
+              vkGroupId: fresh.vkGroupId,
+              vkPeerId: job.vkPeerId,
+              vkEventId: null,
+              role: "assistant",
+              content: attachments.length > 0 ? `${job.replyText}\n[Прикреплено PDF КП]` : job.replyText,
+              imageUrl: null,
+            });
+            await upsertDialogSession(job.companyId, fresh.vkGroupId, job.vkPeerId, {
+              lastBotMessageAt: new Date().toISOString(),
+            });
+            if (fresh.sendToBitrix24 && job.dealId) {
+              const { compData } = await loadCompanyPricingContext(job.companyId);
+              await addDealTimelineComment(
+                job.companyId,
+                compData,
+                job.dealId,
+                `⏱ Отложенный расчёт отправлен покупателю в ВК:\n${job.replyText}`,
+              );
+            }
+          }
+        }
+      } catch (err) {
+        console.error("[VK-BOT] Delayed estimate worker error:", err);
+      }
+    }, 10_000);
+  }
 }

@@ -1633,6 +1633,9 @@ export const LandingPage = ({ onLogin, onRegister }: { onLogin: () => void, onRe
             </a>
           </div>
           <p className="text-gray-400 text-sm">© 2026 Мебель План. Все права защищены.</p>
+          <p className="text-gray-400 text-xs mt-1.5">
+            ИП Бобкин Иван Николаевич · ИНН 510999506050 · ОГРНИП 326784700378458
+          </p>
         </div>
       </footer>
 

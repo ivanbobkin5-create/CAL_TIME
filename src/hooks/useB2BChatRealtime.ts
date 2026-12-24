@@ -15,6 +15,18 @@ export interface B2BChatReplyPreview {
   text: string;
 }
 
+export interface B2BChatForwardedFrom {
+  messageId: string;
+  orderId: string;
+  orderName: string;
+  threadId?: string;
+  dealId?: string;
+  senderUserName: string;
+  senderCompanyName?: string;
+  text: string;
+  createdAt?: string;
+}
+
 export interface B2BChatMessage {
   id: string;
   orderId: string;
@@ -26,6 +38,7 @@ export interface B2BChatMessage {
   text: string;
   attachments?: B2BChatAttachment[];
   replyTo?: B2BChatReplyPreview | null;
+  forwardedFrom?: B2BChatForwardedFrom | null;
   editedAt?: string;
   createdAt: string;
 }
@@ -56,6 +69,10 @@ export interface B2BChatThread {
   lastReadAtByCompany?: Record<string, string>;
   unreadCount?: number;
   messageCount?: number;
+  isArchived?: boolean;
+  archiveReason?: "completed_order" | "partner_unlinked" | "manual" | null;
+  isPartnerLinked?: boolean;
+  partnerUnlinked?: boolean;
 }
 
 export interface B2BChatPartnerStats {
@@ -76,6 +93,8 @@ export interface B2BChatPartner {
   unreadCount: number;
   lastMessageAt?: string;
   generalThreadId: string;
+  isLinked?: boolean;
+  isArchived?: boolean;
   stats: B2BChatPartnerStats;
 }
 
@@ -327,6 +346,36 @@ export function useB2BChatRealtime({
         } catch (_) {}
       });
 
+      es.addEventListener("chat:threads-refresh", () => {
+        fetchThreads(true);
+      });
+
+      es.addEventListener("chat:partner-history-deleted", (ev: MessageEvent) => {
+        try {
+          const payload = JSON.parse(ev.data);
+          const deletedIds = new Set<string>(
+            Array.isArray(payload?.deletedThreadIds) ? payload.deletedThreadIds.map(String) : []
+          );
+          const deletedPartnerId = String(payload?.partnerCompanyId || "").trim();
+          setThreads((prev) => {
+            const next = prev.filter((t) => {
+              if (deletedIds.size > 0 && deletedIds.has(String(t.id))) return false;
+              if (
+                deletedPartnerId &&
+                (String(t.salonCompanyId || "") === deletedPartnerId ||
+                  String(t.productionCompanyId || "") === deletedPartnerId)
+              ) {
+                return false;
+              }
+              return true;
+            });
+            persistThreadsCache(cid, next);
+            return next;
+          });
+        } catch (_) {}
+        fetchThreads(true);
+      });
+
       es.addEventListener("connected", () => {
         // Silent sync after reconnect so no missed messages slip through without UI flicker
         fetchThreads(true);
@@ -337,9 +386,10 @@ export function useB2BChatRealtime({
       if (es) es.close();
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
-  }, [companyId, fetchThreads]);
+  }, [companyId, fetchThreads, persistThreadsCache]);
 
   const totalUnread = threads.reduce((acc, t) => {
+    if (t.isArchived) return acc;
     const cid = String(companyId || "").trim();
     const count =
       t.unreadCount !== undefined

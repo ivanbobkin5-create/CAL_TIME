@@ -67,6 +67,7 @@ export type KitchenModuleFillingType =
   | 'upper_hood'
   | 'upper_lift_2'
   | 'upper_corner'
+  | 'upper_open'
   | 'tall_fridge'
   | 'tall_oven_micro'
   | 'tall_oven_micro_1drawer'

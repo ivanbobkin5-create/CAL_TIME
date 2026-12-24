@@ -34,6 +34,7 @@ export interface SystemNewsItem {
   actionPartnerCompanyId?: string;
   actionPartnerCompanyName?: string;
   actionLabel?: string;
+  adminOnly?: boolean;
 }
 
 interface NotificationCenterModalProps {
@@ -76,6 +77,7 @@ export const NotificationCenterModal: React.FC<NotificationCenterModalProps> = (
   // Filter news relevant to current user and company
   const relevantNews = newsList.filter((item) => {
     if (!item.isActive) return false;
+    if (item.adminOnly && userData?.role && userData.role !== "admin") return false;
     if (item.targetAudience === "all") return true;
 
     const compType = (companyData?.type || "").toLowerCase();

@@ -53,6 +53,7 @@ import {
   resolveProductCustomParamValue,
   formatCustomParamValue,
 } from "./components/Products/CategorySchemaModal";
+import { OnboardingTour } from "./components/Onboarding/OnboardingTour";
 
 let GLOBAL_SYSTEM_BRANDS: SystemBrandItem[] = [...DEFAULT_SYSTEM_BRANDS];
 
@@ -289,6 +290,7 @@ import { PublicPackageView } from "./components/PublicPackageView";
 import { ERPSettingsTab } from "./components/Settings/ERPSettingsTab";
 import { Constructor3DSettingsTab } from "./components/Constructor3D/Constructor3DSettingsTab";
 import { VkAiBotSettingsTab } from "./components/Settings/VkAiBotSettingsTab";
+import { setAuthTokenInMemory, getEffectiveAuthToken } from "./lib/authMemory";
 import { Supplier, ProcurementSettings } from "./types";
 import { SuppliersSettings } from "./components/Admin/SuppliersSettings";
 import { ProcurementView } from "./components/Procurement/ProcurementView";
@@ -299,7 +301,7 @@ import { MaterialResidual } from "./components/ERP/types";
 import { ProjectsView } from "./components/Projects/ProjectsView";
 import { PartnerOrdersView } from "./components/Projects/PartnerOrdersView";
 import { ProjectSpecificationView } from "./components/Projects/ProjectSpecificationView";
-import { CoefficientDiffBanner, normalizeCoefficients } from "./components/Projects/CoefficientDiffBanner";
+import { CoefficientDiffBanner, normalizeCoefficients, extractUsedCoefficientKeys } from "./components/Projects/CoefficientDiffBanner";
 import { ProjectSetCheckoutModal } from "./components/Projects/ProjectSetCheckoutModal";
 import { SpecificationPrintView } from "./components/Projects/SpecificationPrintView";
 import { CommercialProposalPrintView } from "./components/Projects/CommercialProposalPrintView";
@@ -428,7 +430,9 @@ import {
   Boxes,
   Box,
   KeyRound,
-  Bot
+  Bot,
+  ArrowRight,
+  Unlink
 } from "lucide-react";
 
 // --- START OF OFFLINE CACHE AND SYNC ENGINE ---
@@ -12706,8 +12710,11 @@ const Bitrix24DashboardView = ({
   updateDoc?: any;
   onSnapshot?: any;
 }) => {
-  const [dealActiveSubTab, setDealActiveSubTab] = useState<'variants' | 'procurement' | 'timeline'>('variants');
+  const [dealActiveSubTab, setDealActiveSubTab] = useState<'variants' | 'ai_vk' | 'procurement' | 'timeline'>('variants');
   const [selectedProjectIds, setSelectedProjectIds] = useState<string[]>([]);
+  const [promotedAiIds, setPromotedAiIds] = useState<Set<string>>(() => new Set());
+  const [promotingAiGroupKey, setPromotingAiGroupKey] = useState<string | null>(null);
+  const [aiPromoteError, setAiPromoteError] = useState<string | null>(null);
   const [stageInfo, setStageInfo] = useState<B24DealStageInfo | null>(null);
   const [loadingStages, setLoadingStages] = useState(false);
 
@@ -12723,8 +12730,17 @@ const Bitrix24DashboardView = ({
     }
   }, [b24Context?.dealId, companyData?.bitrix24?.webhookUrl]);
 
-  // Filter projects for this deal or show associated ones
-  const dealProjects = useMemo(() => {
+  const isAiVkDealProj = (p: any): boolean => {
+    if (!p || promotedAiIds.has(String(p.id))) return false;
+    const src = p.source || p.data?.source;
+    if (src === "manual") return false;
+    if (src === "ai_vk" || src === "ВК (ИИ-менеджер)" || p.createdBy === "vk_ai_bot") return true;
+    const vg = String(p.variantGroupId || p.data?.variantGroupId || "");
+    return vg.startsWith("vk_ai_");
+  };
+
+  // All projects matched to this deal (before separating manual vs AI VK drafts)
+  const allDealMatchedProjects = useMemo(() => {
     if (!b24Context?.dealId) return projects;
     const targetDealStr = String(b24Context.dealId).trim();
     const matched = projects.filter((p: any) => {
@@ -12762,6 +12778,77 @@ const Bitrix24DashboardView = ({
       return true;
     });
   }, [projects, b24Context?.dealId]);
+
+  // Regular / promoted variants shown under "Варианты расчётов"
+  const dealProjects = useMemo(() => {
+    return allDealMatchedProjects.filter((p: any) => !isAiVkDealProj(p));
+  }, [allDealMatchedProjects, promotedAiIds]);
+
+  // AI VK drafts linked to this deal (shown in "Расчеты ИИ")
+  const dealAiGroups = useMemo(() => {
+    const aiItems = allDealMatchedProjects.filter((p: any) => isAiVkDealProj(p));
+    const map = new Map<string, any[]>();
+    for (const p of aiItems) {
+      const vg = String(p.variantGroupId || p.data?.variantGroupId || p.id);
+      const list = map.get(vg) || [];
+      list.push(p);
+      map.set(vg, list);
+    }
+    return Array.from(map.entries()).map(([groupKey, variants]) => ({
+      groupKey,
+      variants: variants.sort((a, b) => Number(a.totalPrice || 0) - Number(b.totalPrice || 0)),
+      primary: variants[1] || variants[0],
+    }));
+  }, [allDealMatchedProjects, promotedAiIds]);
+
+  const handlePromoteDealAiGroup = async (groupKey: string, variants: any[]) => {
+    if (promotingAiGroupKey) return;
+    setAiPromoteError(null);
+    setPromotingAiGroupKey(groupKey);
+    try {
+      const variantGroupId =
+        variants.map((v: any) => v.variantGroupId || v.data?.variantGroupId).find(Boolean) || "";
+      const projectIds = variants.map((v: any) => String(v.id)).filter(Boolean);
+      const token =
+        localStorage.getItem("auth_token") ||
+        localStorage.getItem("token") ||
+        localStorage.getItem("meb_auth_token") ||
+        "";
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+
+      const res = await fetch("/api/vk-bot/projects/promote", {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          variantGroupId: variantGroupId || undefined,
+          projectIds,
+          companyId: companyData?.id,
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(json?.error || "Не удалось перенести расчёт в варианты");
+      }
+      const nextIds = Array.isArray(json.updatedIds) && json.updatedIds.length > 0 ? json.updatedIds : projectIds;
+      setPromotedAiIds((prev) => {
+        const copy = new Set(prev);
+        for (const id of nextIds) copy.add(String(id));
+        for (const id of projectIds) copy.add(String(id));
+        return copy;
+      });
+      setDealActiveSubTab("variants");
+      try {
+        window.dispatchEvent(
+          new CustomEvent("meb_sync_completed", { detail: { path: `companies/${companyData?.id}/projects` } }),
+        );
+      } catch (_) {}
+    } catch (err: any) {
+      setAiPromoteError(err?.message || "Ошибка переноса расчёта в варианты");
+    } finally {
+      setPromotingAiGroupKey(null);
+    }
+  };
 
   // Check if any project or deal is formalized (Contract signed)
   const isAnyFormalized = useMemo(() => {
@@ -12870,6 +12957,19 @@ const Bitrix24DashboardView = ({
             <span>Варианты расчётов ({dealProjects.length})</span>
           </button>
 
+          <button
+            onClick={() => setDealActiveSubTab('ai_vk')}
+            className={cn(
+              "flex items-center gap-2 px-4 py-2.5 rounded-xl font-black text-xs transition-all cursor-pointer",
+              dealActiveSubTab === 'ai_vk'
+                ? "bg-indigo-600 text-white shadow-sm"
+                : "text-gray-600 hover:text-gray-900 hover:bg-gray-100"
+            )}
+          >
+            <Bot className="w-4 h-4" />
+            <span>Расчеты ИИ ({dealAiGroups.length})</span>
+          </button>
+
           {Boolean(companyData?.procurementEnabled || companyData?.activeModules?.procurement || companyData?.modules?.procurement) && (
             <button
               onClick={() => setDealActiveSubTab('procurement')}
@@ -12924,6 +13024,109 @@ const Bitrix24DashboardView = ({
           </button>
         )}
       </div>
+
+      {/* AI VK Estimates Tab */}
+      {dealActiveSubTab === 'ai_vk' && (
+        <div className="bg-white p-5 md:p-6 rounded-3xl border border-gray-200 shadow-xs space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-lg font-extrabold text-gray-900 flex items-center gap-2">
+                <Bot className="w-5 h-5 text-indigo-600" />
+                <span>Расчеты ИИ по сделке</span>
+              </h2>
+              <p className="text-xs text-gray-500 mt-0.5">
+                Черновики в 3 комплектациях, созданные ИИ-ботом ВКонтакте. Перенесите нужный расчёт в «Варианты расчётов», чтобы оформить заказ.
+              </p>
+            </div>
+          </div>
+
+          {aiPromoteError && (
+            <div className="p-3 rounded-xl bg-red-50 border border-red-200 text-red-700 text-xs font-semibold">
+              {aiPromoteError}
+            </div>
+          )}
+
+          {dealAiGroups.length === 0 ? (
+            <div className="text-center py-12 bg-gray-50 rounded-2xl border border-dashed border-gray-200 space-y-2">
+              <Bot className="w-10 h-10 text-gray-300 mx-auto" />
+              <h3 className="font-bold text-gray-700 text-sm">Черновиков ИИ по этой сделке пока нет</h3>
+              <p className="text-xs text-gray-400 max-w-sm mx-auto">
+                Когда ИИ-бот выполнит расчёт для клиента ВКонтакте, все 3 комплектации появятся здесь автоматически.
+              </p>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {dealAiGroups.map(({ groupKey, variants, primary }) => {
+                const isBusy = promotingAiGroupKey === groupKey;
+                const title =
+                  primary?.aiGroupTitle ||
+                  primary?.data?.aiGroupTitle ||
+                  primary?.name ||
+                  "Расчет ИИ ВКонтакте";
+                const cInfo = primary?.clientInfo || primary?.data?.clientInfo || {};
+                return (
+                  <div
+                    key={groupKey}
+                    className="rounded-2xl border border-indigo-200 bg-indigo-50/30 p-5 space-y-4"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0">
+                        <h3 className="font-extrabold text-gray-900 text-sm truncate">{title}</h3>
+                        <div className="flex flex-wrap items-center gap-3 text-xs text-gray-500">
+                          {cInfo?.name && <span className="font-semibold text-gray-700">{cInfo.name}</span>}
+                          {cInfo?.phone && <span className="font-semibold text-emerald-700">{cInfo.phone}</span>}
+                          {cInfo?.preferredCallTime && (
+                            <span className="text-amber-700 font-semibold">Удобное время: {cInfo.preferredCallTime}</span>
+                          )}
+                          <span>Вариантов: {variants.length}</span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handlePromoteDealAiGroup(groupKey, variants)}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold shadow-xs transition-all cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        <ArrowRight className="w-3.5 h-3.5" />
+                        <span>{isBusy ? "Перенос..." : "Перенести в варианты расчётов"}</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      {variants.map((v: any) => {
+                        const price = Math.round(Number(v.totalPrice || v.data?.totalPrice || 0));
+                        return (
+                          <div
+                            key={v.id}
+                            className="bg-white rounded-xl border border-gray-200 p-3.5 flex flex-col justify-between gap-2.5"
+                          >
+                            <div>
+                              <div className="text-xs font-extrabold text-gray-900 truncate" title={v.name}>
+                                {v.tierName || v.data?.tierName || v.name}
+                              </div>
+                              <div className="text-lg font-black text-indigo-700 mt-1 tabular-nums">
+                                {price.toLocaleString("ru-RU")} ₽
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => onLoadProject(v)}
+                              className="w-full py-1.5 px-3 rounded-lg bg-gray-100 hover:bg-indigo-600 hover:text-white text-gray-700 text-xs font-bold transition-colors cursor-pointer"
+                            >
+                              Открыть вариант
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Procurement Tab */}
       {dealActiveSubTab === 'procurement' && (
@@ -16746,32 +16949,7 @@ const SummaryView = ({
         };
 
         // Collect ONLY coefficient categories actually present in this project
-        const usedCoeffKeys = new Set<string>();
-        summaryRows.forEach((row) => {
-          if (!row.coeffKey) return;
-          if (row.coeffKey === "kitchen_set" && row.rawProduct) {
-            const kp = row.rawProduct;
-            (kp.kitchenModules || []).forEach((km: any) => {
-              const mod = (catalogProducts || []).find((cp: any) => String(cp.id) === String(km.id));
-              if (mod?.category) usedCoeffKeys.add(`cat_${mod.category}`);
-            });
-            (kp.kitchenHardware || []).forEach((hw: any) => {
-              const p = (catalogProducts || []).find((cp: any) => String(cp.id) === String(hw.productId));
-              usedCoeffKeys.add(p?.category ? `cat_${p.category}` : "hardware");
-            });
-            (kp.kitchenCountertops || []).forEach((ct: any) => {
-              const p = (catalogProducts || []).find((cp: any) => String(cp.id) === String(ct.productId));
-              usedCoeffKeys.add(p?.category ? `cat_${p.category}` : "cat_Столешницы и стеновые");
-            });
-            (kp.kitchenFacades || []).forEach((fac: any) => {
-              if (fac?.category) usedCoeffKeys.add(`cat_${fac.category}`);
-            });
-            return;
-          }
-          if ((row.total || 0) > 0 || (row.coeffBaseAmount || 0) > 0) {
-            usedCoeffKeys.add(row.coeffKey);
-          }
-        });
+        const usedCoeffKeys = extractUsedCoefficientKeys(summaryRows, catalogProducts);
 
         const savedTotalCalculated =
           selectedProjectCoefficientsMode === 'saved'
@@ -16787,7 +16965,7 @@ const SummaryView = ({
           <CoefficientDiffBanner
             savedSnapshot={savedSnapshotToUse}
             currentCoefficients={currentCoefficients}
-            usedCategoryKeys={Array.from(usedCoeffKeys)}
+            usedCategoryKeys={usedCoeffKeys}
             activeMode={selectedProjectCoefficientsMode}
             savedTotal={savedTotalCalculated}
             currentTotal={currentTotalCalculated}
@@ -20110,6 +20288,7 @@ const SettingsView = ({
   toggleSpecialCondition,
   updateStandardCoefficient,
   updateSalonCoefficient,
+  onUnlinkPartner,
   ownProductionConfig,
   companyInfo,
   setCompanyInfo,
@@ -20158,6 +20337,7 @@ const SettingsView = ({
   isGeneralSettingsLoaded = false,
   isProductionConfigLoaded = false,
   companyEmployees = [],
+  authToken,
 }: {
   isGeneralSettingsLoaded?: boolean;
   isProductionConfigLoaded?: boolean;
@@ -20232,6 +20412,7 @@ const SettingsView = ({
   toggleSpecialCondition: (id: string) => void;
   updateStandardCoefficient: (cat: string, val: string) => void;
   updateSalonCoefficient: (salonId: string, cat: string, val: string) => void;
+  onUnlinkPartner?: (salon: any) => void;
   ownProductionConfig: OwnProductionConfig;
   setOwnProductionConfig: React.Dispatch<
     React.SetStateAction<OwnProductionConfig>
@@ -20275,6 +20456,7 @@ const SettingsView = ({
   setSpecificationConfig?: React.Dispatch<React.SetStateAction<any>>;
   userData?: any;
   setUserData?: any;
+  authToken?: string | null;
   onLogout?: () => void;
   isConstructor3DAllowed?: boolean;
 }) => {
@@ -20299,6 +20481,18 @@ const SettingsView = ({
     setActiveSubTabState(tab);
     try { localStorage.setItem("meb_settings_subtab", tab); } catch (_) {}
   };
+  useEffect(() => {
+    const handler = (e: Event) => {
+      const targetTab = (e as CustomEvent)?.detail;
+      if (targetTab) {
+        setActiveSubTab(targetTab);
+      }
+    };
+    window.addEventListener("meb_open_settings_subtab", handler);
+    return () => window.removeEventListener("meb_open_settings_subtab", handler);
+  }, []);
+  const [b24InstallPortalInput, setB24InstallPortalInput] = useState("");
+  const [copiedB24Handler, setCopiedB24Handler] = useState(false);
   const [productModeratorSearch, setProductModeratorSearch] = useState("");
   const [productCreatorSearch, setProductCreatorSearch] = useState("");
 
@@ -21131,6 +21325,8 @@ const SettingsView = ({
           <VkAiBotSettingsTab
             companyId={companyData?.id}
             companyData={companyData}
+            authToken={authToken}
+            userRole={userRole}
             showAlert={showAlert}
           />
         )}
@@ -25181,22 +25377,36 @@ const SettingsView = ({
                             )}
                           </div>
 
-                          <button
-                            onClick={() => toggleSpecialCondition(salon.id)}
-                            className={cn(
-                              "w-full py-2 px-4 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-2 cursor-pointer",
-                              isSpecial
-                                ? "bg-blue-600 text-white shadow-md shadow-blue-100"
-                                : "bg-white text-gray-600 border border-gray-200 hover:border-blue-300 hover:text-blue-600",
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => toggleSpecialCondition(salon.id)}
+                              className={cn(
+                                "flex-1 py-2 px-3 rounded-xl text-xs font-bold transition-all flex items-center justify-center gap-1.5 cursor-pointer min-w-0",
+                                isSpecial
+                                  ? "bg-blue-600 text-white shadow-md shadow-blue-100"
+                                  : "bg-white text-gray-600 border border-gray-200 hover:border-blue-300 hover:text-blue-600",
+                              )}
+                            >
+                              {isSpecial && (
+                                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                              )}
+                              <span className="truncate">
+                                Спец условия {isSpecial ? "активны" : "не активны"}
+                              </span>
+                            </button>
+                            {onUnlinkPartner && (
+                              <button
+                                type="button"
+                                onClick={() => onUnlinkPartner(salon)}
+                                title="Открепить компанию от производства (чаты перенесутся в архив)"
+                                className="shrink-0 py-2 px-3 rounded-xl text-xs font-bold bg-white text-red-600 border border-red-200 hover:bg-red-50 hover:border-red-300 transition-all flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap"
+                              >
+                                <Unlink className="w-3.5 h-3.5 shrink-0" />
+                                <span>Открепить</span>
+                              </button>
                             )}
-                          >
-                            {isSpecial ? (
-                              <CheckCircle2 className="w-4 h-4" />
-                            ) : (
-                              <div className="w-4 h-4" />
-                            )}
-                            Спец условия {isSpecial ? "активны" : "не активны"}
-                          </button>
+                          </div>
                         </div>
                       );
                     })}
@@ -25784,6 +25994,59 @@ const SettingsView = ({
                         >
                           Зарегистрировать вкладку в CRM
                         </button>
+                      </div>
+
+                      <div className="pt-3 mt-1 border-t border-blue-100 space-y-2">
+                        <p className="text-[11px] font-bold text-gray-800">
+                          Установка приложения для других компаний и клиентов:
+                        </p>
+                        <p className="text-[11px] text-gray-600 leading-relaxed">
+                          Ссылка внутри конкретного портала содержит его поддомен (например, <code className="bg-gray-100 px-1 rounded">компания.bitrix24.ru</code>), поэтому другим клиентам её отдавать нельзя. Для других порталов используйте публикацию в <b>Битрикс24.Маркет</b> или передайте единый URL обработчика ниже:
+                        </p>
+                        <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center">
+                          <div className="flex-1 flex items-center justify-between gap-2 px-3 py-1.5 bg-slate-50 border border-gray-200 rounded-xl">
+                            <code className="text-[11px] font-mono text-blue-700 truncate select-all">
+                              {typeof window !== "undefined" ? window.location.origin : "https://mebel-plan.ru"}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const urlToCopy = typeof window !== "undefined" ? window.location.origin : "https://mebel-plan.ru";
+                                navigator.clipboard?.writeText(urlToCopy).catch(() => {});
+                                setCopiedB24Handler(true);
+                                setTimeout(() => setCopiedB24Handler(false), 2000);
+                              }}
+                              className="px-2.5 py-1 bg-white hover:bg-blue-50 text-blue-700 border border-blue-200 rounded-lg text-[10px] font-bold shrink-0 cursor-pointer"
+                            >
+                              {copiedB24Handler ? "Скопировано" : "Копировать URL"}
+                            </button>
+                          </div>
+                        </div>
+                        <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                          <input
+                            type="text"
+                            placeholder="Домен портала клиента (например: partner.bitrix24.ru)"
+                            value={b24InstallPortalInput}
+                            onChange={(e) => setB24InstallPortalInput(e.target.value)}
+                            className="flex-1 px-3 py-1.5 bg-white border border-gray-200 rounded-xl text-[11px] outline-none focus:ring-2 focus:ring-blue-500"
+                          />
+                          {(() => {
+                            const cleaned = b24InstallPortalInput.trim().toLowerCase().replace(/^https?:\/\//, "").split("/")[0].trim();
+                            if (!cleaned) return null;
+                            const domain = cleaned.includes(".") ? cleaned : `${cleaned}.bitrix24.ru`;
+                            return (
+                              <a
+                                href={`https://${domain}/devops/section/standard/`}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1.5 shrink-0"
+                              >
+                                <span>Открыть установку на {domain}</span>
+                                <ExternalLink className="w-3 h-3" />
+                              </a>
+                            );
+                          })()}
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -41622,6 +41885,13 @@ export default function App() {
 
   // System News & Notification Center
   const [systemNewsList, setSystemNewsList] = useState<SystemNewsItem[]>([]);
+  const [b24AuthToken, setB24AuthToken] = useState<string | null>(null);
+  const [vkAdminBalanceAlert, setVkAdminBalanceAlert] = useState<{
+    showAlert: boolean;
+    level?: "low" | "zero" | "ok";
+    balanceRub?: number;
+    thresholdRub?: number;
+  } | null>(null);
   const [readNewsIds, setReadNewsIds] = useState<string[]>(() => {
     try {
       const saved = localStorage.getItem("mebel_read_news_ids");
@@ -41650,6 +41920,64 @@ export default function App() {
     return () => clearInterval(interval);
   }, []);
 
+  useEffect(() => {
+    const effectiveRole = userRole || userData?.role;
+    const isAdminUser = effectiveRole === "admin";
+    const token = getEffectiveAuthToken(b24AuthToken);
+    if (!companyData?.id || !isAdminUser || !token) {
+      setVkAdminBalanceAlert(null);
+      return;
+    }
+    let cancelled = false;
+    const loadVkAlert = async () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      try {
+        const res = await fetch(`/api/vk-bot/admin-alert?companyId=${encodeURIComponent(companyData.id)}`, {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: "no-store",
+        });
+        if (!res.ok) return;
+        const data = await res.json().catch(() => null);
+        if (!cancelled && data) {
+          setVkAdminBalanceAlert(data);
+        }
+      } catch (_) {}
+    };
+    loadVkAlert();
+    const iv = setInterval(loadVkAlert, 120000);
+    return () => {
+      cancelled = true;
+      clearInterval(iv);
+    };
+  }, [companyData?.id, userRole, userData?.role, b24AuthToken]);
+
+  const effectiveSystemNewsList = useMemo<SystemNewsItem[]>(() => {
+    const effectiveRole = userRole || userData?.role;
+    if (effectiveRole !== "admin" || !vkAdminBalanceAlert?.showAlert || !companyData?.id) {
+      return systemNewsList;
+    }
+    const isZero = vkAdminBalanceAlert.level === "zero";
+    const balStr = Number(vkAdminBalanceAlert.balanceRub || 0).toFixed(2);
+    const alertItem: SystemNewsItem = {
+      id: `vk_bot_balance_${vkAdminBalanceAlert.level}_${companyData.id}`,
+      title: isZero
+        ? "Баланс ИИ-менеджера ВК исчерпан (0 ₽)"
+        : `Низкий баланс ИИ-менеджера ВК (${balStr} ₽)`,
+      content: isZero
+        ? "ИИ-менеджер ВКонтакте приостановлен из-за нулевого баланса. Пополните баланс в разделе «Настройки → Бот ВКонтакте (ИИ)»."
+        : `На балансе ИИ-менеджера осталось ${balStr} ₽ (порог уведомления: ${vkAdminBalanceAlert.thresholdRub || 30} ₽). Рекомендуем пополнить баланс.`,
+      type: "warning",
+      targetAudience: "private",
+      targetCompanyId: companyData.id,
+      adminOnly: true,
+      isBanner: false,
+      createdAt: new Date().toISOString(),
+      authorName: "ИИ-менеджер ВКонтакте",
+      isActive: true,
+    };
+    return [alertItem, ...systemNewsList];
+  }, [systemNewsList, vkAdminBalanceAlert, companyData?.id, userRole, userData?.role]);
+
   const handleMarkNewsAsRead = (id: string) => {
     setReadNewsIds(prev => {
       const updated = Array.from(new Set([...prev, id]));
@@ -41661,7 +41989,7 @@ export default function App() {
   };
 
   const handleMarkAllNewsAsRead = () => {
-    const allIds = systemNewsList.map(n => n.id);
+    const allIds = effectiveSystemNewsList.map(n => n.id);
     setReadNewsIds(allIds);
     try {
       localStorage.setItem("mebel_read_news_ids", JSON.stringify(allIds));
@@ -41670,7 +41998,7 @@ export default function App() {
 
   // Calculate active global banner news
   const activeBannerNews = useMemo(() => {
-    const bannerItems = systemNewsList.filter(n => n.isActive && n.isBanner);
+    const bannerItems = effectiveSystemNewsList.filter(n => n.isActive && n.isBanner);
     if (bannerItems.length === 0) return null;
 
     for (const item of bannerItems) {
@@ -41695,11 +42023,12 @@ export default function App() {
       }
     }
     return null;
-  }, [systemNewsList, companyData, userData]);
+  }, [effectiveSystemNewsList, companyData, userData]);
 
   const unreadNewsCount = useMemo(() => {
-    return systemNewsList.filter(item => {
+    return effectiveSystemNewsList.filter(item => {
       if (!item.isActive) return false;
+      if (item.adminOnly && (userRole || userData?.role) !== "admin") return false;
       if (readNewsIds.includes(item.id)) return false;
 
       if (item.targetAudience === "all") return true;
@@ -41724,7 +42053,7 @@ export default function App() {
 
       return true;
     }).length;
-  }, [systemNewsList, readNewsIds, companyData, userData]);
+  }, [effectiveSystemNewsList, readNewsIds, companyData, userData, userRole]);
 
   const [b24EmailInput, setB24EmailInput] = useState<string>("");
   const [isSendingB24Email, setIsSendingB24Email] = useState<boolean>(false);
@@ -41751,6 +42080,35 @@ export default function App() {
   const b24AutoOpenedDealChatRef = useRef<string | null>(null);
   const [isConstructor3DOpen, setIsConstructor3DOpen] = useState(false);
   const [currentConstructorScene, setCurrentConstructorScene] = useState<ConstructorSceneData | null>(null);
+  const [showOnboardingTour, setShowOnboardingTour] = useState(false);
+  const onboardingAutoCheckedRef = useRef<string>("");
+
+  useEffect(() => {
+    const openB24Settings = () => {
+      try {
+        localStorage.setItem("meb_settings_subtab", "bitrix24");
+      } catch (_) {}
+      window.dispatchEvent(new CustomEvent("meb_open_settings_subtab", { detail: "bitrix24" }));
+      setActiveTab("settings");
+    };
+    window.addEventListener("meb_open_settings_bitrix24", openB24Settings);
+    return () => window.removeEventListener("meb_open_settings_bitrix24", openB24Settings);
+  }, []);
+
+  useEffect(() => {
+    if (!isPreloaded || showB24Onboarding || !companyData?.id) return;
+    const modeKey = b24Context?.isBitrix24 ? "b24" : "web";
+    const storageKey = `meb_tour_done_${companyData.id}_${modeKey}`;
+    if (onboardingAutoCheckedRef.current === storageKey) return;
+    onboardingAutoCheckedRef.current = storageKey;
+    try {
+      if (localStorage.getItem(storageKey) === "1") return;
+    } catch (_) {}
+    const timer = setTimeout(() => {
+      setShowOnboardingTour(true);
+    }, 850);
+    return () => clearTimeout(timer);
+  }, [isPreloaded, showB24Onboarding, companyData?.id, b24Context?.isBitrix24]);
   const [globalConstructor3DEnabled, setGlobalConstructor3DEnabled] = useState<boolean>(() => {
     try {
       return localStorage.getItem("meb_global_constructor3d_enabled") === "1";
@@ -41862,6 +42220,10 @@ export default function App() {
 
             if (resolveRes.ok) {
               const resolveJson = await resolveRes.json();
+              if (resolveJson.authToken) {
+                setAuthTokenInMemory(resolveJson.authToken);
+                setB24AuthToken(resolveJson.authToken);
+              }
               if (resolveJson.success && resolveJson.companyData) {
                 compId = resolveJson.companyId;
                 compDocData = resolveJson.companyData;
@@ -42212,6 +42574,10 @@ export default function App() {
       const linkedCompId = data.companyId;
       const linkedCompData = data.companyData;
       const linkedUser = data.userData;
+      if (data.authToken) {
+        setAuthTokenInMemory(data.authToken);
+        setB24AuthToken(data.authToken);
+      }
 
       isSyncedRef.current = false;
       setCompanyData(linkedCompData);
@@ -45024,6 +45390,55 @@ export default function App() {
     });
   };
 
+  const handleUnlinkPartner = (salon: any) => {
+    if (!companyData?.id || !salon?.id) return;
+    const salonLabel = salon.name || salon.id;
+    showConfirm(
+      "Открепить компанию",
+      `Вы действительно хотите открепить компанию «${salonLabel}» от вашего производства? Переписка с ней останется доступной во вкладке «Архив» мессенджера.`,
+      async () => {
+        try {
+          const headers: Record<string, string> = {
+            "Content-Type": "application/json",
+          };
+          if (b24AuthToken) {
+            headers["Authorization"] = `Bearer ${b24AuthToken}`;
+          }
+          const res = await fetch("/api/b2b/partners/unlink", {
+            method: "POST",
+            headers,
+            body: JSON.stringify({
+              productionCompanyId: companyData.id,
+              salonCompanyId: salon.id,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(data?.error || "Не удалось открепить компанию");
+          }
+          setSalonsUsingMe((prev) => prev.filter((s) => s.id !== salon.id));
+          setAllCompanies((prev) =>
+            prev.map((c) =>
+              c.id === salon.id
+                ? { ...c, manufacturerId: null, manufacturerName: null }
+                : c,
+            ),
+          );
+          if (refreshB2BChatThreads) {
+            refreshB2BChatThreads().catch(() => {});
+          }
+          showAlert(
+            "Компания откреплена",
+            `Компания «${salonLabel}» откреплена от производства. Переписка перенесена в архив мессенджера.`,
+          );
+        } catch (err: any) {
+          console.error("Failed to unlink partner:", err);
+          showAlert("Ошибка", err?.message || "Не удалось открепить компанию");
+        }
+      },
+    );
+  };
+
   const salonsInTable = useMemo(() => {
     return salonsUsingMe.filter((s) =>
       ownProductionConfig.specialConditionIds?.includes(s.id),
@@ -45124,9 +45539,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (currentProjectId) return;
     setCuttingType(defaultCuttingType);
     setKerf(defaultCuttingType === "nesting" ? cutterDiameter : sawKerf);
-  }, [defaultCuttingType, sawKerf, cutterDiameter]);
+  }, [defaultCuttingType, sawKerf, cutterDiameter, currentProjectId]);
   const [kerf, setKerf] = useState(defaultCuttingType === "nesting" ? cutterDiameter : sawKerf);
   const [addedProducts, setAddedProducts] = useState<any[]>([]);
   const [expandedKitchens, setExpandedKitchens] = useState<Record<string, boolean>>({});
@@ -48300,10 +48716,39 @@ export default function App() {
         "isDeleted",
         "deletedAt",
         "deletedBy",
+        "source",
+        "aiGroupTitle",
+        "tierKey",
+        "tierName",
+        "vkGroupId",
+        "vkPeerId",
+        "vkDialogUrl",
+        "clientInfo",
+        "aiEstimate",
+        "aiRequestParams",
       ];
       metaKeys.forEach((k) => {
         if (existingProject && existingProject[k] !== undefined) {
           preservedMeta[k] = existingProject[k];
+        }
+      });
+
+      const preservedDataMeta: Record<string, any> = {};
+      [
+        "source",
+        "aiGroupTitle",
+        "tierKey",
+        "tierName",
+        "vkGroupId",
+        "vkPeerId",
+        "vkDialogUrl",
+        "clientInfo",
+        "aiEstimate",
+        "aiRequestParams",
+      ].forEach((k) => {
+        const val = existingProject?.[k] !== undefined ? existingProject[k] : existingProject?.data?.[k];
+        if (val !== undefined) {
+          preservedDataMeta[k] = val;
         }
       });
 
@@ -48327,6 +48772,7 @@ export default function App() {
         bitrix24DealId: resolvedB24DealIdStr,
         b24DealId: resolvedB24DealIdNum,
         data: {
+          ...preservedDataMeta,
           ...(existingProject?.data?.constructorRawData ? { constructorRawData: existingProject.data.constructorRawData } : {}),
           companyId: companyData?.id || "",
           manufacturerId: companyData?.manufacturerId || null,
@@ -48768,8 +49214,8 @@ export default function App() {
 
   // Auto-save logic for calculator
   useEffect(() => {
-    if (isFirstLoad.current) {
-      isFirstLoad.current = false;
+    if (!isPreloaded) {
+      isDirtyRef.current = false;
       return;
     }
 
@@ -48819,10 +49265,15 @@ export default function App() {
       detailedCuttingGroups,
       detailedCuttingParts,
     });
-    isDirtyRef.current = currentStateHash !== lastSavedHash;
 
-    if (!autoSaveEnabled || !currentProjectId || !currentProjectName) return;
-    if (activeTab === "b24_dashboard" || activeTab === "projects") return;
+    if (isFirstLoad.current) {
+      isFirstLoad.current = false;
+      if (!lastSavedHash && !currentProjectId) {
+        setLastSavedHash(currentStateHash);
+      }
+      isDirtyRef.current = false;
+      return;
+    }
 
     const stableTotal = Math.round((currentProjectTotal || 0) * 100);
     const hasCalcResults = Boolean(results && Object.keys(results).length > 0);
@@ -48834,9 +49285,26 @@ export default function App() {
       (Array.isArray(customOrderItems) && customOrderItems.length > 0) ||
       (Array.isArray(detailedCuttingParts) && detailedCuttingParts.length > 0);
     const has3DScene = Boolean(currentConstructorScene);
-    if (!lastSavedHash && stableTotal === 0 && !hasCalcResults && !hasProductsOrServices && !has3DScene) {
+
+    // When no project is open and calculator is empty, settings hydration / initial renders must not mark the page dirty
+    if (!currentProjectId && stableTotal === 0 && !hasCalcResults && !hasProductsOrServices && !has3DScene) {
+      if (lastSavedHash !== currentStateHash) {
+        setLastSavedHash(currentStateHash);
+      }
+      isDirtyRef.current = false;
       return;
     }
+
+    if (!lastSavedHash && !currentProjectId) {
+      // User added unsaved calculator data before creating/saving a project
+      isDirtyRef.current = true;
+      return;
+    }
+
+    isDirtyRef.current = Boolean(lastSavedHash) && currentStateHash !== lastSavedHash;
+
+    if (!autoSaveEnabled || !currentProjectId || !currentProjectName) return;
+    if (activeTab === "b24_dashboard" || activeTab === "projects") return;
 
     if (currentStateHash !== lastSavedHash) {
       const timer = setTimeout(() => {
@@ -48845,6 +49313,7 @@ export default function App() {
       return () => clearTimeout(timer);
     }
   }, [
+    isPreloaded,
     autoSaveEnabled,
     activeTab,
     currentProjectTotal,
@@ -52045,6 +52514,7 @@ export default function App() {
                   </button>
                   {(companyData?.warehouseEnabled || companyData?.activeModules?.warehouse || (userRole as string) === "admin" || (userRole as string) === "supervisor" || (userRole as string) === "owner" || !userRole) && (
                     <button
+                      data-tour="warehouse"
                       onClick={() => setActiveTab("warehouse")}
                       className={cn(
                         "w-full flex items-center rounded-lg transition-all mb-1",
@@ -52063,6 +52533,7 @@ export default function App() {
 
                   {(companyData?.type === "Мебельное производство" || companyData?.type === "Производство" || companyData?.companyType === "Мебельное производство" || companyData?.companyType === "Производство" || (typeof companyData?.type === 'string' && companyData.type.toLowerCase().includes('производст')) || (typeof companyData?.companyType === 'string' && companyData.companyType.toLowerCase().includes('производст')) || salonsUsingMe.length > 0) && (
                     <button
+                      data-tour="partner-orders"
                       onClick={() => setActiveTab("partner_orders")}
                       className={cn(
                         "w-full flex items-center rounded-lg transition-all mb-1",
@@ -52080,6 +52551,7 @@ export default function App() {
                   )}
 
                   <button
+                    data-tour="projects"
                     onClick={() => setActiveTab("projects")}
                     className={cn(
                       "w-full flex items-center rounded-lg transition-all mb-1",
@@ -52096,6 +52568,7 @@ export default function App() {
                   </button>
 
                   <button
+                    data-tour="messenger"
                     onClick={() => setActiveTab("messenger")}
                     className={cn(
                       "w-full flex items-center rounded-lg transition-all mb-1 relative",
@@ -52240,6 +52713,7 @@ export default function App() {
                     </div>
                   )}
                   <button
+                    data-tour="calculator"
                     onClick={() => setActiveTab("calculator")}
                     className={cn(
                       "w-full flex items-center rounded-lg transition-all",
@@ -52255,6 +52729,7 @@ export default function App() {
                     )}
                   </button>
                   <button
+                    data-tour="summary"
                     onClick={() => setActiveTab("summary")}
                     className={cn(
                       "w-full flex items-center rounded-lg transition-all",
@@ -52426,6 +52901,7 @@ export default function App() {
               {(userRole === "admin" || b24Context?.isBitrix24) && (
                 <>
                   <button
+                    data-tour="price"
                     onClick={() => setActiveTab("price")}
                     className={cn(
                       "w-full flex items-center rounded-lg transition-all",
@@ -52443,6 +52919,7 @@ export default function App() {
                     )}
                   </button>
                   <button
+                    data-tour="settings"
                     onClick={() => setActiveTab("settings")}
                     className={cn(
                       "w-full flex items-center rounded-lg transition-all",
@@ -52458,6 +52935,7 @@ export default function App() {
                     )}
                   </button>
                   <button
+                    data-tour="production"
                     onClick={() => setActiveTab("production")}
                     className={cn(
                       "w-full flex items-center rounded-lg transition-all",
@@ -52542,6 +53020,21 @@ export default function App() {
                       </span>
                     )}
                   </div>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowOnboardingTour(true)}
+                className={cn(
+                  "w-full flex items-center rounded-lg transition-all text-indigo-700 hover:bg-indigo-50 cursor-pointer",
+                  isSidebarOpen ? "gap-2 px-2.5 py-1" : "justify-center py-1"
+                )}
+                title="Интерактивное обучение по работе с платформой"
+              >
+                <HelpCircle className="w-4 h-4 flex-shrink-0" />
+                {isSidebarOpen && (
+                  <span className="text-[12px] font-medium">Обучение</span>
                 )}
               </button>
 
@@ -52639,6 +53132,7 @@ export default function App() {
                 <>
                 <div className="flex items-center gap-0.5 bg-[#eef2f4] p-0.5 rounded-lg border border-[#d5dbe0] shrink-0">
                 <button
+                  data-tour="b24-dashboard"
                   onClick={() => setActiveTab("b24_dashboard")}
                   className={cn(
                     "px-2 py-0.5 rounded text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer h-6",
@@ -52653,6 +53147,7 @@ export default function App() {
                 </button>
 
                 <button
+                  data-tour="calculator"
                   onClick={() => setActiveTab("calculator")}
                   className={cn(
                     "px-2 py-0.5 rounded text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer h-6",
@@ -52667,6 +53162,7 @@ export default function App() {
                 </button>
 
                 <button
+                  data-tour="summary"
                   onClick={() => setActiveTab("summary")}
                   className={cn(
                     "px-2 py-0.5 rounded text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer h-6",
@@ -52723,6 +53219,7 @@ export default function App() {
                 </button>
 
                 <button
+                  data-tour="production"
                   onClick={() => setActiveTab("production")}
                   className={cn(
                     "px-2 py-0.5 rounded text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer h-6",
@@ -52741,6 +53238,7 @@ export default function App() {
                 </button>
 
                 <button
+                  data-tour="messenger"
                   onClick={() => {
                     setB2bChatOverrideThread(null);
                     setShowB2BChatModal(true);
@@ -52763,6 +53261,7 @@ export default function App() {
                 </button>
 
                 <button
+                  data-tour="settings"
                   onClick={() => setActiveTab("settings")}
                   className={cn(
                     "px-2 py-0.5 rounded text-[11px] font-bold transition-all flex items-center gap-1 cursor-pointer h-6",
@@ -52931,6 +53430,16 @@ export default function App() {
                   )}
                 </button>
 
+                <button
+                  type="button"
+                  onClick={() => setShowOnboardingTour(true)}
+                  className="px-2 py-0.5 bg-[#eef2f4] hover:bg-[#dfe5ec] text-[#1058d0] rounded-lg transition-all cursor-pointer border border-[#d5dbe0] flex items-center justify-center gap-1 h-6 shrink-0 text-[11px] font-bold"
+                  title="Запустить интерактивное обучение"
+                >
+                  <HelpCircle className="w-3.5 h-3.5" />
+                  <span className="hidden xl:inline">Обучение</span>
+                </button>
+
                 {(() => {
                   const curProj = currentProjectId ? projects.find(p => p.id === currentProjectId) : null;
                   const autoDeal = b24Context?.dealId || 
@@ -52993,6 +53502,7 @@ export default function App() {
 
                 <div className="flex flex-wrap items-center gap-1 bg-[#eef2f4] p-1 rounded-xl border border-[#d5dbe0] shrink-0">
                   <button
+                    data-tour="calculator"
                     onClick={() => setActiveTab("calculator")}
                     className={cn(
                       "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
@@ -53006,6 +53516,7 @@ export default function App() {
                   </button>
 
                   <button
+                    data-tour="summary"
                     onClick={() => setActiveTab("summary")}
                     className={cn(
                       "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
@@ -53019,6 +53530,7 @@ export default function App() {
                   </button>
 
                   <button
+                    data-tour="projects"
                     onClick={() => setActiveTab("projects")}
                     className={cn(
                       "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
@@ -53071,6 +53583,7 @@ export default function App() {
                   </button>
 
                   <button
+                    data-tour="price"
                     onClick={() => setActiveTab("price")}
                     className={cn(
                       "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
@@ -53084,6 +53597,7 @@ export default function App() {
                   </button>
 
                   <button
+                    data-tour="production"
                     onClick={() => setActiveTab("production")}
                     className={cn(
                       "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
@@ -53107,6 +53621,7 @@ export default function App() {
 
                   {(userRole === "admin" || companyData?.type === "Мебельное производство" || companyData?.type === "Производство" || companyData?.companyType === "Мебельное производство" || companyData?.companyType === "Производство" || (typeof companyData?.type === 'string' && companyData.type.toLowerCase().includes('производст')) || (typeof companyData?.companyType === 'string' && companyData.companyType.toLowerCase().includes('производст'))) && (
                     <button
+                      data-tour="partner-orders"
                       onClick={() => setActiveTab("partner_orders")}
                       className={cn(
                         "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer relative",
@@ -53121,6 +53636,7 @@ export default function App() {
                   )}
 
                   <button
+                    data-tour="messenger"
                     onClick={() => setActiveTab("messenger")}
                     className={cn(
                       "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer relative",
@@ -53153,6 +53669,7 @@ export default function App() {
                   </button>
 
                   <button
+                    data-tour="settings"
                     onClick={() => setActiveTab("settings")}
                     className={cn(
                       "px-2.5 py-1 rounded-lg text-xs font-bold transition-all flex items-center gap-1.5 cursor-pointer",
@@ -53160,7 +53677,7 @@ export default function App() {
                         ? "bg-white text-[#1058d0] shadow-xs border border-[#c6cdd3] font-black"
                         : "text-[#535c69] hover:text-[#333333] hover:bg-white/60"
                     )}
-                    title="Все настройки системы, наценок, услуг, спецификаций и Битрикс24"
+                    title="Все настройки системы, наценки, услуг, спецификаций и Битрикс24"
                   >
                     <Settings className="w-3.5 h-3.5" />
                     <span>Настройки</span>
@@ -53179,12 +53696,22 @@ export default function App() {
                       </span>
                     )}
                   </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowOnboardingTour(true)}
+                    className="px-2.5 py-1 bg-white hover:bg-blue-50 text-[#1058d0] rounded-lg transition-all cursor-pointer border border-[#c6cdd3] flex items-center justify-center gap-1 h-7 shrink-0 shadow-xs text-xs font-bold"
+                    title="Запустить интерактивное обучение"
+                  >
+                    <HelpCircle className="w-3.5 h-3.5" />
+                    <span>Обучение</span>
+                  </button>
                 </div>
             </div>
           )}
 
           {b24Context?.isBitrix24 && !b24BannerDismissed && !companyData?.b24BannerDismissed && !companyData?.b24AccountLinked && !companyData?.hasWebAccount && (userData?.email?.includes('bitrix24.ru') || !companyData?.welcomeEmailSent) && (
-            <div className="bg-gradient-to-r from-amber-50 to-orange-50 border-b border-amber-200 px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2.5 text-amber-950">
+            <div data-tour="b24-banner" className="bg-gradient-to-r from-amber-50 to-orange-50 border-b border-amber-200 px-4 py-2 text-xs flex flex-wrap items-center justify-between gap-2.5 text-amber-950">
               <div className="flex items-center gap-2">
                 <span className="px-1.5 py-0.5 bg-amber-500 text-white rounded-md font-black text-[10px] tracking-wide">mebel-plan.ru</span>
                 <span className="font-semibold text-xs">
@@ -53921,6 +54448,13 @@ export default function App() {
               }}
               onDuplicateProject={(project) => handleDuplicateProject(project, { openAfter: true })}
               onProjectDealUpdated={handleProjectDealUpdated}
+              onOpenBitrixSettings={() => {
+                try {
+                  localStorage.setItem("meb_settings_subtab", "bitrix24");
+                } catch (_) {}
+                window.dispatchEvent(new CustomEvent("meb_open_settings_subtab", { detail: "bitrix24" }));
+                setActiveTab("settings");
+              }}
               onOpenSpecification={(project) => {
                 if (project.status === 'sent' || project.status === 'transferred') {
                   setSelectedProjectForSpec(project);
@@ -54003,12 +54537,14 @@ export default function App() {
               }}
               companyType={companyData?.type}
               manufacturerId={companyData?.manufacturerId || contractConfig?.productionId || undefined}
+              allCompanies={allCompanies}
               showConfirm={showConfirm}
               showAlert={showAlert}
             />
           ) : activeTab === "partner_orders" && companyData?.id ? (
             <PartnerOrdersView
               companyId={companyData.id}
+              allCompanies={allCompanies}
               showAlert={showAlert}
               showConfirm={showConfirm}
               onLoadProject={(proj) => loadProject(proj)}
@@ -54039,6 +54575,7 @@ export default function App() {
               onMarkThreadRead={markB2BChatThreadRead}
               onRefreshThreads={refreshB2BChatThreads}
               showAlert={showAlert}
+              showConfirm={showConfirm}
             />
           ) : null}
 
@@ -54261,6 +54798,7 @@ export default function App() {
               companyEmployees={companyEmployees}
               userData={userData}
               setUserData={setUserData}
+              authToken={b24AuthToken}
               onLogout={handleLogout}
               specificationConfig={specificationConfig}
               setSpecificationConfig={setSpecificationConfig}
@@ -54311,6 +54849,7 @@ export default function App() {
               toggleSpecialCondition={toggleSpecialCondition}
               updateStandardCoefficient={updateStandardCoefficient}
               updateSalonCoefficient={updateSalonCoefficient}
+              onUnlinkPartner={handleUnlinkPartner}
               ownProductionConfig={ownProductionConfig}
               companyInfo={companyInfo}
               setCompanyInfo={setCompanyInfo}
@@ -56294,7 +56833,7 @@ export default function App() {
         <NotificationCenterModal
           isOpen={isNotificationModalOpen}
           onClose={() => setIsNotificationModalOpen(false)}
-          newsList={systemNewsList}
+          newsList={effectiveSystemNewsList}
           readNewsIds={readNewsIds}
           onMarkAsRead={handleMarkNewsAsRead}
           onMarkAllAsRead={handleMarkAllNewsAsRead}
@@ -56541,6 +57080,25 @@ export default function App() {
             />
           </div>
         )}
+
+        {/* Context-Aware Spotlight Onboarding Tour */}
+        <OnboardingTour
+          isOpen={showOnboardingTour}
+          onClose={() => {
+            setShowOnboardingTour(false);
+            if (companyData?.id) {
+              const modeKey = b24Context?.isBitrix24 ? "b24" : "web";
+              try {
+                localStorage.setItem(`meb_tour_done_${companyData.id}_${modeKey}`, "1");
+              } catch (_) {}
+            }
+          }}
+          companyType={companyData?.type || companyData?.companyType}
+          hasConnectedProduction={Boolean(activeManufacturerId)}
+          isBitrix24Mode={Boolean(b24Context?.isBitrix24)}
+          isDealMode={Boolean(b24Context?.dealId)}
+          companyName={companyData?.name}
+        />
 
         {/* Offline Indicator */}
         {isOffline && (

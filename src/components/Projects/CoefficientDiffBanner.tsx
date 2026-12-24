@@ -79,6 +79,46 @@ export function normalizeCoefficients(raw: any, customerType: string = 'retail')
   };
 }
 
+export function extractUsedCoefficientKeys(
+  summaryRows: any[] | undefined | null,
+  catalogProducts?: any[]
+): string[] {
+  if (!Array.isArray(summaryRows) || summaryRows.length === 0) return [];
+  const usedCoeffKeys = new Set<string>();
+  const productsList = Array.isArray(catalogProducts) ? catalogProducts : [];
+
+  summaryRows.forEach((row: any) => {
+    if (!row || !row.coeffKey) return;
+    if (row.coeffKey === "kitchen_set" && row.rawProduct) {
+      const kp = row.rawProduct;
+      (kp.kitchenModules || []).forEach((km: any) => {
+        const mod = productsList.find((cp: any) => String(cp.id) === String(km.id));
+        const cat = mod?.category || km?.category;
+        if (cat) usedCoeffKeys.add(`cat_${cat}`);
+      });
+      (kp.kitchenHardware || []).forEach((hw: any) => {
+        const p = productsList.find((cp: any) => String(cp.id) === String(hw.productId));
+        const cat = p?.category || hw?.category;
+        usedCoeffKeys.add(cat ? `cat_${cat}` : "hardware");
+      });
+      (kp.kitchenCountertops || []).forEach((ct: any) => {
+        const p = productsList.find((cp: any) => String(cp.id) === String(ct.productId));
+        const cat = p?.category || ct?.category;
+        usedCoeffKeys.add(cat ? `cat_${cat}` : "cat_Столешницы и стеновые");
+      });
+      (kp.kitchenFacades || []).forEach((fac: any) => {
+        if (fac?.category) usedCoeffKeys.add(`cat_${fac.category}`);
+      });
+      return;
+    }
+    if ((row.total || 0) > 0 || (row.coeffBaseAmount || 0) > 0) {
+      usedCoeffKeys.add(String(row.coeffKey));
+    }
+  });
+
+  return Array.from(usedCoeffKeys);
+}
+
 export function getCoefficientDifferences(
   savedCoeffs: any,
   currentCoeffs: any,

@@ -138,6 +138,7 @@ import { B2BOrderChatModal } from "../Bitrix24";
 
 interface PartnerOrdersViewProps {
   companyId: string;
+  allCompanies?: any[];
   showAlert: (title: string, msg: string) => void;
   showConfirm: (title: string, msg: string, onConfirm: () => void) => void;
   onLoadProject?: (project: any) => void;
@@ -146,6 +147,7 @@ interface PartnerOrdersViewProps {
 
 export const PartnerOrdersView = ({
   companyId,
+  allCompanies = [],
   showAlert,
   showConfirm,
   onLoadProject,
@@ -159,6 +161,32 @@ export const PartnerOrdersView = ({
   const [selectedSetForAnalysis, setSelectedSetForAnalysis] = useState<any | null>(null);
   const [selectedOrderForChat, setSelectedOrderForChat] = useState<any | null>(null);
   const [expandedSetIds, setExpandedSetIds] = useState<Set<string>>(new Set());
+
+  const resolvePartnerSalonName = (record: any): string => {
+    const rawName = String(
+      record?.originalSalonName ||
+      record?.salonName ||
+      record?.sourceCompanyName ||
+      record?.data?.originalSalonName ||
+      ""
+    ).trim();
+    const isGeneric =
+      !rawName ||
+      rawName === "Салон-партнер" ||
+      rawName === "Салон" ||
+      rawName === "Партнер";
+    const salonId = String(
+      record?.originalSalonId ||
+      record?.sourceCompanyId ||
+      record?.data?.originalSalonId ||
+      ""
+    ).trim();
+    if (isGeneric && salonId) {
+      const comp = allCompanies.find((c: any) => String(c.id) === salonId);
+      if (comp?.name) return String(comp.name);
+    }
+    return rawName || "Салон-партнер";
+  };
 
   useEffect(() => {
     if (!companyId) return;
@@ -189,10 +217,12 @@ export const PartnerOrdersView = ({
     const rebuildState = () => {
       const projsMap = new Map<string, any>();
       partnerProjsList.forEach(p => {
+        if (String(p.id || "").startsWith("b24_deal_")) return;
         if (p.originalSalonId && p.originalSalonId === companyId) return;
         projsMap.set(p.id, p);
       });
       mainProjsList.forEach(p => {
+        if (String(p.id || "").startsWith("b24_deal_")) return;
         const isGenuinePartner = (p.isPartnerOrder || (p.originalSalonId && p.originalSalonId !== companyId) || (p.sourceCompanyId && p.sourceCompanyId !== companyId)) && p.originalSalonId !== companyId;
         if (isGenuinePartner) {
           if (!projsMap.has(p.id)) {
@@ -314,12 +344,14 @@ export const PartnerOrdersView = ({
 
   const getSubProjectsForSet = (setRecord: any) => {
     const matched = projects.filter(p =>
-      p.setId === setRecord.id ||
-      p.data?.setId === setRecord.id ||
-      setRecord.projectIds?.includes(p.id) ||
-      p.id === setRecord.id ||
-      `set_${p.id}` === setRecord.id ||
-      p.id === setRecord.sourceSetId
+      !String(p.id || "").startsWith("b24_deal_") && (
+        p.setId === setRecord.id ||
+        p.data?.setId === setRecord.id ||
+        setRecord.projectIds?.includes(p.id) ||
+        p.id === setRecord.id ||
+        `set_${p.id}` === setRecord.id ||
+        p.id === setRecord.sourceSetId
+      )
     );
     if (matched.length > 0) return matched;
     if (Array.isArray(setRecord.projects) && setRecord.projects.length > 0) return setRecord.projects;
@@ -348,69 +380,86 @@ export const PartnerOrdersView = ({
     return true;
   });
 
-  // Calculate the production cost for a set based on its projects and manufacturer coefficients for that salon
-  const calculateSetProductionCost = (setRecord: any) => {
-    const subProjs = getSubProjectsForSet(setRecord);
+  const ACCEPTED_STATUSES = new Set([
+    "accepted",
+    "accepted_with_revisions",
+    "in_production",
+    "shipped",
+    "installed",
+    "completed",
+  ]);
+
+  const calculateSubProjectProductionCost = (p: any, setRecord: any) => {
     const projectCompanyId =
-      setRecord.originalSalonId ||
-      setRecord.sourceCompanyId ||
-      subProjs[0]?.originalSalonId ||
-      subProjs[0]?.sourceCompanyId ||
-      subProjs[0]?.companyId;
+      setRecord?.originalSalonId ||
+      setRecord?.sourceCompanyId ||
+      p?.originalSalonId ||
+      p?.sourceCompanyId ||
+      p?.companyId;
 
     let totalCost = 0;
-    subProjs.forEach(p => {
-      const rows = p.data?.summaryRows || p.specification?.summaryRows || [];
-      rows.forEach((row: any) => {
-        if (row.isStandardEquipment) return;
-        const qty = parseFloat(row.qty) || 1;
-        const rawProd = row.rawProduct;
-        const isFromProduction =
-          row.isCustomFacade ||
-          row.isManufacturer ||
-          row.fromProduction ||
-          row.source === "manufacturer" ||
-          row.type === "material" ||
-          row.type === "edge" ||
-          (rawProd && (
-            rawProd.source === "manufacturer" ||
-            rawProd.isManufacturer ||
-            rawProd.fromProduction ||
-            rawProd.isManufacturerProduct ||
-            (rawProd.companyId && rawProd.companyId === companyId) ||
-            (rawProd.source !== "own" && rawProd.companyId && projectCompanyId && rawProd.companyId !== projectCompanyId)
-          )) ||
-          (row.type === "product" && !rawProd) ||
-          (row.type === "service" && (row.isFromProduction || row.isProductionService || row.createdByProduction));
+    const rows = p?.data?.summaryRows || p?.specification?.summaryRows || [];
+    rows.forEach((row: any) => {
+      if (row.isStandardEquipment) return;
+      const qty = parseFloat(row.qty) || 1;
+      const rawProd = row.rawProduct;
+      const isFromProduction =
+        row.isCustomFacade ||
+        row.isManufacturer ||
+        row.fromProduction ||
+        row.source === "manufacturer" ||
+        row.type === "material" ||
+        row.type === "edge" ||
+        (rawProd && (
+          rawProd.source === "manufacturer" ||
+          rawProd.isManufacturer ||
+          rawProd.fromProduction ||
+          rawProd.isManufacturerProduct ||
+          (rawProd.companyId && rawProd.companyId === companyId) ||
+          (rawProd.source !== "own" && rawProd.companyId && projectCompanyId && rawProd.companyId !== projectCompanyId)
+        )) ||
+        (row.type === "product" && !rawProd) ||
+        (row.type === "service" && (row.isFromProduction || row.isProductionService || row.createdByProduction));
 
-        if (isFromProduction) {
-          const mCoeff = getManufacturerCoeffForRow(row, mCoeffs, projectCompanyId);
-          let baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
-          let appliedMCoeff = 1;
-          if (row.rawProduct?.purchasePrice !== undefined && row.rawProduct.purchasePrice > 0) {
-            baseCost = row.rawProduct.purchasePrice;
-            appliedMCoeff = mCoeff;
-          } else if (row.type === "material" || row.type === "edge" || row.isCustomFacade) {
-            baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
-            appliedMCoeff = mCoeff;
-          } else {
-            const rowCoefVal = parseFloat(row.coef) || 1.0;
-            const isUnmultipliedRaw = row.rawPrice && Math.abs((row.price || 0) - row.rawPrice) < 0.01 && rowCoefVal === 1;
-            appliedMCoeff = isUnmultipliedRaw ? mCoeff : 1;
-          }
-          totalCost += Math.round(baseCost * appliedMCoeff * qty);
+      if (isFromProduction) {
+        const mCoeff = getManufacturerCoeffForRow(row, mCoeffs, projectCompanyId);
+        let baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+        let appliedMCoeff = 1;
+        if (row.rawProduct?.purchasePrice !== undefined && row.rawProduct.purchasePrice > 0) {
+          baseCost = row.rawProduct.purchasePrice;
+          appliedMCoeff = mCoeff;
+        } else if (row.type === "material" || row.type === "edge" || row.isCustomFacade) {
+          baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+          appliedMCoeff = mCoeff;
+        } else {
+          const rowCoefVal = parseFloat(row.coef) || 1.0;
+          const isUnmultipliedRaw = row.rawPrice && Math.abs((row.price || 0) - row.rawPrice) < 0.01 && rowCoefVal === 1;
+          appliedMCoeff = isUnmultipliedRaw ? mCoeff : 1;
         }
-      });
+        totalCost += Math.round(baseCost * appliedMCoeff * qty);
+      }
     });
     return totalCost;
   };
 
+  // Calculate the production cost for a set based on its projects and manufacturer coefficients for that salon
+  const calculateSetProductionCost = (setRecord: any) => {
+    const subProjs = getSubProjectsForSet(setRecord);
+    return subProjs.reduce((sum, p) => sum + calculateSubProjectProductionCost(p, setRecord), 0);
+  };
+
   // Confirm accept order (as-is)
   const handleAcceptOrder = async (setRecord: any) => {
+    if (ACCEPTED_STATUSES.has(String(setRecord?.status || ""))) {
+      setSelectedSetForAnalysis(null);
+      showAlert("Заказ уже принят", "Этот заказ уже принят в работу и не требует повторного подтверждения.");
+      return;
+    }
+    const resolvedPartnerName = resolvePartnerSalonName(setRecord);
     setSelectedSetForAnalysis(null);
     showConfirm(
       "Подтверждение заказа",
-      `Вы действительно хотите принять в работу заказ "${setRecord.name || `Договор №${setRecord.contractNumber}`}" от партнера "${setRecord.originalSalonName}"?`,
+      `Вы действительно хотите принять в работу заказ "${setRecord.name || `Договор №${setRecord.contractNumber}`}" от партнера "${resolvedPartnerName}"?`,
       async () => {
         try {
           const batch = writeBatch(db);
@@ -420,17 +469,20 @@ export const PartnerOrdersView = ({
           batch.update(doc(db, "companies", companyId, "partner_sets", setRecord.id), {
             status: "accepted",
             acceptedAt: timestamp,
+            originalSalonName: resolvedPartnerName,
           });
 
           const subProjs = getSubProjectsForSet(setRecord);
           for (const sp of subProjs) {
+            if (!sp?.id || String(sp.id).startsWith("b24_deal_")) continue;
             batch.update(doc(db, "companies", companyId, "partner_projects", sp.id), {
               status: "accepted",
               acceptedAt: timestamp,
+              originalSalonName: resolvedPartnerName,
             });
           }
 
-          // 2. Update status in Salon's copy (only update Salon's sets collection if it was an actual set in the Salon)
+          // 2. Update status in Salon's copy (never upsert b24_deal_* or virtual set_ docs into Salon)
           if (setRecord.originalSalonId) {
             const isRealSalonSet =
               setRecord.id.startsWith("set-") &&
@@ -442,7 +494,9 @@ export const PartnerOrdersView = ({
               });
             }
             for (const sp of subProjs) {
-              batch.update(doc(db, "companies", setRecord.originalSalonId, "projects", sp.id), {
+              const salonProjId = sp.sourceProjectId || sp.id;
+              if (!salonProjId || String(salonProjId).startsWith("b24_deal_") || String(salonProjId).startsWith("set_")) continue;
+              batch.update(doc(db, "companies", setRecord.originalSalonId, "projects", salonProjId), {
                 status: "accepted",
                 acceptedAt: timestamp,
               });
@@ -468,13 +522,29 @@ export const PartnerOrdersView = ({
       }
     }
 
-    const title = `Заказ от ${setRecord.originalSalonName || 'Салона'}: ${setRecord.name || ('Договор №' + (setRecord.contractNumber || setRecord.id.slice(0, 6)))}`;
-    const details = `Состав проекта (${subProjs.length} изд.):\n` + subProjs.map((p: any) => `- ${p.name}`).join('\n');
+    const resolvedSalonName = resolvePartnerSalonName(setRecord);
+    const effectiveSubProjs = subProjs.length > 0
+      ? subProjs
+      : [
+          {
+            id: setRecord.id,
+            name: setRecord.name || `Заказ от ${resolvedSalonName}`,
+            totalPrice: totalPrice || 0,
+            data: setRecord.data || {},
+          },
+        ];
+
+    const subProjWholesalePrices = effectiveSubProjs.map((sp: any) => calculateSubProjectProductionCost(sp, setRecord));
+    const sumSubWholesale = subProjWholesalePrices.reduce((acc: number, v: number) => acc + v, 0);
+    const factoryOpportunity = sumSubWholesale > 0 ? sumSubWholesale : (Number(totalPrice) || 0);
+
+    const title = `Заказ от ${resolvedSalonName}: ${setRecord.name || ('Договор №' + (setRecord.contractNumber || setRecord.id.slice(0, 6)))}`;
+    const details = `Состав проекта (${effectiveSubProjs.length} изд.):\n` + effectiveSubProjs.map((p: any) => `- ${p.name}`).join('\n');
 
     const res = await createBitrix24DealForPartnerOrder({
       title,
-      opportunity: totalPrice || 0,
-      salonName: setRecord.originalSalonName,
+      opportunity: factoryOpportunity,
+      salonName: resolvedSalonName,
       contractNumber: setRecord.contractNumber || setRecord.id.slice(0, 6),
       details
     });
@@ -493,21 +563,10 @@ export const PartnerOrdersView = ({
           b24DealId: newDealIdNum,
           productionDealId: newDealIdStr,
           dealCreatedAt: timestamp,
+          originalSalonName: resolvedSalonName,
         });
 
-        // 2. Save the salon's sold project(s) into production's `projects` collection linked to this Deal
-        //    so opening the «Мебель План» tab inside Deal #newDealId immediately shows the project!
-        const effectiveSubProjs = subProjs.length > 0
-          ? subProjs
-          : [
-              {
-                id: setRecord.id,
-                name: setRecord.name || title,
-                totalPrice: totalPrice || 0,
-                data: setRecord.data || {},
-              },
-            ];
-
+        // 2. Save the project copy into production's `projects` collection linked to this Deal using factory wholesale price
         effectiveSubProjs.forEach((sp: any, idx: number) => {
           const dealProjectDocId =
             effectiveSubProjs.length === 1
@@ -516,17 +575,16 @@ export const PartnerOrdersView = ({
               ? `b24_deal_${newDealIdStr}`
               : `b24_deal_${newDealIdStr}_${idx + 1}`;
 
-          const projTotalPrice = Number(
-            sp.totalPrice ||
-              sp.data?.totalPrice ||
-              (effectiveSubProjs.length === 1 ? totalPrice : 0)
-          );
+          const projFactoryPrice =
+            subProjWholesalePrices[idx] > 0
+              ? subProjWholesalePrices[idx]
+              : (effectiveSubProjs.length === 1 ? factoryOpportunity : 0);
 
           const linkedProjectDoc = {
             ...sp,
             id: dealProjectDocId,
             name: sp.name || setRecord.name || title,
-            totalPrice: projTotalPrice,
+            totalPrice: projFactoryPrice,
             bitrix24DealId: newDealIdStr,
             b24DealId: newDealIdNum,
             dealId: newDealIdStr,
@@ -536,7 +594,7 @@ export const PartnerOrdersView = ({
             sourceProjectId: sp.id,
             isPartnerOrder: true,
             originalSalonId: setRecord.originalSalonId || sp.originalSalonId || "",
-            originalSalonName: setRecord.originalSalonName || sp.originalSalonName || "Салон-партнер",
+            originalSalonName: resolvedSalonName,
             contractNumber: setRecord.contractNumber || sp.contractNumber || "",
             contractDate: setRecord.contractDate || sp.contractDate || timestamp,
             readyDate: setRecord.readyDate || sp.readyDate || null,
@@ -545,13 +603,13 @@ export const PartnerOrdersView = ({
             createdAt: sp.createdAt || timestamp,
             data: {
               ...(sp.data || {}),
-              totalPrice: projTotalPrice,
+              totalPrice: projFactoryPrice,
               bitrix24DealId: newDealIdStr,
               b24DealId: newDealIdNum,
               dealId: newDealIdStr,
               isPartnerOrder: true,
               originalSalonId: setRecord.originalSalonId || sp.originalSalonId || "",
-              originalSalonName: setRecord.originalSalonName || sp.originalSalonName || "Салон-партнер",
+              originalSalonName: resolvedSalonName,
               sourceProjectId: sp.id,
               sourceSetId: setRecord.id,
             },
@@ -560,7 +618,7 @@ export const PartnerOrdersView = ({
           batch.set(doc(db, "companies", companyId, "projects", dealProjectDocId), linkedProjectDoc);
 
           // Update partner_projects copy if it exists
-          if (subProjs.length > 0 && sp.id) {
+          if (subProjs.length > 0 && sp.id && !String(sp.id).startsWith("b24_deal_")) {
             batch.update(doc(db, "companies", companyId, "partner_projects", sp.id), {
               bitrix24DealId: newDealIdStr,
               b24DealId: newDealIdNum,
@@ -568,9 +626,15 @@ export const PartnerOrdersView = ({
             });
           }
 
-          // Mirror productionDealId back to the salon's project so cross-portal B2B chat links both deals
-          if (setRecord.originalSalonId && sp.id) {
-            batch.update(doc(db, "companies", setRecord.originalSalonId, "projects", sp.id), {
+          // Mirror productionDealId back to the salon's genuine project only
+          const salonProjId = sp.sourceProjectId || sp.id;
+          if (
+            setRecord.originalSalonId &&
+            salonProjId &&
+            !String(salonProjId).startsWith("b24_deal_") &&
+            !String(salonProjId).startsWith("set_")
+          ) {
+            batch.update(doc(db, "companies", setRecord.originalSalonId, "projects", salonProjId), {
               productionDealId: newDealIdStr,
             });
           }
@@ -587,15 +651,18 @@ export const PartnerOrdersView = ({
           )
         );
 
-        // Also populate Bitrix24 Deal «Товары» tab
+        // Populate Bitrix24 Deal «Товары» tab with factory wholesale prices (never retail!)
         syncDealProductRows({
           companyId,
           dealId: newDealIdStr,
           projectName: setRecord.name || title,
-          totalPrice: totalPrice || 0,
-          items: effectiveSubProjs.map((sp: any) => ({
+          totalPrice: factoryOpportunity,
+          items: effectiveSubProjs.map((sp: any, idx: number) => ({
             name: sp.name || setRecord.name || "Мебельное изделие",
-            price: Number(sp.totalPrice || sp.data?.totalPrice || (effectiveSubProjs.length === 1 ? totalPrice : 0)),
+            price:
+              subProjWholesalePrices[idx] > 0
+                ? subProjWholesalePrices[idx]
+                : (effectiveSubProjs.length === 1 ? factoryOpportunity : 0),
             quantity: 1,
           })),
         }).catch(() => {});
@@ -605,7 +672,7 @@ export const PartnerOrdersView = ({
 
       showAlert(
         "Сделка создана в Битрикс24",
-        `Создана сделка №${newDealIdStr} на сумму ${(totalPrice || 0).toLocaleString()} руб.\n\nПроект салона автоматически привязан к сделке — откройте вкладку «Мебель План» внутри сделки, чтобы увидеть состав и расчет.`
+        `Создана сделка №${newDealIdStr} на сумму ${factoryOpportunity.toLocaleString()} руб.\n\nПроект автоматически привязан к сделке — откройте вкладку «Мебель План» внутри сделки, чтобы увидеть состав и расчет.`
       );
     } else {
       showAlert("Битрикс24", res.message || "Не удалось создать сделку в Битрикс24");
@@ -614,6 +681,12 @@ export const PartnerOrdersView = ({
 
   // Confirm accept order with revisions
   const handleAcceptOrderWithRevisions = async (setRecord: any, comment: string) => {
+    if (ACCEPTED_STATUSES.has(String(setRecord?.status || ""))) {
+      setSelectedSetForAnalysis(null);
+      showAlert("Заказ уже принят", "Этот заказ уже принят в работу и не требует повторного подтверждения.");
+      return;
+    }
+    const resolvedPartnerName = resolvePartnerSalonName(setRecord);
     setSelectedSetForAnalysis(null);
     try {
       const batch = writeBatch(db);
@@ -624,18 +697,21 @@ export const PartnerOrdersView = ({
         status: "accepted_with_revisions",
         acceptedAt: timestamp,
         productionRevisionsComment: comment,
+        originalSalonName: resolvedPartnerName,
       });
 
       const subProjs = getSubProjectsForSet(setRecord);
       for (const sp of subProjs) {
+        if (!sp?.id || String(sp.id).startsWith("b24_deal_")) continue;
         batch.update(doc(db, "companies", companyId, "partner_projects", sp.id), {
           status: "accepted_with_revisions",
           acceptedAt: timestamp,
           productionRevisionsComment: comment,
+          originalSalonName: resolvedPartnerName,
         });
       }
 
-      // 2. Update status and comment in Salon's copy
+      // 2. Update status and comment in Salon's copy (never upsert b24_deal_* or virtual set_ docs)
       if (setRecord.originalSalonId) {
         const isRealSalonSet =
           setRecord.id.startsWith("set-") &&
@@ -648,7 +724,9 @@ export const PartnerOrdersView = ({
           });
         }
         for (const sp of subProjs) {
-          batch.update(doc(db, "companies", setRecord.originalSalonId, "projects", sp.id), {
+          const salonProjId = sp.sourceProjectId || sp.id;
+          if (!salonProjId || String(salonProjId).startsWith("b24_deal_") || String(salonProjId).startsWith("set_")) continue;
+          batch.update(doc(db, "companies", setRecord.originalSalonId, "projects", salonProjId), {
             status: "accepted_with_revisions",
             acceptedAt: timestamp,
             productionRevisionsComment: comment,
@@ -729,6 +807,8 @@ export const PartnerOrdersView = ({
             const totalProductionPrice = calculateSetProductionCost(setRecord);
             const isExpanded = expandedSetIds.has(setRecord.id);
 
+            const partnerDisplayName = resolvePartnerSalonName(setRecord);
+
             return (
               <div
                 key={setRecord.id}
@@ -746,8 +826,9 @@ export const PartnerOrdersView = ({
                   {/* Left info column */}
                   <div className="space-y-3 flex-1">
                     <div className="flex flex-wrap items-center gap-2.5">
-                      <span className="px-3 py-1 bg-indigo-50 text-indigo-600 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5 border border-indigo-100">
-                        <Building2 className="w-3.5 h-3.5" /> {setRecord.originalSalonName || "Салон-партнер"}
+                      <span className="px-3 py-1 bg-indigo-50 text-indigo-700 rounded-xl text-[11px] font-black tracking-wide flex items-center gap-1.5 border border-indigo-200/70">
+                        <Building2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Партнёр: {partnerDisplayName}</span>
                       </span>
                       <span className="px-2.5 py-1 bg-slate-100 text-slate-600 rounded-xl text-[10px] font-black uppercase tracking-wider flex items-center gap-1.5">
                         <Layers className="w-3.5 h-3.5" /> {subProjs.length > 1 ? `Комплект (${subProjs.length})` : `Заказ (${subProjs.length || 1} изд.)`}
@@ -763,8 +844,8 @@ export const PartnerOrdersView = ({
                         </span>
                       )}
                       {(setRecord.status === "pending" || !setRecord.status) && (
-                        <span className="px-2.5 py-1 bg-blue-50 text-blue-600 border border-blue-100 rounded-xl text-[10px] font-black uppercase tracking-wider animate-pulse">
-                          ● Новый заказ
+                        <span className="px-2.5 py-1 bg-blue-50 text-blue-600 border border-blue-100 rounded-xl text-[10px] font-black uppercase tracking-wider">
+                          Новый заказ
                         </span>
                       )}
                     </div>
@@ -790,7 +871,7 @@ export const PartnerOrdersView = ({
                     
                     <div className="text-left sm:text-right min-w-[140px]">
                       <span className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest block">Стоимость заказа</span>
-                      <span className="text-xl font-black text-indigo-600">
+                      <span className="text-xl font-black text-indigo-600 tabular-nums">
                         {(totalProductionPrice || 0).toLocaleString()} ₽
                       </span>
                     </div>

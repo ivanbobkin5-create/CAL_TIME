@@ -219,7 +219,7 @@ export const DealAnalysisModal = ({
     const itemsBreakdown = analysisRows.map((row) => {
       const qty = parseFloat(row.qty) || 1;
       const clientTotal = row.netPaid !== undefined ? row.netPaid : (row.total || 0);
-      
+
       const rawProd = row.rawProduct;
 
       const isFromProduction =
@@ -242,41 +242,78 @@ export const DealAnalysisModal = ({
 
       const isSalonOrDesignerRole = !isProductionView && (companyType === "Салон" || companyType === "Дизайнер");
       const isMaterialRow = row.type === "material" || row.type === "edge" || row.isCustomFacade;
+
       let baseCost =
         (!isSalonOrDesignerRole && isMaterialRow && row.basePurchasePrice !== undefined && row.basePurchasePrice > 0)
           ? row.basePurchasePrice
           : (row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0);
       let appliedMCoeff = 1;
 
-      if (row.isStandardEquipment) {
-        baseCost = 0;
-        appliedMCoeff = 1;
-      } else if (isFromProduction) {
-        const mCoeff = getManufacturerCoeffForRow(row, mCoeffs, projectCompanyId);
-        if (row.rawProduct?.purchasePrice !== undefined && row.rawProduct.purchasePrice > 0) {
-          baseCost = row.rawProduct.purchasePrice;
-          appliedMCoeff = mCoeff;
-        } else if (isMaterialRow) {
-          if (isSalonOrDesignerRole) {
-            // Salon sees the material price already marked up by production as their cost
+      if (isProductionView) {
+        // Production view: `productionCost` is factory revenue from partner (matching calculateSetProductionCost 1-to-1)
+        if (!isFromProduction || row.isStandardEquipment) {
+          baseCost = 0;
+          appliedMCoeff = 1;
+        } else {
+          const mCoeff = getManufacturerCoeffForRow(row, mCoeffs, projectCompanyId);
+          if (row.rawProduct?.purchasePrice !== undefined && row.rawProduct.purchasePrice > 0) {
+            baseCost = row.rawProduct.purchasePrice;
+            appliedMCoeff = mCoeff;
+          } else if (isMaterialRow) {
             baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
             appliedMCoeff = mCoeff;
           } else {
-            // Production sees the base material cost entered by manager
-            baseCost = (row.basePurchasePrice !== undefined && row.basePurchasePrice > 0)
-              ? row.basePurchasePrice
-              : (row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0);
-            appliedMCoeff = 1;
+            const rowCoefVal = parseFloat(row.coef) || 1.0;
+            const isUnmultipliedRaw = row.rawPrice && Math.abs((row.price || 0) - row.rawPrice) < 0.01 && rowCoefVal === 1;
+            baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+            appliedMCoeff = isUnmultipliedRaw ? mCoeff : 1;
           }
-        } else {
-          // For product/service rows without rawProduct.purchasePrice, row.rawPrice already includes manufacturer markup if saved in contract mode
-          const rowCoefVal = parseFloat(row.coef) || 1.0;
-          const isUnmultipliedRaw = row.rawPrice && Math.abs((row.price || 0) - row.rawPrice) < 0.01 && rowCoefVal === 1;
-          appliedMCoeff = isUnmultipliedRaw ? mCoeff : 1;
+        }
+      } else {
+        if (row.isStandardEquipment) {
+          baseCost = 0;
+          appliedMCoeff = 1;
+        } else if (isFromProduction) {
+          const mCoeff = getManufacturerCoeffForRow(row, mCoeffs, projectCompanyId);
+          if (row.rawProduct?.purchasePrice !== undefined && row.rawProduct.purchasePrice > 0) {
+            baseCost = row.rawProduct.purchasePrice;
+            appliedMCoeff = mCoeff;
+          } else if (isMaterialRow) {
+            if (isSalonOrDesignerRole) {
+              // Salon sees the material price already marked up by production as their cost
+              baseCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+              appliedMCoeff = mCoeff;
+            } else {
+              // Production sees the base material cost entered by manager
+              baseCost = (row.basePurchasePrice !== undefined && row.basePurchasePrice > 0)
+                ? row.basePurchasePrice
+                : (row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0);
+              appliedMCoeff = 1;
+            }
+          } else {
+            const rowCoefVal = parseFloat(row.coef) || 1.0;
+            const isUnmultipliedRaw = row.rawPrice && Math.abs((row.price || 0) - row.rawPrice) < 0.01 && rowCoefVal === 1;
+            appliedMCoeff = isUnmultipliedRaw ? mCoeff : 1;
+          }
         }
       }
 
       const productionCost = Math.round(baseCost * appliedMCoeff * qty);
+
+      // Factory's internal procurement / cost price (never exposed to salon, used for production profit)
+      let factoryUnitCost = 0;
+      if (isFromProduction && !row.isStandardEquipment) {
+        if (row.rawProduct?.purchasePrice !== undefined && row.rawProduct.purchasePrice > 0) {
+          factoryUnitCost = row.rawProduct.purchasePrice;
+        } else if (isMaterialRow && row.basePurchasePrice !== undefined && row.basePurchasePrice > 0) {
+          factoryUnitCost = row.basePurchasePrice;
+        } else {
+          factoryUnitCost = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+        }
+      }
+      const factoryCost = Math.round(factoryUnitCost * qty);
+      const factoryProfit = productionCost - factoryCost;
+      const factoryMargin = productionCost > 0 ? Math.round((factoryProfit / productionCost) * 100) : 0;
 
       clientTotalSum += clientTotal;
       productionTotalCost += productionCost;
@@ -295,39 +332,46 @@ export const DealAnalysisModal = ({
         isFromProduction,
         clientTotal,
         productionCost,
+        factoryCost,
+        factoryProfit,
+        factoryMargin,
         profit: clientTotal - productionCost,
         margin: clientTotal > 0 ? Math.round(((clientTotal - productionCost) / clientTotal) * 100) : 0,
       };
     });
 
+    const factoryTotalCost = itemsBreakdown.reduce((sum, i) => sum + i.factoryCost, 0);
+    const factoryTotalProfit = productionTotalCost - factoryTotalCost;
+    const factoryNetMargin = productionTotalCost > 0 ? Math.round((factoryTotalProfit / productionTotalCost) * 100) : 0;
+
     // Check if there are assembly or delivery services and split them
     let clientAssemblyPrice = 0;
     let productionAssemblyCost = 0;
+    let factoryAssemblyCost = 0;
     let clientDeliveryPrice = 0;
     let productionDeliveryCost = 0;
+    let factoryDeliveryCost = 0;
 
     analysisRows.forEach((row) => {
       const rowNameLower = (row.name || "").toLowerCase();
       const qty = parseFloat(row.qty) || 1;
       const clientTotal = row.netPaid !== undefined ? row.netPaid : (row.total || 0);
 
-      const projectCompanyId =
-        project?.companyId ||
-        project?.data?.companyId ||
-        project?.data?.companyData?.id;
-
       if (rowNameLower.includes("сборк") || rowNameLower.includes("монтаж")) {
         clientAssemblyPrice += clientTotal;
-        // production assembly is usually around 70% of the retail price if delegated to production
         if (row.isFromProduction || row.isProductionService) {
           const mCoeff = getManufacturerCoeffForRow(row, mCoeffs, projectCompanyId);
-          productionAssemblyCost += Math.round((row.rawPrice ? (row.rawPrice * mCoeff) : (clientTotal * 0.7)) * qty);
+          const rawUnit = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+          productionAssemblyCost += Math.round((rawUnit ? (rawUnit * mCoeff) : (clientTotal * 0.7)) * qty);
+          factoryAssemblyCost += Math.round((row.rawProduct?.purchasePrice || rawUnit || 0) * qty);
         }
       } else if (rowNameLower.includes("доставк")) {
         clientDeliveryPrice += clientTotal;
         if (row.isFromProduction || row.isProductionService) {
           const mCoeff = getManufacturerCoeffForRow(row, mCoeffs, projectCompanyId);
-          productionDeliveryCost += Math.round((row.rawPrice ? (row.rawPrice * mCoeff) : clientTotal) * qty);
+          const rawUnit = row.rawPrice || (row.coef ? row.price / row.coef : row.price) || 0;
+          productionDeliveryCost += Math.round((rawUnit ? (rawUnit * mCoeff) : clientTotal) * qty);
+          factoryDeliveryCost += Math.round((row.rawProduct?.purchasePrice || rawUnit || 0) * qty);
         }
       }
     });
@@ -339,16 +383,32 @@ export const DealAnalysisModal = ({
       itemsBreakdown,
       clientTotalSum,
       productionTotalCost,
+      factoryTotalCost,
+      factoryTotalProfit,
+      factoryNetMargin,
       netProfit,
       netMargin,
       totalOwnProductsCount,
       totalProductionProductsCount,
       clientAssemblyPrice,
       productionAssemblyCost,
+      factoryAssemblyCost,
       clientDeliveryPrice,
       productionDeliveryCost,
+      factoryDeliveryCost,
     };
-  }, [analysisRows, mCoeffs]);
+  }, [analysisRows, mCoeffs, isProductionView, companyType, resolvedManufacturerId, project, subProjects]);
+
+  const ALREADY_ACCEPTED_STATUSES = new Set([
+    "accepted",
+    "accepted_with_revisions",
+    "in_production",
+    "shipped",
+    "installed",
+    "completed",
+  ]);
+  const isAlreadyAccepted = ALREADY_ACCEPTED_STATUSES.has(String(project?.status || ""));
+  const isAcceptedWithRevisions = project?.status === "accepted_with_revisions";
 
   const handleTransferClick = async () => {
     if (!onConfirmTransfer) return;
@@ -364,7 +424,7 @@ export const DealAnalysisModal = ({
   };
 
   const handleAcceptClick = async () => {
-    if (!onAccept) return;
+    if (!onAccept || isAlreadyAccepted) return;
     setIsSubmitting(true);
     setError(null);
     try {
@@ -377,7 +437,7 @@ export const DealAnalysisModal = ({
   };
 
   const handleAcceptWithRevisionsClick = async () => {
-    if (!onAcceptWithRevisions) return;
+    if (!onAcceptWithRevisions || isAlreadyAccepted) return;
     if (!revisionComment.trim()) {
       setError("Укажите, пожалуйста, какие именно правки были внесены");
       return;
@@ -409,6 +469,11 @@ export const DealAnalysisModal = ({
               </h2>
               <p className="text-xs text-slate-400 font-bold mt-1.5 uppercase tracking-wider">
                 {project.name || `Заказ №${project.contractNumber || project.id.slice(0, 6)}`}
+                {isProductionView && (
+                  <span className="ml-2 text-indigo-600">
+                    • {project.originalSalonName || "Партнер"}
+                  </span>
+                )}
               </p>
             </div>
           </div>
@@ -435,7 +500,7 @@ export const DealAnalysisModal = ({
             <div className="grid grid-cols-1 md:grid-cols-4 gap-6">
               <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-2xs">
                 <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Итого продано</div>
-                <div className="text-2xl font-black text-slate-900">
+                <div className="text-2xl font-black text-slate-900 tabular-nums">
                   {(metrics.clientTotalSum || 0).toLocaleString()} ₽
                 </div>
                 <div className="text-[11px] text-slate-500 font-semibold mt-1">Сумма от клиента</div>
@@ -443,7 +508,7 @@ export const DealAnalysisModal = ({
 
               <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-2xs">
                 <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Себестоимость производства</div>
-                <div className="text-2xl font-black text-indigo-600">
+                <div className="text-2xl font-black text-indigo-600 tabular-nums">
                   {(metrics.productionTotalCost || 0).toLocaleString()} ₽
                 </div>
                 <div className="text-[11px] text-slate-500 font-semibold mt-1">Оплата производству</div>
@@ -451,7 +516,7 @@ export const DealAnalysisModal = ({
 
               <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-2xs">
                 <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Чистый заработок</div>
-                <div className="text-2xl font-black text-emerald-600">
+                <div className="text-2xl font-black text-emerald-600 tabular-nums">
                   {(metrics.netProfit || 0).toLocaleString()} ₽
                 </div>
                 <div className="text-[11px] text-slate-500 font-semibold mt-1">Прибыль компании</div>
@@ -459,7 +524,7 @@ export const DealAnalysisModal = ({
 
               <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-2xs">
                 <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Маржинальность</div>
-                <div className="text-2xl font-black text-amber-600">
+                <div className="text-2xl font-black text-amber-600 tabular-nums">
                   {metrics.netMargin} %
                 </div>
                 <div className="text-[11px] text-slate-500 font-semibold mt-1">Рентабельность сделки</div>
@@ -468,29 +533,39 @@ export const DealAnalysisModal = ({
           )}
 
           {isProductionView && (
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-2xs">
-                <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Сумма заказа для производства</div>
-                <div className="text-2xl font-black text-indigo-600">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-5">
+              <div className="bg-white p-5 rounded-2xl border border-slate-200">
+                <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Выручка от партнера</div>
+                <div className="text-2xl font-black text-indigo-600 tabular-nums">
                   {(metrics.productionTotalCost || 0).toLocaleString()} ₽
                 </div>
-                <div className="text-[11px] text-slate-500 font-semibold mt-1">Ваша выручка от партнера</div>
+                <div className="text-[11px] text-slate-500 font-semibold mt-1">Оптовая сумма для салона</div>
               </div>
 
-              <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-2xs">
-                <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Всего товаров партнера</div>
-                <div className="text-2xl font-black text-slate-900">
-                  {metrics.itemsBreakdown.length} шт.
+              <div className="bg-white p-5 rounded-2xl border border-slate-200">
+                <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Закупка производства</div>
+                <div className="text-2xl font-black text-slate-900 tabular-nums">
+                  {(metrics.factoryTotalCost || 0).toLocaleString()} ₽
                 </div>
-                <div className="text-[11px] text-slate-500 font-semibold mt-1">Из них собственного изготовления: {metrics.totalProductionProductsCount}</div>
+                <div className="text-[11px] text-slate-500 font-semibold mt-1">Внутренняя себестоимость</div>
               </div>
 
-              <div className="bg-white p-5 rounded-2xl border border-slate-100 shadow-2xs">
-                <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Партнер (Салон / Дизайнер)</div>
-                <div className="text-lg font-black text-slate-800 truncate">
-                  {project.originalSalonName || "Партнер"}
+              <div className="bg-white p-5 rounded-2xl border border-slate-200">
+                <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Прибыль производства</div>
+                <div className="text-2xl font-black text-emerald-600 tabular-nums">
+                  {(metrics.factoryTotalProfit || 0).toLocaleString()} ₽
                 </div>
-                <div className="text-[11px] text-slate-500 font-semibold mt-1">Договор № {project.contractNumber || "не указан"}</div>
+                <div className="text-[11px] text-slate-500 font-semibold mt-1">Чистый доход производства</div>
+              </div>
+
+              <div className="bg-white p-5 rounded-2xl border border-slate-200">
+                <div className="text-[10px] text-slate-400 font-extrabold uppercase tracking-widest mb-1 block">Маржинальность</div>
+                <div className="text-2xl font-black text-amber-600 tabular-nums">
+                  {metrics.factoryNetMargin} %
+                </div>
+                <div className="text-[11px] text-slate-500 font-semibold mt-1">
+                  Позиций в производстве: {metrics.totalProductionProductsCount} шт.
+                </div>
               </div>
             </div>
           )}
@@ -505,9 +580,19 @@ export const DealAnalysisModal = ({
                     <tr className="bg-slate-50/70 border-b border-slate-100 text-[10px] font-black uppercase text-slate-400 tracking-wider">
                       <th className="py-3 px-5">Товар / Услуга</th>
                       <th className="py-3 px-4">Кол-во</th>
-                      <th className="py-3 px-4">Продано (Клиент)</th>
-                      <th className="py-3 px-4">Себестоимость (Производство)</th>
-                      {!isProductionView && <th className="py-3 px-4 text-emerald-600">Заработок</th>}
+                      {!isProductionView ? (
+                        <>
+                          <th className="py-3 px-4">Продано (Клиент)</th>
+                          <th className="py-3 px-4">Себестоимость (Производство)</th>
+                          <th className="py-3 px-4 text-emerald-600">Заработок</th>
+                        </>
+                      ) : (
+                        <>
+                          <th className="py-3 px-4">Цена для партнера</th>
+                          <th className="py-3 px-4">Внутренняя закупка</th>
+                          <th className="py-3 px-4 text-emerald-600">Прибыль</th>
+                        </>
+                      )}
                       <th className="py-3 px-4 text-slate-500">Категория товара</th>
                     </tr>
                   </thead>
@@ -518,20 +603,39 @@ export const DealAnalysisModal = ({
                           <div className="font-bold text-slate-900">{item.name}</div>
                           <div className="text-[10px] text-slate-400 font-semibold">{item.projectName}</div>
                         </td>
-                        <td className="py-4 px-4 font-bold text-slate-500">
+                        <td className="py-4 px-4 font-bold text-slate-500 tabular-nums">
                           {item.qty}
                         </td>
-                        <td className="py-4 px-4 font-extrabold text-slate-800">
-                          {(item.clientTotal || 0).toLocaleString()} ₽
-                        </td>
-                        <td className="py-4 px-4 font-extrabold text-indigo-600">
-                          {item.productionCost > 0 ? `${(item.productionCost || 0).toLocaleString()} ₽` : "—"}
-                        </td>
-                        {!isProductionView && (
-                          <td className="py-4 px-4 font-black text-emerald-600">
-                            {(item.profit || 0).toLocaleString()} ₽
-                            <span className="text-[10px] font-bold text-slate-400 ml-1">({item.margin}%)</span>
-                          </td>
+                        {!isProductionView ? (
+                          <>
+                            <td className="py-4 px-4 font-extrabold text-slate-800 tabular-nums">
+                              {(item.clientTotal || 0).toLocaleString()} ₽
+                            </td>
+                            <td className="py-4 px-4 font-extrabold text-indigo-600 tabular-nums">
+                              {item.productionCost > 0 ? `${(item.productionCost || 0).toLocaleString()} ₽` : "—"}
+                            </td>
+                            <td className="py-4 px-4 font-black text-emerald-600 tabular-nums">
+                              {(item.profit || 0).toLocaleString()} ₽
+                              <span className="text-[10px] font-bold text-slate-400 ml-1">({item.margin}%)</span>
+                            </td>
+                          </>
+                        ) : (
+                          <>
+                            <td className="py-4 px-4 font-extrabold text-indigo-600 tabular-nums">
+                              {item.productionCost > 0 ? `${(item.productionCost || 0).toLocaleString()} ₽` : "—"}
+                            </td>
+                            <td className="py-4 px-4 font-extrabold text-slate-700 tabular-nums">
+                              {item.factoryCost > 0 ? `${(item.factoryCost || 0).toLocaleString()} ₽` : "—"}
+                            </td>
+                            <td className="py-4 px-4 font-black text-emerald-600 tabular-nums">
+                              {item.productionCost > 0 ? (
+                                <>
+                                  {(item.factoryProfit || 0).toLocaleString()} ₽
+                                  <span className="text-[10px] font-bold text-slate-400 ml-1">({item.factoryMargin}%)</span>
+                                </>
+                              ) : "—"}
+                            </td>
+                          </>
                         )}
                         <td className="py-4 px-4">
                           <span className={cn(
@@ -540,7 +644,9 @@ export const DealAnalysisModal = ({
                               ? "bg-indigo-50 text-indigo-600 border border-indigo-100" 
                               : "bg-amber-50 text-amber-600 border border-amber-100"
                           )}>
-                            {item.isFromProduction ? "У производства" : "Собственное"}
+                            {item.isFromProduction
+                              ? (isProductionView ? "На производстве" : "У производства")
+                              : (isProductionView ? "Собственное (партнер)" : "Собственное")}
                           </span>
                         </td>
                       </tr>
@@ -558,19 +664,36 @@ export const DealAnalysisModal = ({
                 <Wrench className="w-4 h-4 text-slate-500" /> Сборка и Монтаж
               </h4>
               <div className="space-y-2 text-sm">
-                <div className="flex justify-between">
-                  <span className="text-slate-500 font-semibold">Продано клиенту:</span>
-                  <span className="font-extrabold text-slate-800">{(metrics.clientAssemblyPrice || 0).toLocaleString()} ₽</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500 font-semibold">Себестоимость на производстве:</span>
-                  <span className="font-extrabold text-indigo-600">{(metrics.productionAssemblyCost || 0).toLocaleString()} ₽</span>
-                </div>
-                {!isProductionView && (
-                  <div className="flex justify-between pt-2 border-t border-slate-100">
-                    <span className="text-emerald-600 font-bold">Прибыль от сборки:</span>
-                    <span className="font-black text-emerald-600">{(metrics.clientAssemblyPrice - metrics.productionAssemblyCost).toLocaleString()} ₽</span>
-                  </div>
+                {!isProductionView ? (
+                  <>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500 font-semibold">Продано клиенту:</span>
+                      <span className="font-extrabold text-slate-800 tabular-nums">{(metrics.clientAssemblyPrice || 0).toLocaleString()} ₽</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500 font-semibold">Себестоимость на производстве:</span>
+                      <span className="font-extrabold text-indigo-600 tabular-nums">{(metrics.productionAssemblyCost || 0).toLocaleString()} ₽</span>
+                    </div>
+                    <div className="flex justify-between pt-2 border-t border-slate-100">
+                      <span className="text-emerald-600 font-bold">Прибыль от сборки:</span>
+                      <span className="font-black text-emerald-600 tabular-nums">{(metrics.clientAssemblyPrice - metrics.productionAssemblyCost).toLocaleString()} ₽</span>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500 font-semibold">Цена для партнера:</span>
+                      <span className="font-extrabold text-indigo-600 tabular-nums">{(metrics.productionAssemblyCost || 0).toLocaleString()} ₽</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500 font-semibold">Внутренние затраты:</span>
+                      <span className="font-extrabold text-slate-700 tabular-nums">{(metrics.factoryAssemblyCost || 0).toLocaleString()} ₽</span>
+                    </div>
+                    <div className="flex justify-between pt-2 border-t border-slate-100">
+                      <span className="text-emerald-600 font-bold">Прибыль от сборки:</span>
+                      <span className="font-black text-emerald-600 tabular-nums">{(metrics.productionAssemblyCost - metrics.factoryAssemblyCost).toLocaleString()} ₽</span>
+                    </div>
+                  </>
                 )}
               </div>
             </div>
@@ -580,26 +703,43 @@ export const DealAnalysisModal = ({
                 <Truck className="w-4 h-4 text-slate-500" /> Доставка заказа
               </h4>
               <div className="space-y-2 text-sm">
-                <div className="flex justify-between">
-                  <span className="text-slate-500 font-semibold">Продано клиенту:</span>
-                  <span className="font-extrabold text-slate-800">{(metrics.clientDeliveryPrice || 0).toLocaleString()} ₽</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-slate-500 font-semibold">Себестоимость на производстве:</span>
-                  <span className="font-extrabold text-indigo-600">{(metrics.productionDeliveryCost || 0).toLocaleString()} ₽</span>
-                </div>
-                {!isProductionView && (
-                  <div className="flex justify-between pt-2 border-t border-slate-100">
-                    <span className="text-emerald-600 font-bold">Прибыль от доставки:</span>
-                    <span className="font-black text-emerald-600">{(metrics.clientDeliveryPrice - metrics.productionDeliveryCost).toLocaleString()} ₽</span>
-                  </div>
+                {!isProductionView ? (
+                  <>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500 font-semibold">Продано клиенту:</span>
+                      <span className="font-extrabold text-slate-800 tabular-nums">{(metrics.clientDeliveryPrice || 0).toLocaleString()} ₽</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500 font-semibold">Себестоимость на производстве:</span>
+                      <span className="font-extrabold text-indigo-600 tabular-nums">{(metrics.productionDeliveryCost || 0).toLocaleString()} ₽</span>
+                    </div>
+                    <div className="flex justify-between pt-2 border-t border-slate-100">
+                      <span className="text-emerald-600 font-bold">Прибыль от доставки:</span>
+                      <span className="font-black text-emerald-600 tabular-nums">{(metrics.clientDeliveryPrice - metrics.productionDeliveryCost).toLocaleString()} ₽</span>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500 font-semibold">Цена для партнера:</span>
+                      <span className="font-extrabold text-indigo-600 tabular-nums">{(metrics.productionDeliveryCost || 0).toLocaleString()} ₽</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-slate-500 font-semibold">Внутренние затраты:</span>
+                      <span className="font-extrabold text-slate-700 tabular-nums">{(metrics.factoryDeliveryCost || 0).toLocaleString()} ₽</span>
+                    </div>
+                    <div className="flex justify-between pt-2 border-t border-slate-100">
+                      <span className="text-emerald-600 font-bold">Прибыль от доставки:</span>
+                      <span className="font-black text-emerald-600 tabular-nums">{(metrics.productionDeliveryCost - metrics.factoryDeliveryCost).toLocaleString()} ₽</span>
+                    </div>
+                  </>
                 )}
               </div>
             </div>
           </div>
 
           {/* Show Revisions Form inside Production View */}
-          {isProductionView && showRevisionInput && (
+          {isProductionView && showRevisionInput && !isAlreadyAccepted && (
             <div className="p-5 bg-amber-50 rounded-2xl border border-amber-200 space-y-3 animate-in fade-in duration-200">
               <label className="text-xs font-black text-amber-800 uppercase tracking-widest block">Опишите внесенные изменения или правки:</label>
               <textarea
@@ -630,34 +770,58 @@ export const DealAnalysisModal = ({
         </div>
 
         {/* Footer actions */}
-        <div className="px-8 py-6 bg-white border-t border-slate-100 flex items-center justify-between sticky bottom-0 z-10">
+        <div className="px-8 py-6 bg-white border-t border-slate-100 flex items-center justify-between sticky bottom-0 z-10 gap-3 flex-wrap">
           <button
             onClick={onClose}
-            className="px-6 py-3 rounded-xl border border-slate-200 text-sm font-bold text-slate-500 hover:bg-slate-50 transition-colors"
+            className="px-6 py-3 rounded-xl border border-slate-200 text-sm font-bold text-slate-500 hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
           >
             Закрыть
           </button>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
             {/* Salon Supervisor/Admin Transfer to Production */}
             {!isProductionView && onConfirmTransfer && (
               <button
                 disabled={isSubmitting}
                 onClick={handleTransferClick}
-                className="px-8 py-3.5 bg-green-600 hover:bg-green-700 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-green-100 hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-2"
+                className="px-8 py-3.5 bg-green-600 hover:bg-green-700 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-green-100 hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-2 whitespace-nowrap shrink-0"
               >
                 <Factory className="w-5 h-5" />
                 {isSubmitting ? "Передача..." : "Передать заказ в производство"}
               </button>
             )}
 
-            {/* Production Acceptance controls */}
-            {isProductionView && onAccept && !showRevisionInput && (
+            {/* Production Acceptance status badge when already accepted */}
+            {isProductionView && isAlreadyAccepted && (
+              <div
+                className={cn(
+                  "px-5 py-3 rounded-xl border text-sm font-extrabold flex items-center gap-2 whitespace-nowrap shrink-0",
+                  isAcceptedWithRevisions
+                    ? "bg-amber-50 text-amber-700 border-amber-200"
+                    : "bg-emerald-50 text-emerald-700 border-emerald-200"
+                )}
+              >
+                {isAcceptedWithRevisions ? (
+                  <>
+                    <AlertTriangle className="w-4 h-4" />
+                    <span>⚠ Принят с правками</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle className="w-4 h-4" />
+                    <span>✓ Принят в работу</span>
+                  </>
+                )}
+              </div>
+            )}
+
+            {/* Production Acceptance controls (only when still pending) */}
+            {isProductionView && !isAlreadyAccepted && onAccept && !showRevisionInput && (
               <>
                 {onAcceptWithRevisions && (
                   <button
                     onClick={() => setShowRevisionInput(true)}
-                    className="px-6 py-3.5 bg-amber-500 hover:bg-amber-600 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-amber-100 transition-all"
+                    className="px-6 py-3.5 bg-amber-500 hover:bg-amber-600 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-amber-100 transition-all whitespace-nowrap shrink-0"
                   >
                     Принять с правками
                   </button>
@@ -665,7 +829,7 @@ export const DealAnalysisModal = ({
                 <button
                   disabled={isSubmitting}
                   onClick={handleAcceptClick}
-                  className="px-8 py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-emerald-100 hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-2"
+                  className="px-8 py-3.5 bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold text-sm rounded-xl shadow-lg shadow-emerald-100 hover:scale-[1.02] active:scale-[0.98] transition-all flex items-center gap-2 whitespace-nowrap shrink-0"
                 >
                   <CheckCircle className="w-5 h-5" />
                   {isSubmitting ? "Принятие..." : "Принять в работу (всё ок)"}

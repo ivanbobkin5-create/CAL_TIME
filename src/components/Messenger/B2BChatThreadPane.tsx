@@ -15,19 +15,23 @@ import {
   ChevronDown,
   MessageSquare,
   Search,
-  Upload
+  Upload,
+  Forward,
+  ArrowUpRight
 } from "lucide-react";
 import { cn } from "../../lib/utils";
 import {
   B2BChatAttachment,
+  B2BChatForwardedFrom,
   B2BChatMessage,
   B2BChatReplyPreview
 } from "../../hooks/useB2BChatRealtime";
 import { ChatImageLightbox, LightboxImageItem } from "./ChatImageLightbox";
-import { isGenericUserName, resolveChatUserName } from "../../lib/chatUser";
+import { buildGeneralChatOrderId, isGenericUserName, resolveChatUserName } from "../../lib/chatUser";
 import { getBitrix24Context } from "../../services/bitrix24";
 
 interface B2BChatThreadPaneProps {
+  threadId?: string;
   orderId: string;
   orderName?: string;
   isGeneral?: boolean;
@@ -45,6 +49,8 @@ interface B2BChatThreadPaneProps {
   onCloseSearch?: () => void;
   onRead?: () => void;
   onMessageSent?: () => void;
+  focusMessageRequest?: { messageId: string; nonce: number } | null;
+  onJumpToOrderMessage?: (forwarded: B2BChatForwardedFrom) => void;
   showAlert?: (title: string, msg: string) => void;
   footerHint?: React.ReactNode;
 }
@@ -121,6 +127,7 @@ const MAX_FILE_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB
 const threadMessagesCache = new Map<string, { messages: B2BChatMessage[]; lastReadAtByCompany: Record<string, string>; updatedAt: number }>();
 
 export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
+  threadId,
   orderId,
   orderName,
   isGeneral = false,
@@ -138,6 +145,8 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
   onCloseSearch,
   onRead,
   onMessageSent,
+  focusMessageRequest = null,
+  onJumpToOrderMessage,
   showAlert = (t, m) => console.warn(`${t}: ${m}`),
   footerHint
 }) => {
@@ -150,6 +159,8 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
   const [isLoading, setIsLoading] = useState(() => !initialCached);
   const [inputText, setInputText] = useState("");
   const [isSending, setIsSending] = useState(false);
+  const [forwardingId, setForwardingId] = useState<string | null>(null);
+  const [forwardedBanner, setForwardedBanner] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<B2BChatAttachment[]>([]);
   const [replyTo, setReplyTo] = useState<B2BChatReplyPreview | null>(null);
   const [editingMessage, setEditingMessage] = useState<B2BChatMessage | null>(null);
@@ -363,6 +374,7 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
 
   // Auto-scroll when new messages arrive if user is near bottom
   const prevMsgCountRef = useRef(0);
+  const handledFocusNonceRef = useRef<number | null>(null);
   useEffect(() => {
     const container = scrollContainerRef.current;
     const isInitialLoad = prevMsgCountRef.current === 0 && messages.length > 0;
@@ -370,11 +382,38 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
     prevMsgCountRef.current = messages.length;
 
     if (!container) return;
+    if (focusMessageRequest && handledFocusNonceRef.current !== focusMessageRequest.nonce) {
+      return;
+    }
     const distFromBottom = container.scrollHeight - container.scrollTop - container.clientHeight;
     if (isInitialLoad || (grew && distFromBottom < 220)) {
       messagesEndRef.current?.scrollIntoView({ behavior: isInitialLoad ? "auto" : "smooth" });
     }
-  }, [messages.length]);
+  }, [messages.length, focusMessageRequest]);
+
+  // Jump & highlight a specific message when navigating from a forwarded link in General Chat
+  useEffect(() => {
+    if (!focusMessageRequest?.messageId || isLoading) return;
+    if (handledFocusNonceRef.current === focusMessageRequest.nonce) return;
+    const exists = messages.some((m) => m.id === focusMessageRequest.messageId);
+    if (!exists) return;
+
+    handledFocusNonceRef.current = focusMessageRequest.nonce;
+    setSearchTerm("");
+
+    const scrollTimer = setTimeout(() => {
+      const el = msgRefs.current[focusMessageRequest.messageId];
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        setHighlightedId(focusMessageRequest.messageId);
+        setTimeout(() => {
+          setHighlightedId((curr) => (curr === focusMessageRequest.messageId ? null : curr));
+        }, 2800);
+      }
+    }, 90);
+
+    return () => clearTimeout(scrollTimer);
+  }, [focusMessageRequest, isLoading, messages]);
 
   const handleScroll = () => {
     const el = scrollContainerRef.current;
@@ -571,6 +610,66 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
     }
   };
 
+  const canForwardToGeneral = Boolean(
+    !isGeneral &&
+      !String(orderId || "").startsWith("general__") &&
+      partnerCompanyId &&
+      partnerCompanyId !== currentCompanyId
+  );
+
+  const handleForwardToGeneralChat = async (msg: B2BChatMessage) => {
+    if (!canForwardToGeneral || !partnerCompanyId || forwardingId) return;
+    setForwardingId(msg.id);
+    try {
+      const generalOrderId = buildGeneralChatOrderId(currentCompanyId, partnerCompanyId);
+      const forwardedFrom: B2BChatForwardedFrom = {
+        messageId: msg.id,
+        orderId: String(orderId),
+        orderName: orderName || `Заказ #${String(orderId).slice(0, 8)}`,
+        threadId: threadId || String(orderId),
+        dealId: linkedDeal ? String(linkedDeal).replace(/^b24_deal_/, "") : undefined,
+        senderUserName: msg.senderUserName || "Сотрудник",
+        senderCompanyName: msg.senderCompanyName,
+        text: msg.text || (msg.attachments?.length ? `Вложение (${msg.attachments.length})` : ""),
+        createdAt: msg.createdAt
+      };
+
+      const res = await fetch("/api/bitrix24/b2b-chat/send", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          orderId: generalOrderId,
+          orderName: `Общий чат · ${partnerCompanyName}`,
+          isGeneral: true,
+          senderCompanyId: currentCompanyId,
+          senderCompanyName: currentCompanyName,
+          senderType,
+          senderUserName: effectiveUserName,
+          senderUserPhone: currentUserPhone,
+          text: "",
+          attachments: msg.attachments || [],
+          forwardedFrom,
+          targetCompanyId: partnerCompanyId,
+          targetCompanyName: partnerCompanyName
+        })
+      });
+
+      if (res.ok) {
+        onMessageSentRef.current?.();
+        setForwardedBanner(`Сообщение переслано в Общий чат с «${partnerCompanyName}»`);
+        setTimeout(() => {
+          setForwardedBanner((curr) => (curr?.includes(partnerCompanyName) ? null : curr));
+        }, 2800);
+      } else {
+        showAlertRef.current("Ошибка", "Не удалось переслать сообщение в Общий чат");
+      }
+    } catch (err: any) {
+      showAlertRef.current("Ошибка", err.message || "Сбой пересылки сообщения");
+    } finally {
+      setForwardingId(null);
+    }
+  };
+
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
     const cleanText = inputText.trim();
@@ -719,6 +818,23 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
         </div>
       )}
 
+      {/* Forwarded Feedback Notice */}
+      {forwardedBanner && (
+        <div className="px-4 py-1.5 bg-emerald-50 border-b border-emerald-200 text-emerald-800 text-xs font-semibold flex items-center justify-between gap-2 shrink-0">
+          <span className="flex items-center gap-1.5 truncate">
+            <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+            <span className="truncate">{forwardedBanner}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => setForwardedBanner(null)}
+            className="p-0.5 text-emerald-600 hover:text-emerald-900 cursor-pointer shrink-0"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Drag-and-drop overlay */}
       {isDraggingFiles && (
         <div className="absolute inset-0 z-30 bg-blue-600/12 backdrop-blur-[1px] border-2 border-dashed border-blue-500 m-2 rounded-xl flex flex-col items-center justify-center pointer-events-none">
@@ -804,7 +920,7 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
                 >
                   {/* Hover actions on LEFT for own messages */}
                   {isMe && (
-                    <div className="opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-0.5 mb-1 shrink-0">
+                    <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-0.5 mb-1 shrink-0">
                       <button
                         type="button"
                         onClick={() => startReply(msg)}
@@ -813,6 +929,21 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
                       >
                         <Reply className="w-3.5 h-3.5" />
                       </button>
+                      {canForwardToGeneral && (
+                        <button
+                          type="button"
+                          disabled={forwardingId === msg.id}
+                          onClick={() => handleForwardToGeneralChat(msg)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 cursor-pointer disabled:opacity-40"
+                          title="Переслать в Общий чат"
+                        >
+                          {forwardingId === msg.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Forward className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      )}
                       {msg.text && (
                         <button
                           type="button"
@@ -867,6 +998,59 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
                           : "bg-white text-slate-900 border border-slate-200 rounded-tl-sm"
                       )}
                     >
+                      {/* Forwarded Source Quote Card */}
+                      {msg.forwardedFrom && (
+                        <div
+                          className={cn(
+                            "mx-2.5 mt-2 rounded-xl border px-3 py-2 text-xs space-y-1",
+                            isMe
+                              ? "bg-white/12 border-white/20 text-white"
+                              : "bg-blue-50/70 border-blue-200/80 text-slate-800"
+                          )}
+                        >
+                          <div
+                            className={cn(
+                              "flex items-center gap-1 text-[11px] font-semibold truncate",
+                              isMe ? "text-blue-100" : "text-blue-700"
+                            )}
+                          >
+                            <Forward className="w-3 h-3 shrink-0" />
+                            <span className="truncate">Из заказа: {msg.forwardedFrom.orderName}</span>
+                          </div>
+                          <div className={cn("text-[11px]", isMe ? "text-blue-50/90" : "text-slate-600")}>
+                            <span className="font-semibold">{msg.forwardedFrom.senderUserName}</span>
+                            {msg.forwardedFrom.senderCompanyName ? (
+                              <span className="opacity-75"> · {msg.forwardedFrom.senderCompanyName}</span>
+                            ) : null}
+                          </div>
+                          {msg.forwardedFrom.text && (
+                            <p
+                              className={cn(
+                                "text-xs whitespace-pre-wrap break-words line-clamp-4",
+                                isMe ? "text-white" : "text-slate-800"
+                              )}
+                            >
+                              {msg.forwardedFrom.text}
+                            </p>
+                          )}
+                          {onJumpToOrderMessage && (
+                            <button
+                              type="button"
+                              onClick={() => onJumpToOrderMessage(msg.forwardedFrom!)}
+                              className={cn(
+                                "mt-1 inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold transition-colors cursor-pointer",
+                                isMe
+                                  ? "bg-white/18 hover:bg-white/28 text-white"
+                                  : "bg-white hover:bg-blue-100/70 text-blue-700 border border-blue-200"
+                              )}
+                            >
+                              <span>Показать в чате заказа</span>
+                              <ArrowUpRight className="w-3 h-3 shrink-0" />
+                            </button>
+                          )}
+                        </div>
+                      )}
+
                       {/* Quoted Reply Block */}
                       {msg.replyTo && (
                         <button
@@ -996,7 +1180,7 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
 
                   {/* Hover actions on RIGHT for incoming messages */}
                   {!isMe && (
-                    <div className="opacity-0 group-hover:opacity-100 transition-opacity flex items-center gap-0.5 mb-1 shrink-0">
+                    <div className="opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity flex items-center gap-0.5 mb-1 shrink-0">
                       <button
                         type="button"
                         onClick={() => startReply(msg)}
@@ -1005,6 +1189,21 @@ export const B2BChatThreadPane: React.FC<B2BChatThreadPaneProps> = ({
                       >
                         <Reply className="w-3.5 h-3.5" />
                       </button>
+                      {canForwardToGeneral && (
+                        <button
+                          type="button"
+                          disabled={forwardingId === msg.id}
+                          onClick={() => handleForwardToGeneralChat(msg)}
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-blue-600 hover:bg-blue-50 cursor-pointer disabled:opacity-40"
+                          title="Переслать в Общий чат"
+                        >
+                          {forwardingId === msg.id ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Forward className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                      )}
                       {msg.text && (
                         <button
                           type="button"

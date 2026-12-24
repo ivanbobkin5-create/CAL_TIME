@@ -8983,11 +8983,27 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
 
         localStore.setDoc(`companies/${matchedDocId}`, "companies", matchedDocId, JSON.stringify(updatedData), false, !isPostgresAvailable);
 
+        const resolvedUid = resolvedUserProfile?.uid || resolvedUserProfile?.id || `b24_${matchedDocId}`;
+        const resolvedEmail = String(resolvedUserProfile?.email || updatedData?.ownerEmail || cleanEmail || "").toLowerCase().trim();
+        const resolvedRole = String(resolvedUserProfile?.role || "admin");
+        const b24AuthToken = jwt.sign(
+          {
+            uid: resolvedUid,
+            email: resolvedEmail,
+            companyId: matchedDocId,
+            role: resolvedRole,
+            isSuperAdmin: resolvedEmail === "lk.ivanbobkin@gmail.com",
+          },
+          JWT_SECRET,
+          { expiresIn: "30d" }
+        );
+
         return res.json({
           success: true,
           companyId: matchedDocId,
           companyData: updatedData,
           userData: resolvedUserProfile,
+          authToken: b24AuthToken,
           isLinkedExisting: true
         });
       }
@@ -9130,11 +9146,27 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
 
         localStore.setDoc(`companies/${b24CompanyId}`, "companies", b24CompanyId, JSON.stringify(mergedCompanyData), false, !isPostgresAvailable);
 
+        const resolvedUid = resolvedUserProfile?.uid || resolvedUserProfile?.id || `b24_${b24CompanyId}`;
+        const resolvedEmail = String(resolvedUserProfile?.email || mergedCompanyData?.ownerEmail || cleanEmail || "").toLowerCase().trim();
+        const resolvedRole = String(resolvedUserProfile?.role || "admin");
+        const b24AuthToken = jwt.sign(
+          {
+            uid: resolvedUid,
+            email: resolvedEmail,
+            companyId: b24CompanyId,
+            role: resolvedRole,
+            isSuperAdmin: resolvedEmail === "lk.ivanbobkin@gmail.com",
+          },
+          JWT_SECRET,
+          { expiresIn: "30d" }
+        );
+
         return res.json({
           success: true,
           companyId: b24CompanyId,
           companyData: mergedCompanyData,
           userData: resolvedUserProfile,
+          authToken: b24AuthToken,
           isLinkedExisting: false
         });
     } catch (e: any) {
@@ -9342,12 +9374,25 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
         }
       }
 
+      const linkedAuthToken = jwt.sign(
+        {
+          uid: mergedUser.uid || authUser.uid || `b24_${targetDocId}`,
+          email: cleanEmail,
+          companyId: targetDocId,
+          role: mergedUser.role || "admin",
+          isSuperAdmin: cleanEmail === "lk.ivanbobkin@gmail.com",
+        },
+        JWT_SECRET,
+        { expiresIn: "30d" }
+      );
+
       res.json({
         success: true,
         message: "Аккаунт сайта успешно привязан к вашему порталу Битрикс24!",
         companyId: targetDocId,
         companyData: updatedCompany,
-        userData: mergedUser
+        userData: mergedUser,
+        authToken: linkedAuthToken,
       });
     } catch (e: any) {
       console.error("Error in /api/bitrix24/link-web-company:", e);
@@ -14271,12 +14316,12 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
     try {
       const docPath = "system/payment_requisites";
       let requisites = {
-        payeeName: "ИП Бобкин Иван Александрович",
-        inn: "770000000000",
-        account: "40802810000000000000",
-        bankName: "ПАО СБЕРБАНК",
-        bic: "044525225",
-        corrAccount: "30101810400000000225"
+        payeeName: "ИП Бобкин Иван Николаевич",
+        inn: "510999506050",
+        account: "40802810120001208114",
+        bankName: 'ООО "Банк Точка"',
+        bic: "044525104",
+        corrAccount: "30101810745374525104"
       };
 
       // Check localStore first
@@ -15931,6 +15976,324 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
     }
   });
 
+  const areB2BCompaniesLinked = (salonId: string, prodId: string, companiesById: Map<string, any>): boolean => {
+    const cleanSalon = String(salonId || "").trim();
+    const cleanProd = String(prodId || "").trim();
+    if (!cleanSalon || !cleanProd || cleanSalon === cleanProd) return false;
+    const salonDoc = companiesById.get(cleanSalon);
+    if (!salonDoc) return true; // Cannot disprove link when company record is not loaded
+    if (String(salonDoc.manufacturerId || "").trim() === cleanProd) return true;
+    if (String(salonDoc.contractConfig?.productionId || "").trim() === cleanProd) return true;
+    const prodSettingsLocal = localStore.getDoc(`companies/${cleanSalon}/settings/production`);
+    const prodSettings = parseDocSafe(prodSettingsLocal?.data);
+    if (String(prodSettings?.productionId || "").trim() === cleanProd) return true;
+    return false;
+  };
+
+  const isCompletedB2BOrderItem = (item: any): boolean => {
+    if (!item || typeof item !== "object") return false;
+    if (item.isDeleted === true || item.b24Closed === true) return true;
+    const st = String(
+      item.partnerStatus || item.productionStatus || item.status || item.stage || item.data?.status || ""
+    ).trim();
+    if (
+      /^(completed|finished|done|closed|installed|shipped|cancelled|canceled|deleted|archived)$/i.test(st) ||
+      /(сдан|заверш|выполн|отгруж|смонтир|закрыт|архив|отмен|отказ|удален)/i.test(st)
+    ) {
+      return true;
+    }
+    const stageId = String(item.b24DealStageId || item.stageId || "").trim();
+    if (stageId && /(?::|^)(?:WON|LOSE)$/i.test(stageId)) return true;
+    return false;
+  };
+
+  const collectB2BOrderMatchKeys = (docId: string, item: any): string[] => {
+    const keys: string[] = [];
+    const pushKey = (val: any) => {
+      if (val === null || val === undefined) return;
+      const s = String(val).trim();
+      if (!s) return;
+      keys.push(s);
+      if (s.startsWith("b24_deal_")) keys.push(s.replace(/^b24_deal_/, ""));
+      else if (/^\d+$/.test(s)) keys.push(`b24_deal_${s}`);
+    };
+    pushKey(docId);
+    pushKey(item?.id);
+    pushKey(item?.setId);
+    pushKey(item?.data?.setId);
+    pushKey(item?.sourceSetId);
+    pushKey(item?.sourceProjectId);
+    pushKey(item?.bitrix24DealId);
+    pushKey(item?.b24DealId);
+    pushKey(item?.productionDealId);
+    pushKey(item?.salonDealId);
+    return keys;
+  };
+
+  app.post("/api/b2b/partners/unlink", async (req, res) => {
+    try {
+      const productionCompanyId = String(req.body?.productionCompanyId || "").trim();
+      const salonCompanyId = String(req.body?.salonCompanyId || "").trim();
+      const safeIdRegex = /^[a-zA-Z0-9_.:-]{1,128}$/;
+
+      if (
+        !safeIdRegex.test(productionCompanyId) ||
+        !safeIdRegex.test(salonCompanyId) ||
+        productionCompanyId === salonCompanyId
+      ) {
+        return res.status(400).json({ success: false, error: "Invalid productionCompanyId or salonCompanyId" });
+      }
+
+      const authHeader = String(req.headers.authorization || "");
+      if (authHeader.startsWith("Bearer ")) {
+        try {
+          jwt.verify(authHeader.slice(7).trim(), JWT_SECRET);
+        } catch {
+          return res.status(401).json({ success: false, error: "Invalid authorization token" });
+        }
+      }
+
+      const [salonDoc, prodDoc] = await Promise.all([
+        resolveB2BCompanyDoc(salonCompanyId),
+        resolveB2BCompanyDoc(productionCompanyId),
+      ]);
+      if (!salonDoc || !prodDoc) {
+        return res.status(404).json({ success: false, error: "Company not found" });
+      }
+
+      const salonProdSettingsPath = `companies/${salonCompanyId}/settings/production`;
+      const localProdSettings = localStore.getDoc(salonProdSettingsPath);
+      let salonProdSettings = parseDocSafe(localProdSettings?.data);
+      if (!salonProdSettings && isPostgresAvailable) {
+        try {
+          const dbPs = await dbQueryWithRetry(() =>
+            prisma.dbDocument.findUnique({ where: { path: salonProdSettingsPath } })
+          );
+          if (dbPs?.data) salonProdSettings = parseDocSafe(dbPs.data);
+        } catch (_) {}
+      }
+
+      const isCurrentlyLinked =
+        String(salonDoc?.manufacturerId || "").trim() === productionCompanyId ||
+        String(salonDoc?.contractConfig?.productionId || "").trim() === productionCompanyId ||
+        String(salonProdSettings?.productionId || "").trim() === productionCompanyId;
+
+      if (!isCurrentlyLinked) {
+        return res.status(400).json({ success: false, error: "Partner is not linked to this production" });
+      }
+
+      const nowIso = new Date().toISOString();
+      const updatedSalonDoc = {
+        ...salonDoc,
+        ...(String(salonDoc?.manufacturerId || "").trim() === productionCompanyId
+          ? { manufacturerId: null, manufacturerName: null }
+          : {}),
+        contractConfig:
+          salonDoc?.contractConfig && String(salonDoc.contractConfig.productionId || "").trim() === productionCompanyId
+            ? { ...salonDoc.contractConfig, productionId: null, productionName: null }
+            : salonDoc?.contractConfig,
+        updatedAt: nowIso,
+      };
+
+      const salonPath = `companies/${salonCompanyId}`;
+      const salonJson = JSON.stringify(updatedSalonDoc);
+      localStore.setDoc(salonPath, "companies", salonCompanyId, salonJson, true, !isPostgresAvailable);
+      if (isPostgresAvailable) {
+        await dbQueryWithRetry(() =>
+          prisma.dbDocument.upsert({
+            where: { path: salonPath },
+            create: { path: salonPath, collection: "companies", docId: salonCompanyId, data: salonJson },
+            update: { data: salonJson },
+          })
+        );
+      }
+
+      if (salonProdSettings && String(salonProdSettings.productionId || "").trim() === productionCompanyId) {
+        const nextPs = { ...salonProdSettings, productionId: null, updatedAt: nowIso };
+        const nextPsJson = JSON.stringify(nextPs);
+        localStore.setDoc(
+          salonProdSettingsPath,
+          `companies/${salonCompanyId}/settings`,
+          "production",
+          nextPsJson,
+          true,
+          !isPostgresAvailable
+        );
+        if (isPostgresAvailable) {
+          await dbQueryWithRetry(() =>
+            prisma.dbDocument.upsert({
+              where: { path: salonProdSettingsPath },
+              create: {
+                path: salonProdSettingsPath,
+                collection: `companies/${salonCompanyId}/settings`,
+                docId: "production",
+                data: nextPsJson,
+              },
+              update: { data: nextPsJson },
+            })
+          );
+        }
+      }
+
+      // Mark all B2B chat threads between these two companies as partnerUnlinked so they move into Archive cleanly
+      const threadMap = await loadAllB2BChatThreads(true);
+      for (const thread of threadMap.values()) {
+        const parts: string[] = Array.isArray(thread.participants) ? thread.participants.map(String) : [];
+        const hasProd =
+          parts.includes(productionCompanyId) ||
+          String(thread.productionCompanyId || "") === productionCompanyId ||
+          String(thread.salonCompanyId || "") === productionCompanyId;
+        const hasSalon =
+          parts.includes(salonCompanyId) ||
+          String(thread.salonCompanyId || "") === salonCompanyId ||
+          String(thread.productionCompanyId || "") === salonCompanyId;
+        if (hasProd && hasSalon) {
+          await saveB2BChatThread({
+            ...thread,
+            partnerUnlinked: true,
+            unlinkedAt: nowIso,
+            updatedAt: nowIso,
+          });
+        }
+      }
+
+      b2bCompanyMetaCache.delete(salonCompanyId);
+      b2bCompanyMetaCache.delete(productionCompanyId);
+      b2bPartnersResponseCache.delete(salonCompanyId);
+      b2bPartnersResponseCache.delete(productionCompanyId);
+      b2bAllCompaniesCache = null;
+
+      broadcastB2BChatEvent([productionCompanyId, salonCompanyId], "chat:threads-refresh", {
+        action: "partner_unlinked",
+        productionCompanyId,
+        salonCompanyId,
+      });
+
+      res.json({ success: true, salonCompanyId, productionCompanyId });
+    } catch (e: any) {
+      console.error("Error unlinking partner:", e);
+      res.status(500).json({ success: false, error: e.message || String(e) });
+    }
+  });
+
+  app.delete("/api/bitrix24/b2b-chat/partner-history", async (req, res) => {
+    try {
+      const companyId = String(req.query.companyId || req.body?.companyId || "").trim();
+      const partnerCompanyId = String(req.query.partnerCompanyId || req.body?.partnerCompanyId || "").trim();
+      const safeIdRegex = /^[a-zA-Z0-9_.:-]{1,128}$/;
+
+      if (!safeIdRegex.test(companyId) || !safeIdRegex.test(partnerCompanyId) || companyId === partnerCompanyId) {
+        return res.status(400).json({ success: false, error: "Valid companyId and partnerCompanyId are required" });
+      }
+
+      const authHeader = String(req.headers.authorization || "");
+      if (authHeader.startsWith("Bearer ")) {
+        try {
+          jwt.verify(authHeader.slice(7).trim(), JWT_SECRET);
+        } catch {
+          return res.status(401).json({ success: false, error: "Invalid authorization token" });
+        }
+      }
+
+      const [selfComp, partnerComp] = await Promise.all([
+        resolveB2BCompanyDoc(companyId),
+        resolveB2BCompanyDoc(partnerCompanyId),
+      ]);
+      if (!selfComp && !partnerComp) {
+        return res.status(404).json({ success: false, error: "Companies not found" });
+      }
+
+      const threadMap = await loadAllB2BChatThreads(true);
+      const deletedThreadIds: string[] = [];
+      const aliasVariants = new Set<string>();
+      const pair = [companyId, partnerCompanyId].sort();
+      const canonicalGeneralId = `general__${pair[0]}__${pair[1]}`;
+      aliasVariants.add(canonicalGeneralId);
+
+      for (const thread of threadMap.values()) {
+        const parts: string[] = Array.isArray(thread.participants) ? thread.participants.map(String) : [];
+        const hasSelf =
+          parts.includes(companyId) ||
+          String(thread.salonCompanyId || "") === companyId ||
+          String(thread.productionCompanyId || "") === companyId;
+        const hasPartner =
+          parts.includes(partnerCompanyId) ||
+          String(thread.salonCompanyId || "") === partnerCompanyId ||
+          String(thread.productionCompanyId || "") === partnerCompanyId;
+        const isPairGeneral = String(thread.id) === canonicalGeneralId || String(thread.orderId || "") === canonicalGeneralId;
+
+        if (!((hasSelf && hasPartner) || isPairGeneral)) continue;
+
+        const tid = String(thread.id);
+        deletedThreadIds.push(tid);
+        aliasVariants.add(tid);
+        if (thread.orderId) aliasVariants.add(String(thread.orderId));
+        if (Array.isArray(thread.aliases)) {
+          thread.aliases.forEach((a: string) => a && aliasVariants.add(String(a)));
+        }
+        if (Array.isArray(thread.dealIds)) {
+          thread.dealIds.forEach((d: string) => {
+            if (d) {
+              aliasVariants.add(String(d));
+              aliasVariants.add(`b24_deal_${d}`);
+            }
+          });
+        }
+      }
+
+      // Delete matching message collections in localStore & Postgres
+      const msgCollections = Array.from(aliasVariants).map((v) => `b2b_order_chats/${v}/messages`);
+      for (const coll of msgCollections) {
+        localStore.deleteCollection(coll);
+      }
+
+      // Delete matched thread docs in localStore & Postgres cache
+      const threadPathsToDelete: string[] = [];
+      for (const tid of deletedThreadIds) {
+        const p = `b2b_chat_threads/${tid}`;
+        threadPathsToDelete.push(p);
+        localStore.deleteDoc(p);
+        b2bThreadsMemoryCache.map.delete(tid);
+      }
+
+      if (isPostgresAvailable) {
+        if (msgCollections.length > 0) {
+          await dbQueryWithRetry(() =>
+            prisma.dbDocument.deleteMany({
+              where: { collection: { in: msgCollections } },
+            })
+          );
+        }
+        if (threadPathsToDelete.length > 0) {
+          await dbQueryWithRetry(() =>
+            prisma.dbDocument.deleteMany({
+              where: { path: { in: threadPathsToDelete } },
+            })
+          );
+        }
+      }
+
+      b2bPartnersResponseCache.delete(companyId);
+      b2bPartnersResponseCache.delete(partnerCompanyId);
+
+      broadcastB2BChatEvent([companyId, partnerCompanyId], "chat:partner-history-deleted", {
+        companyId,
+        partnerCompanyId,
+        deletedThreadIds,
+      });
+
+      res.json({
+        success: true,
+        companyId,
+        partnerCompanyId,
+        deletedThreadIds,
+      });
+    } catch (e: any) {
+      console.error("Error deleting partner chat history:", e);
+      res.status(500).json({ success: false, error: e.message || String(e) });
+    }
+  });
+
   app.get("/api/bitrix24/b2b-chat/partners", async (req, res) => {
     try {
       const companyId = String(req.query.companyId || "").trim();
@@ -15955,6 +16318,7 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
         selfComp?.isProduction === true;
 
       const partnerIds = new Set<string>();
+      const linkedPartnerIds = new Set<string>();
       const fallbackPartnerNames = new Map<string, string>();
       const addPartnerId = (rawId: any, fallbackName?: string) => {
         const clean = String(rawId || "").trim();
@@ -15969,21 +16333,32 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
       if (selfIsProduction) {
         for (const [cid, c] of companiesById.entries()) {
           if (cid === companyId || c.isBlocked) continue;
+          const prodSettingsLocal = localStore.getDoc(`companies/${cid}/settings/production`);
+          const prodSettings = parseDocSafe(prodSettingsLocal?.data);
           if (
             String(c.manufacturerId || "") === companyId ||
-            String(c.contractConfig?.productionId || "") === companyId
+            String(c.contractConfig?.productionId || "") === companyId ||
+            String(prodSettings?.productionId || "") === companyId
           ) {
             addPartnerId(cid, c.name);
+            linkedPartnerIds.add(cid);
           }
         }
       } else {
-        addPartnerId(selfComp?.manufacturerId, selfComp?.manufacturerName);
-        addPartnerId(selfComp?.contractConfig?.productionId);
+        if (selfComp?.manufacturerId) {
+          addPartnerId(selfComp.manufacturerId, selfComp?.manufacturerName);
+          linkedPartnerIds.add(String(selfComp.manufacturerId).trim());
+        }
+        if (selfComp?.contractConfig?.productionId) {
+          addPartnerId(selfComp.contractConfig.productionId);
+          linkedPartnerIds.add(String(selfComp.contractConfig.productionId).trim());
+        }
         // Also check settings/production for salon's selected productionId
         const prodSettingsLocal = localStore.getDoc(`companies/${companyId}/settings/production`);
         const prodSettings = parseDocSafe(prodSettingsLocal?.data);
         if (prodSettings?.productionId) {
           addPartnerId(prodSettings.productionId);
+          linkedPartnerIds.add(String(prodSettings.productionId).trim());
         }
       }
 
@@ -16123,6 +16498,7 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
         const oStats = orderStatsByPartner.get(pid);
         const pair = [companyId, pid].sort();
         const generalThreadId = `general__${pair[0]}__${pair[1]}`;
+        const isLinked = linkedPartnerIds.has(pid) || !companiesById.has(pid);
 
         return {
           id: pid,
@@ -16134,6 +16510,8 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
           unreadCount: tStats.unreadCount,
           lastMessageAt: tStats.lastMessageAt,
           generalThreadId,
+          isLinked,
+          isArchived: !isLinked,
           stats: {
             totalOrders: oStats?.totalOrders || 0,
             inWorkOrders: oStats?.inWorkOrders || 0,
@@ -16167,7 +16545,32 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
         return res.status(400).json({ success: false, error: "companyId is required" });
       }
 
-      const threadMap = await loadAllB2BChatThreads();
+      const [threadMap, companiesById] = await Promise.all([
+        loadAllB2BChatThreads(),
+        getCachedAllCompaniesMap(),
+      ]);
+
+      // Build completed vs active order key sets for automatic archival of closed order chats
+      const completedOrderKeys = new Set<string>();
+      const activeOrderKeys = new Set<string>();
+      const orderScanPrefix = `companies/${companyId}/`;
+      for (const [docPath, doc] of localStore.entries()) {
+        if (!docPath.startsWith(orderScanPrefix)) continue;
+        const parts = docPath.split("/");
+        if (parts.length !== 4) continue;
+        const colName = parts[2];
+        const docId = parts[3];
+        if (!["partner_sets", "partner_projects", "sets", "projects", "erp_orders"].includes(colName)) continue;
+        const item = parseDocSafe(doc.data);
+        if (!item || typeof item !== "object") continue;
+        const keys = collectB2BOrderMatchKeys(docId, item);
+        if (isCompletedB2BOrderItem(item)) {
+          keys.forEach((k) => completedOrderKeys.add(k));
+        } else {
+          keys.forEach((k) => activeOrderKeys.add(k));
+        }
+      }
+
       const memberThreads: any[] = [];
       const companyIdsToResolve = new Set<string>();
       let totalUnread = 0;
@@ -16183,46 +16586,93 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
 
         if (!isMember) continue;
 
+        const isGeneral = Boolean(thread.isGeneral || String(thread.orderId || "").startsWith("general__"));
+        const salonCid = String(thread.salonCompanyId || "").trim();
+        const prodCid = String(thread.productionCompanyId || "").trim();
+
+        const hasBothSides = Boolean(salonCid && prodCid && salonCid !== prodCid);
+        const bothCompaniesExist =
+          hasBothSides && companiesById.has(salonCid) && companiesById.has(prodCid);
+        const isPartnerLinked = bothCompaniesExist
+          ? areB2BCompaniesLinked(salonCid, prodCid, companiesById)
+          : !Boolean(thread.partnerUnlinked);
+
+        const threadAliases: string[] = Array.isArray(thread.aliases) ? thread.aliases.map(String) : [];
+        const threadDealIds: string[] = Array.isArray(thread.dealIds) ? thread.dealIds.map(String) : [];
+        const threadCandidateKeys = [
+          String(thread.id || ""),
+          String(thread.orderId || ""),
+          ...threadAliases,
+          ...threadDealIds,
+          ...threadDealIds.map((d) => `b24_deal_${d}`),
+        ].filter(Boolean);
+
+        const isCompletedOrder =
+          !isGeneral &&
+          threadCandidateKeys.some((k) => completedOrderKeys.has(k)) &&
+          !threadCandidateKeys.some((k) => activeOrderKeys.has(k));
+
+        let archiveReason: "completed_order" | "partner_unlinked" | "manual" | null = null;
+        if (!isPartnerLinked) {
+          archiveReason = "partner_unlinked";
+        } else if (isCompletedOrder) {
+          archiveReason = "completed_order";
+        } else if (thread.manualArchived === true) {
+          archiveReason = "manual";
+        }
+        const isArchived = archiveReason !== null;
+
         const unread = Number(thread.unreadByCompany?.[companyId] || 0);
-        totalUnread += unread;
+        if (!isArchived) {
+          totalUnread += unread;
+        }
 
         if (dealIdParam) {
-          const dealIds: string[] = Array.isArray(thread.dealIds) ? thread.dealIds.map(String) : [];
-          const aliases: string[] = Array.isArray(thread.aliases) ? thread.aliases.map(String) : [];
           const matchesDeal =
-            dealIds.includes(dealIdParam) ||
-            aliases.includes(dealIdParam) ||
-            aliases.includes(`b24_deal_${dealIdParam}`) ||
+            threadDealIds.includes(dealIdParam) ||
+            threadAliases.includes(dealIdParam) ||
+            threadAliases.includes(`b24_deal_${dealIdParam}`) ||
             String(thread.salonDealId || "") === dealIdParam ||
             String(thread.productionDealId || "") === dealIdParam ||
             String(thread.orderId || "") === dealIdParam ||
             String(thread.orderId || "") === `b24_deal_${dealIdParam}`;
-          if (matchesDeal) {
+          if (matchesDeal && !isArchived) {
             dealUnreadCount += unread;
           }
         }
 
-        if (thread.salonCompanyId) companyIdsToResolve.add(String(thread.salonCompanyId).trim());
-        if (thread.productionCompanyId) companyIdsToResolve.add(String(thread.productionCompanyId).trim());
-        memberThreads.push({ thread, unread });
+        if (salonCid) companyIdsToResolve.add(salonCid);
+        if (prodCid) companyIdsToResolve.add(prodCid);
+        memberThreads.push({
+          thread,
+          unread,
+          isGeneral,
+          isPartnerLinked,
+          isArchived,
+          archiveReason,
+        });
       }
 
       const metaMap = await batchResolveB2BCompanyVisualMeta(Array.from(companyIdsToResolve));
-      const companyThreads = memberThreads.map(({ thread, unread }) => {
-        const salonMeta = thread.salonCompanyId ? metaMap.get(String(thread.salonCompanyId).trim()) : null;
-        const prodMeta = thread.productionCompanyId ? metaMap.get(String(thread.productionCompanyId).trim()) : null;
-        const isGeneral = Boolean(thread.isGeneral || String(thread.orderId || "").startsWith("general__"));
+      const companyThreads = memberThreads.map(
+        ({ thread, unread, isGeneral, isPartnerLinked, isArchived, archiveReason }) => {
+          const salonMeta = thread.salonCompanyId ? metaMap.get(String(thread.salonCompanyId).trim()) : null;
+          const prodMeta = thread.productionCompanyId ? metaMap.get(String(thread.productionCompanyId).trim()) : null;
 
-        return {
-          ...thread,
-          isGeneral,
-          salonCompanyName: salonMeta?.name || thread.salonCompanyName,
-          productionCompanyName: prodMeta?.name || thread.productionCompanyName,
-          salonCompanyLogo: salonMeta?.logoUrl || thread.salonCompanyLogo || "",
-          productionCompanyLogo: prodMeta?.logoUrl || thread.productionCompanyLogo || "",
-          unreadCount: unread
-        };
-      });
+          return {
+            ...thread,
+            isGeneral,
+            isPartnerLinked,
+            isArchived,
+            archiveReason,
+            salonCompanyName: salonMeta?.name || thread.salonCompanyName,
+            productionCompanyName: prodMeta?.name || thread.productionCompanyName,
+            salonCompanyLogo: salonMeta?.logoUrl || thread.salonCompanyLogo || "",
+            productionCompanyLogo: prodMeta?.logoUrl || thread.productionCompanyLogo || "",
+            unreadCount: unread
+          };
+        }
+      );
 
       companyThreads.sort(
         (a, b) => new Date(b.lastMessageAt || 0).getTime() - new Date(a.lastMessageAt || 0).getTime()
@@ -16664,6 +17114,7 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
         text = "",
         attachments = [],
         replyTo = null,
+        forwardedFrom = null,
         targetCompanyId,
         targetCompanyName,
         targetDealId,
@@ -16682,9 +17133,27 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
               text: String(replyTo.text || "").slice(0, 140)
             }
           : null;
+      const safeForwardedFrom =
+        forwardedFrom && typeof forwardedFrom === "object" && forwardedFrom.messageId && forwardedFrom.orderId
+          ? {
+              messageId: String(forwardedFrom.messageId).slice(0, 128),
+              orderId: String(forwardedFrom.orderId).slice(0, 160),
+              orderName: String(
+                forwardedFrom.orderName || `Заказ #${String(forwardedFrom.orderId).slice(0, 8)}`
+              ).slice(0, 200),
+              threadId: forwardedFrom.threadId ? String(forwardedFrom.threadId).slice(0, 160) : undefined,
+              dealId: forwardedFrom.dealId ? String(forwardedFrom.dealId).slice(0, 64) : undefined,
+              senderUserName: String(forwardedFrom.senderUserName || "Сотрудник").slice(0, 120),
+              senderCompanyName: forwardedFrom.senderCompanyName
+                ? String(forwardedFrom.senderCompanyName).slice(0, 160)
+                : undefined,
+              text: String(forwardedFrom.text || "").slice(0, 600),
+              createdAt: forwardedFrom.createdAt ? String(forwardedFrom.createdAt).slice(0, 64) : undefined
+            }
+          : null;
 
-      if (!orderId || (!cleanText && safeAttachments.length === 0)) {
-        return res.status(400).json({ success: false, error: "orderId and text or attachments are required" });
+      if (!orderId || (!cleanText && safeAttachments.length === 0 && !safeForwardedFrom)) {
+        return res.status(400).json({ success: false, error: "orderId and text, attachments, or forwardedFrom are required" });
       }
 
       const cleanSenderCompanyId = String(senderCompanyId || "").trim();
@@ -16701,6 +17170,7 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
         text: cleanText,
         attachments: safeAttachments,
         replyTo: safeReplyTo,
+        forwardedFrom: safeForwardedFrom,
         createdAt: nowIso
       };
 
@@ -16901,7 +17371,13 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
         productionCompanyId ? resolveB2BCompanyVisualMeta(productionCompanyId) : Promise.resolve(null)
       ]);
 
-      const previewText = cleanText || (safeAttachments.length > 0 ? `📎 Вложение (${safeAttachments.length})` : "");
+      const previewText =
+        cleanText ||
+        (safeForwardedFrom
+          ? `↪ Переслано (${safeForwardedFrom.orderName}): ${safeForwardedFrom.text || "Вложение"}`
+          : safeAttachments.length > 0
+          ? `📎 Вложение (${safeAttachments.length})`
+          : "");
       const updatedThread = {
         id: canonicalThreadId,
         orderId: matchedThread?.orderId || s,
@@ -17794,6 +18270,7 @@ ${Array.isArray(beforeAfter) ? beforeAfter.map((b: any) => `${b.before} -> ${b.a
     jwtSecret: JWT_SECRET,
     superAdminEmails: SUPERADMIN_EMAILS_SET,
     resolveBitrixPortalTransport,
+    invalidateCache,
   });
 
   const distPath = process.env.ERP_DIST_DIR

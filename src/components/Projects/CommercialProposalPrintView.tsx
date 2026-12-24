@@ -1,5 +1,7 @@
 import React, { useRef, useState, useMemo, useEffect } from "react";
-import { Phone, User, MessageSquare, Send, CheckCircle2, Image as ImageIcon, Briefcase, FileText, Printer, Download, Paperclip, Loader2 } from "lucide-react";
+import { createPortal } from "react-dom";
+import QRCode from "qrcode";
+import { Phone, User, MessageSquare, Send, CheckCircle2, Image as ImageIcon, Briefcase, FileText, Printer, Download, Paperclip, Loader2, X } from "lucide-react";
 import { attachDocumentPdfToBitrix24Deal, isBitrix24ModeActive, resizeBitrix24WindowToContent } from "../../services/bitrix24";
 import { buildProjectsSummary } from "../../lib/projectSummary";
 import { Bitrix24Modal } from "./Bitrix24Modal";
@@ -21,26 +23,145 @@ const sanitizeCssColorForCanvas = (value: string, fallback = "rgb(17, 24, 39)"):
   return fallback;
 };
 
-const sanitizeClonedDocumentForHtml2Canvas = (clonedDoc: Document) => {
-  // Replace oklch/oklab/color-mix in inline style tags so html2canvas stylesheet parser never throws
+const replaceModernColorFns = (cssText: string): string => {
+  if (!cssText || !/(oklch|oklab|color-mix|lch\(|lab\()/i.test(cssText)) return cssText;
+  const fnRegex = /(oklch|oklab|color-mix|lch|lab)\(/gi;
+  let result = "";
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = fnRegex.exec(cssText)) !== null) {
+    const start = match.index;
+    const fnName = match[1].toLowerCase();
+    // Make sure lch/lab isn't part of an identifier like "my-lab("
+    if ((fnName === "lch" || fnName === "lab") && start > 0 && /[a-z0-9_-]/i.test(cssText[start - 1])) {
+      continue;
+    }
+    result += cssText.slice(lastIndex, start);
+    let i = match.index + match[0].length;
+    let depth = 1;
+    while (i < cssText.length && depth > 0) {
+      if (cssText[i] === "(") depth++;
+      else if (cssText[i] === ")") depth--;
+      i++;
+    }
+    const rawCall = cssText.slice(start, i);
+    const fallback = fnName === "color-mix" ? "#eef2ff" : "#312e81";
+    result += sanitizeCssColorForCanvas(rawCall, fallback);
+    lastIndex = i;
+    fnRegex.lastIndex = i;
+  }
+
+  result += cssText.slice(lastIndex);
+  return result;
+};
+
+const preloadExternalImagesAsDataUrls = async (rootEl: HTMLElement | null): Promise<Map<string, string>> => {
+  const map = new Map<string, string>();
+  if (!rootEl) return map;
+  const imgs = Array.from(rootEl.querySelectorAll("img"));
+  const urls = Array.from(
+    new Set(
+      imgs
+        .map((img) => img.getAttribute("src") || "")
+        .filter((src) => /^https?:\/\//i.test(src) && !src.startsWith(window.location.origin))
+    )
+  );
+  await Promise.all(
+    urls.map(async (url) => {
+      try {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        const resp = await fetch(url, { mode: "cors", cache: "no-store", signal: controller.signal });
+        clearTimeout(timer);
+        if (!resp.ok) return;
+        const blob = await resp.blob();
+        const dataUrl = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+          reader.onerror = () => reject(new Error("read error"));
+          reader.readAsDataURL(blob);
+        });
+        if (dataUrl) map.set(url, dataUrl);
+      } catch (_) {}
+    })
+  );
+  return map;
+};
+
+const withTimeout = <T,>(promise: Promise<T>, ms = 30000): Promise<T> =>
+  Promise.race([
+    promise,
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("Таймаут формирования PDF")), ms)
+    ),
+  ]);
+
+const sanitizeClonedDocumentForHtml2Canvas = (
+  clonedDoc: Document,
+  inlinedImages?: Map<string, string>
+) => {
+  // Inline and sanitize external <link rel="stylesheet"> rules (Tailwind v4 uses oklch/color-mix)
+  // so html2canvas stylesheet parser never fails on CSS Color 4 syntax
   try {
-    const styleEls = clonedDoc.querySelectorAll("style");
-    styleEls.forEach((styleEl) => {
-      const css = styleEl.textContent || "";
-      if (/(oklch|oklab|color-mix|lch\(|lab\()/i.test(css)) {
-        // Strip @media print hides and neutralize unsupported color functions inside rules
-        const sanitized = css.replace(/(oklch|oklab|lch|lab)\([^)]*\)/gi, (match) =>
-          sanitizeCssColorForCanvas(match, "#312e81")
-        ).replace(/color-mix\([^)]*\([^)]*\)[^)]*\)|color-mix\([^)]*\)/gi, "#eef2ff");
-        styleEl.textContent = sanitized;
+    const collectedCss: string[] = [];
+    Array.from(document.styleSheets || []).forEach((sheet) => {
+      try {
+        const href = sheet.href || "";
+        const ownerTag = (sheet.ownerNode as HTMLElement | null)?.tagName;
+        if (ownerTag === "LINK" || href) {
+          const rules = sheet.cssRules ? Array.from(sheet.cssRules).map((r) => r.cssText).join("\n") : "";
+          if (rules) collectedCss.push(replaceModernColorFns(rules));
+        }
+      } catch (_) {}
+    });
+
+    clonedDoc.querySelectorAll('link[rel="stylesheet"]').forEach((linkEl) => {
+      if (collectedCss.length > 0) {
+        linkEl.remove();
       }
     });
+
+    clonedDoc.querySelectorAll("style").forEach((styleEl) => {
+      const css = styleEl.textContent || "";
+      if (/(oklch|oklab|color-mix|lch\(|lab\()/i.test(css)) {
+        styleEl.textContent = replaceModernColorFns(css);
+      }
+    });
+
+    if (collectedCss.length > 0) {
+      const injected = clonedDoc.createElement("style");
+      injected.setAttribute("data-kp-sanitized", "true");
+      injected.textContent = collectedCss.join("\n");
+      clonedDoc.head.appendChild(injected);
+    }
   } catch (_) {}
 
   try {
     const win = clonedDoc.defaultView;
-    if (!win) return;
     const root = clonedDoc.getElementById("kp-capture-root") || clonedDoc.body;
+
+    // Replace pre-fetched external images with safe data URLs & drop broken/unreachable external imgs
+    root.querySelectorAll("img").forEach((node) => {
+      const img = node as HTMLImageElement;
+      const src = img.getAttribute("src") || "";
+      if (inlinedImages && inlinedImages.has(src)) {
+        img.src = inlinedImages.get(src)!;
+        img.removeAttribute("referrerpolicy");
+        return;
+      }
+      if (/^https?:\/\//i.test(src) && !src.startsWith(window.location.origin)) {
+        // Unfetchable cross-origin image would fail CORS or taint canvas
+        img.remove();
+        return;
+      }
+      if (src.startsWith("data:") || src.startsWith("blob:")) return;
+      if (!img.complete || img.naturalWidth === 0) {
+        img.remove();
+      }
+    });
+
+    if (!win) return;
     const allEls = [root, ...Array.from(root.querySelectorAll("*"))];
     allEls.forEach((node) => {
       const el = node as HTMLElement;
@@ -191,7 +312,7 @@ export const CommercialProposalPrintView = ({
     return m ? m[1] : "";
   }, [linkedDealIdOverride, projects, specificationConfig]);
 
-  const buildPdfOptions = () => ({
+  const buildPdfOptions = (inlinedImages?: Map<string, string>) => ({
     margin: 10,
     filename: `${pdfFileNameBase}.pdf`,
     image: { type: "jpeg" as const, quality: 0.96 },
@@ -200,8 +321,11 @@ export const CommercialProposalPrintView = ({
       useCORS: true,
       allowTaint: false,
       logging: false,
+      scrollX: 0,
+      scrollY: 0,
+      windowWidth: contentRef.current?.scrollWidth || 800,
       backgroundColor: "#ffffff",
-      onclone: (clonedDoc: Document) => sanitizeClonedDocumentForHtml2Canvas(clonedDoc),
+      onclone: (clonedDoc: Document) => sanitizeClonedDocumentForHtml2Canvas(clonedDoc, inlinedImages),
     },
     jsPDF: { unit: "mm", format: "a4", orientation: "portrait" as const },
   });
@@ -210,14 +334,19 @@ export const CommercialProposalPrintView = ({
     if (!contentRef.current) return;
     setIsGeneratingPdf(true);
     setPdfError(null);
-    setPdfStatus("Формирование PDF...");
+    setPdfStatus("Подготовка документа...");
     try {
       const html2pdfMod: any = await import("html2pdf.js");
       const html2pdf = html2pdfMod?.default || html2pdfMod;
       if (typeof html2pdf !== "function") {
         throw new Error("Библиотека PDF не инициализировалась");
       }
-      await html2pdf().set(buildPdfOptions()).from(contentRef.current).save();
+      const inlinedImages = await preloadExternalImagesAsDataUrls(contentRef.current);
+      setPdfStatus("Формирование PDF...");
+      await withTimeout(
+        html2pdf().set(buildPdfOptions(inlinedImages)).from(contentRef.current).save(),
+        30000
+      );
       setPdfStatus("Файл скачан!");
     } catch (err: any) {
       console.error("PDF download error:", err);
@@ -242,7 +371,11 @@ export const CommercialProposalPrintView = ({
       if (typeof html2pdf !== "function") {
         throw new Error("Библиотека PDF не инициализировалась");
       }
-      const pdfBase64 = await html2pdf().set(buildPdfOptions()).from(contentRef.current).outputPdf("datauristring");
+      const inlinedImages = await preloadExternalImagesAsDataUrls(contentRef.current);
+      const pdfBase64 = await withTimeout<string>(
+        html2pdf().set(buildPdfOptions(inlinedImages)).from(contentRef.current).outputPdf("datauristring"),
+        30000
+      );
 
       setPdfStatus("Отправка в Таймлайн Битрикс24...");
       const res = await attachDocumentPdfToBitrix24Deal({
@@ -299,6 +432,28 @@ export const CommercialProposalPrintView = ({
       }
     };
   }, [specificationConfig]);
+
+  const [telegramQrDataUrl, setTelegramQrDataUrl] = useState<string>("");
+  const [maxQrDataUrl, setMaxQrDataUrl] = useState<string>("");
+
+  useEffect(() => {
+    let active = true;
+    if (config.telegram && config.telegram !== "https://t.me/") {
+      QRCode.toDataURL(config.telegram, { width: 120, margin: 1 })
+        .then((url) => { if (active) setTelegramQrDataUrl(url); })
+        .catch(() => { if (active) setTelegramQrDataUrl(""); });
+    } else {
+      setTelegramQrDataUrl("");
+    }
+    if (config.maxLink && config.maxLink !== "https://max.com/") {
+      QRCode.toDataURL(config.maxLink, { width: 120, margin: 1 })
+        .then((url) => { if (active) setMaxQrDataUrl(url); })
+        .catch(() => { if (active) setMaxQrDataUrl(""); });
+    } else {
+      setMaxQrDataUrl("");
+    }
+    return () => { active = false; };
+  }, [config.telegram, config.maxLink]);
 
   // Resolve proper delivery and assembly amounts from project serviceData
   const finalDeliveryPrice = useMemo(() => {
@@ -648,12 +803,38 @@ export const CommercialProposalPrintView = ({
     };
   }, []);
 
-  return (
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !showLinkDealModal) {
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [onClose, showLinkDealModal]);
+
+  const modalContent = (
     <div
       id="kp-modal-container"
       data-b24-fullscreen="true"
-      className="fixed inset-0 bg-gray-900/40 backdrop-blur-sm z-[150] overflow-y-auto flex justify-center p-4 sm:p-6 font-sans print:bg-white print:p-0"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !showLinkDealModal) {
+          onClose();
+        }
+      }}
+      className="kp-print-portal fixed inset-0 bg-gray-900/45 backdrop-blur-sm z-[300] overflow-y-auto flex justify-center p-4 sm:p-6 font-sans print:bg-white print:p-0"
     >
+      {/* Always-accessible floating close button so user is never trapped on long scroll / Bitrix24 */}
+      <button
+        type="button"
+        onClick={onClose}
+        aria-label="Закрыть коммерческое предложение"
+        title="Закрыть (Esc)"
+        className="kp-no-print fixed top-4 right-4 z-[310] inline-flex items-center gap-1.5 px-3.5 py-2 rounded-full bg-white/95 hover:bg-rose-50 text-gray-700 hover:text-rose-700 border border-gray-200 shadow-lg text-xs font-bold transition-colors cursor-pointer print:hidden"
+      >
+        <X className="w-4 h-4" />
+        <span className="hidden sm:inline">Закрыть</span>
+      </button>
       
       {/* Dynamic styles injected specifically for cleaner browser printing */}
       <style dangerouslySetInnerHTML={{ __html: `
@@ -674,19 +855,19 @@ export const CommercialProposalPrintView = ({
             min-height: 0 !important;
           }
 
-          /* Hide all application shells and sidebars */
-          body > * {
-            visibility: hidden !important;
-            height: 0 !important;
-            overflow: hidden !important;
+          body > *:not(.kp-print-portal) {
+            display: none !important;
+          }
+
+          .kp-no-print {
+            display: none !important;
           }
 
           /* Only display our commercial proposal container */
           #kp-modal-container {
             visibility: visible !important;
-            position: absolute !important;
-            left: 0 !important;
-            top: 0 !important;
+            position: static !important;
+            inset: auto !important;
             width: 100% !important;
             height: auto !important;
             min-height: 0 !important;
@@ -697,7 +878,6 @@ export const CommercialProposalPrintView = ({
             margin: 0 !important;
             border: none !important;
             box-shadow: none !important;
-            inset: 0 !important;
           }
 
           #kp-modal-container * {
@@ -978,11 +1158,11 @@ export const CommercialProposalPrintView = ({
                   <span className="text-[9px] text-gray-400">Наведите камеру смартфона</span>
                 </div>
                 <div className="flex items-center gap-4">
-                  {config.telegram && config.telegram !== "https://t.me/" && (
+                  {config.telegram && config.telegram !== "https://t.me/" && telegramQrDataUrl && (
                     <div className="flex flex-col items-center">
                       <div className="p-1.5 bg-white rounded-lg border border-gray-100 shadow-sm">
                         <img 
-                          src={`https://api.qrserver.com/v1/create-qr-code/?size=100x100&margin=1&data=${encodeURIComponent(config.telegram)}`}
+                          src={telegramQrDataUrl}
                           alt="Telegram Чат"
                           className="w-11 h-11"
                         />
@@ -991,11 +1171,11 @@ export const CommercialProposalPrintView = ({
                     </div>
                   )}
 
-                  {config.maxLink && config.maxLink !== "https://max.com/" && (
+                  {config.maxLink && config.maxLink !== "https://max.com/" && maxQrDataUrl && (
                     <div className="flex flex-col items-center">
                       <div className="p-1.5 bg-white rounded-lg border border-gray-100 shadow-sm">
                         <img 
-                          src={`https://api.qrserver.com/v1/create-qr-code/?size=100x100&margin=1&data=${encodeURIComponent(config.maxLink)}`}
+                          src={maxQrDataUrl}
                           alt="Чат Max"
                           className="w-11 h-11"
                         />
@@ -1396,4 +1576,9 @@ export const CommercialProposalPrintView = ({
 
     </div>
   );
+
+  if (typeof document !== "undefined") {
+    return createPortal(modalContent, document.body);
+  }
+  return modalContent;
 };

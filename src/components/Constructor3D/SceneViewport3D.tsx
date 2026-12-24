@@ -1926,7 +1926,7 @@ const SceneViewport3DComponent: React.FC<SceneViewport3DProps> = ({
           grille.position.set(
             localCenterX * MM_TO_M,
             (obs.elevationY + obs.height - 220) * MM_TO_M,
-            (obs.depth + 4) * MM_TO_M
+            (obs.depth / 2 + 4) * MM_TO_M
           );
           obsGroup.add(shaft, grille);
         } else if (obs.type === 'partition_wall') {
@@ -3440,6 +3440,18 @@ const SceneViewport3DComponent: React.FC<SceneViewport3DProps> = ({
             );
             doorPivot.add(cup, arm);
           });
+        } else if (mod.fillingType === 'upper_open') {
+          // Open cubby shelf module (no doors); add center vertical divider for wide cubbies
+          if (modW >= 600) {
+            const innerH = Math.max(50, modH - 2 * t);
+            const divider = createBoxWithEdges(t, innerH, modD - t, carcassMat);
+            divider.position.set(
+              localCenterX * MM_TO_M,
+              centerY * MM_TO_M,
+              (carcassCenterZ + t / 2) * MM_TO_M
+            );
+            modGroup.add(divider);
+          }
         } else {
           // Standard 1 or 2 swing doors
           const doorsCount =

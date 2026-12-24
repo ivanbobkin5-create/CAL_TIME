@@ -85,12 +85,12 @@ export const ModuleSubscriptionModal: React.FC<ModuleSubscriptionModalProps> = (
 
   // Bank requisites state
   const [requisites, setRequisites] = useState({
-    payeeName: "ИП Бобкин Иван Александрович",
-    inn: "770000000000",
-    account: "40802810000000000000",
-    bankName: "ПАО СБЕРБАНК",
-    bic: "044525225",
-    corrAccount: "30101810400000000225"
+    payeeName: "ИП Бобкин Иван Николаевич",
+    inn: "510999506050",
+    account: "40802810120001208114",
+    bankName: 'ООО "Банк Точка"',
+    bic: "044525104",
+    corrAccount: "30101810745374525104"
   });
 
   useEffect(() => {

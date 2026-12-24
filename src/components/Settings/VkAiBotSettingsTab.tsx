@@ -32,11 +32,21 @@ import {
   FolderKanban,
   Clock,
   Sparkles,
+  Users,
+  ArrowUp,
+  ArrowDown,
+  FileText,
+  Layers,
+  Package,
+  HelpCircle,
 } from "lucide-react";
+import { getEffectiveAuthToken, setAuthTokenInMemory } from "../../lib/authMemory";
 
 interface VkAiBotSettingsTabProps {
   companyId?: string;
   companyData?: any;
+  authToken?: string | null;
+  userRole?: string | null;
   showAlert?: (title: string, message: string) => void;
 }
 
@@ -77,6 +87,27 @@ interface DialogSessionRow {
   lastUserMessageAt: string | null;
   lastBotMessageAt: string | null;
   updatedAt: string;
+  handoff?: {
+    status: "none" | "waiting" | "accepted";
+    queueIndex: number;
+    assignedUserId: string | null;
+    assignedUserName: string | null;
+    lastNotifiedAt: string | null;
+    acceptedAt: string | null;
+    acceptedByName: string | null;
+    reason: string | null;
+    preferredTime: string | null;
+  } | null;
+}
+
+interface HandoffManagerItem {
+  bitrixUserId: string;
+  name: string;
+}
+
+interface BitrixStageOption {
+  stageId: string;
+  name: string;
 }
 
 interface SandboxMessage {
@@ -90,11 +121,130 @@ interface SandboxMessage {
   };
 }
 
-function getAuthHeaders(): Record<string, string> {
-  const token =
-    localStorage.getItem("auth_token") ||
-    localStorage.getItem("token") ||
-    "";
+interface CatalogProductOption {
+  id: string;
+  name: string;
+  category?: string;
+  price: number;
+}
+
+interface FacadeTypeOption {
+  id: string;
+  name: string;
+  categories: Array<string | { id?: string; name?: string }>;
+  millings: Array<string | { id?: string; name?: string }>;
+}
+
+interface BotTierTemplateState {
+  ldspDecor?: string;
+  facadeType?: string;
+  facadeCategory?: string;
+  facadeMilling?: string;
+}
+
+interface BotCalcTemplateState {
+  basicLdspDecor?: string;
+  premiumLdspDecor?: string;
+  edgeThicknessCarcass?: string;
+  edgeThicknessFacade?: string;
+  defaultDrawerDepthMm?: number;
+  tiers?: {
+    basic?: BotTierTemplateState;
+    optimal?: BotTierTemplateState;
+    premium?: BotTierTemplateState;
+  };
+  hingeProductId?: string;
+  drawerSlideProductId?: string;
+  handleProductId?: string;
+  countertopProductId?: string;
+  dryerProductId?: string;
+  liftProductId?: string;
+  supportProductId?: string;
+  plinthProductId?: string;
+  plinthCornerProductId?: string;
+  askQuestionsBeforeCalc?: boolean;
+  qualifyingChecklist?: {
+    dishwasher?: boolean;
+    washer?: boolean;
+    fridgeType?: boolean;
+    microwave?: boolean;
+    countertopMaterial?: boolean;
+    sinkType?: boolean;
+    appliancesDimensions?: boolean;
+  };
+  customQuestionsNote?: string;
+  estimateDelayMinutes?: number;
+  delayAckMessage?: string;
+  sendPdfKp?: boolean;
+}
+
+interface CalcTemplateOptionsState {
+  ldspDecors: string[];
+  facadeTypes: FacadeTypeOption[];
+  catalogGroups: {
+    hinges: CatalogProductOption[];
+    drawerSlides: CatalogProductOption[];
+    handles: CatalogProductOption[];
+    countertops: CatalogProductOption[];
+    dryers: CatalogProductOption[];
+    supports: CatalogProductOption[];
+    plinths: CatalogProductOption[];
+    plinthCorners: CatalogProductOption[];
+    lifts: CatalogProductOption[];
+  };
+  specificationSummary?: {
+    contractSumIncludes?: {
+      materials?: boolean;
+      hardware?: boolean;
+      services?: boolean;
+      delivery?: boolean;
+      assembly?: boolean;
+    };
+    assemblyPercentage?: number;
+    minAssemblyPrice?: number;
+    deliveryBasePrice?: number;
+  };
+}
+
+const DEFAULT_CALC_TEMPLATE: BotCalcTemplateState = {
+  basicLdspDecor: "",
+  premiumLdspDecor: "",
+  edgeThicknessCarcass: "0.8",
+  edgeThicknessFacade: "2.0",
+  defaultDrawerDepthMm: 450,
+  tiers: {
+    basic: { ldspDecor: "", facadeType: "ЛДСП", facadeCategory: "", facadeMilling: "" },
+    optimal: { ldspDecor: "", facadeType: "Пленка", facadeCategory: "", facadeMilling: "" },
+    premium: { ldspDecor: "", facadeType: "Эмаль", facadeCategory: "", facadeMilling: "" },
+  },
+  hingeProductId: "",
+  drawerSlideProductId: "",
+  handleProductId: "",
+  countertopProductId: "",
+  dryerProductId: "",
+  liftProductId: "",
+  supportProductId: "",
+  plinthProductId: "",
+  plinthCornerProductId: "",
+  askQuestionsBeforeCalc: true,
+  qualifyingChecklist: {
+    dishwasher: true,
+    washer: true,
+    fridgeType: true,
+    microwave: true,
+    countertopMaterial: true,
+    sinkType: false,
+    appliancesDimensions: true,
+  },
+  customQuestionsNote: "",
+  estimateDelayMinutes: 0,
+  delayAckMessage:
+    "Спасибо за детали! Передал ваш проект на расчёт, подготовлю точную смету по нашим прайсам и скоро вернусь с ответом.",
+  sendPdfKp: false,
+};
+
+function getAuthHeaders(explicitToken?: string | null): Record<string, string> {
+  const token = getEffectiveAuthToken(explicitToken);
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
   };
@@ -112,9 +262,17 @@ function getCurrentMonthStr(): string {
 export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   companyId,
   companyData,
+  authToken,
+  userRole,
   showAlert,
 }) => {
   const effectiveCompanyId = companyId || companyData?.id || "";
+
+  useEffect(() => {
+    if (authToken) {
+      setAuthTokenInMemory(authToken);
+    }
+  }, [authToken]);
 
   const [loading, setLoading] = useState(true);
   const [configLoaded, setConfigLoaded] = useState(false);
@@ -152,6 +310,10 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   const [customPromptNote, setCustomPromptNote] = useState("");
   const [aiBalanceRub, setAiBalanceRub] = useState(0);
   const [totalTokensUsed, setTotalTokensUsed] = useState(0);
+  const [isCompanyAdmin, setIsCompanyAdmin] = useState(() => !userRole || userRole === "admin");
+  const [lowBalanceThresholdRub, setLowBalanceThresholdRub] = useState(30);
+  const [notifyChannel, setNotifyChannel] = useState<"app" | "email" | "both">("both");
+  const [hasToppedUp, setHasToppedUp] = useState(false);
 
   // Feedback banner
   const [statusBanner, setStatusBanner] = useState<{
@@ -171,6 +333,22 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   const [dialogs, setDialogs] = useState<DialogSessionRow[]>([]);
   const [dialogsLoading, setDialogsLoading] = useState(false);
   const [togglingPeerId, setTogglingPeerId] = useState<string | null>(null);
+  const [acceptingPeerId, setAcceptingPeerId] = useState<string | null>(null);
+  const [replyOpenPeerId, setReplyOpenPeerId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState("");
+  const [sendingReplyPeerId, setSendingReplyPeerId] = useState<string | null>(null);
+
+  // Manager Handoff Queue & Escalation state
+  const [handoffEnabled, setHandoffEnabled] = useState(false);
+  const [handoffQueue, setHandoffQueue] = useState<HandoffManagerItem[]>([]);
+  const [handoffTimeoutMinutes, setHandoffTimeoutMinutes] = useState(60);
+  const [handoffStageId, setHandoffStageId] = useState("");
+  const [handoffSaving, setHandoffSaving] = useState(false);
+  const [bitrixUsers, setBitrixUsers] = useState<HandoffManagerItem[]>([]);
+  const [bitrixStages, setBitrixStages] = useState<BitrixStageOption[]>([]);
+  const [loadingBitrixMeta, setLoadingBitrixMeta] = useState(false);
+  const [manualManagerId, setManualManagerId] = useState("");
+  const [manualManagerName, setManualManagerName] = useState("");
 
   // Sandbox Chat state (Task 12)
   const [sandboxMessages, setSandboxMessages] = useState<SandboxMessage[]>([]);
@@ -190,6 +368,26 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
     totalTokens: 0,
     totalCostRub: 0,
   });
+
+  // Calculation template, qualifying questions, delay & PDF KP state
+  const [calcTemplate, setCalcTemplate] = useState<BotCalcTemplateState>(DEFAULT_CALC_TEMPLATE);
+  const [calcOptions, setCalcOptions] = useState<CalcTemplateOptionsState>({
+    ldspDecors: [],
+    facadeTypes: [],
+    catalogGroups: {
+      hinges: [],
+      drawerSlides: [],
+      handles: [],
+      countertops: [],
+      dryers: [],
+      supports: [],
+      plinths: [],
+      plinthCorners: [],
+      lifts: [],
+    },
+  });
+  const [calcTemplateLoading, setCalcTemplateLoading] = useState(false);
+  const [calcTemplateSaving, setCalcTemplateSaving] = useState(false);
 
   const notify = (type: "success" | "error" | "info", title: string, text: string) => {
     setStatusBanner({ type, text });
@@ -240,6 +438,16 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
 
           if (!mountedRef.current) return;
           setIsSuperAdmin(Boolean(data.isSuperAdmin));
+          if (typeof data.isAdmin === "boolean") setIsCompanyAdmin(Boolean(data.isAdmin));
+          if (typeof data.lowBalanceThresholdRub === "number") {
+            setLowBalanceThresholdRub(data.lowBalanceThresholdRub);
+          }
+          if (data.notifyChannel === "app" || data.notifyChannel === "email" || data.notifyChannel === "both") {
+            setNotifyChannel(data.notifyChannel);
+          }
+          if (typeof data.hasToppedUp === "boolean") {
+            setHasToppedUp(data.hasToppedUp);
+          }
           if (data.webhookUrl) setWebhookUrl(data.webhookUrl);
           setBitrix24Connected(Boolean(data.bitrix24Connected));
           if (data.tariffs) setTariffs(data.tariffs);
@@ -338,12 +546,233 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
     [effectiveCompanyId],
   );
 
+  const loadHandoffConfig = useCallback(async () => {
+    try {
+      const qs = effectiveCompanyId ? `?companyId=${encodeURIComponent(effectiveCompanyId)}` : "";
+      const res = await fetch(`/api/vk-bot/handoff-config${qs}`, {
+        headers: getAuthHeaders(),
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.config) {
+        setHandoffEnabled(Boolean(data.config.enabled));
+        setHandoffQueue(Array.isArray(data.config.queue) ? data.config.queue : []);
+        setHandoffTimeoutMinutes(Number(data.config.timeoutMinutes) || 60);
+        setHandoffStageId(String(data.config.handoffStageId || ""));
+      }
+    } catch (_) {}
+  }, [effectiveCompanyId]);
+
+  const handleSaveHandoffConfig = async () => {
+    setHandoffSaving(true);
+    try {
+      const res = await fetch("/api/vk-bot/handoff-config", {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          companyId: effectiveCompanyId || undefined,
+          enabled: handoffEnabled,
+          queue: handoffQueue,
+          timeoutMinutes: Math.max(5, Number(handoffTimeoutMinutes) || 60),
+          handoffStageId,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify("error", "Ошибка сохранения", data.error || "Не удалось сохранить очередь передачи.");
+        return;
+      }
+      notify("success", "Сохранено", "Очередь передачи диалогов менеджеру обновлена.");
+    } catch (e: any) {
+      notify("error", "Ошибка сети", e?.message || "Не удалось сохранить настройки очереди.");
+    } finally {
+      setHandoffSaving(false);
+    }
+  };
+
+  const handleLoadBitrixMeta = async () => {
+    setLoadingBitrixMeta(true);
+    try {
+      const [uRes, sRes] = await Promise.all([
+        fetch("/api/vk-bot/bitrix-users", { headers: getAuthHeaders(), cache: "no-store" }),
+        fetch("/api/vk-bot/bitrix-stages", { headers: getAuthHeaders(), cache: "no-store" }),
+      ]);
+      const uData = await uRes.json().catch(() => ({}));
+      const sData = await sRes.json().catch(() => ({}));
+      if (uRes.ok && Array.isArray(uData.users)) {
+        setBitrixUsers(uData.users);
+      } else if (uData.error) {
+        notify("error", "Битрикс24", uData.error);
+      }
+      if (sRes.ok && Array.isArray(sData.stages)) {
+        setBitrixStages(sData.stages);
+      }
+    } catch (e: any) {
+      notify("error", "Битрикс24", e?.message || "Не удалось загрузить сотрудников из Битрикс24.");
+    } finally {
+      setLoadingBitrixMeta(false);
+    }
+  };
+
+  const handleAcceptHandoff = async (dialog: DialogSessionRow) => {
+    setAcceptingPeerId(dialog.vkPeerId);
+    try {
+      const res = await fetch(`/api/vk-bot/dialogs/${encodeURIComponent(dialog.vkPeerId)}/accept-handoff`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({}),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify("error", "Ошибка", data.error || "Не удалось принять диалог.");
+        return;
+      }
+      setDialogs((prev) =>
+        prev.map((d) =>
+          d.vkPeerId === dialog.vkPeerId
+            ? {
+                ...d,
+                isPaused: true,
+                pausedReason: `Диалог принят менеджером (${data.handoff?.acceptedByName || "вы"})`,
+                handoff: data.handoff,
+              }
+            : d,
+        ),
+      );
+      notify("success", "Диалог принят", "Эскалация по очереди остановлена.");
+    } catch (e: any) {
+      notify("error", "Ошибка сети", e?.message || "Не удалось принять диалог.");
+    } finally {
+      setAcceptingPeerId(null);
+    }
+  };
+
+  const handleSendDirectVkReply = async (peerId: string) => {
+    const cleanText = replyDraft.trim();
+    if (!cleanText) return;
+    setSendingReplyPeerId(peerId);
+    try {
+      const res = await fetch(`/api/vk-bot/dialogs/${encodeURIComponent(peerId)}/send-reply`, {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({ text: cleanText }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify("error", "Ошибка отправки", data.error || "Не удалось отправить ответ в ВК.");
+        return;
+      }
+      setReplyDraft("");
+      setReplyOpenPeerId(null);
+      loadDialogs();
+      notify("success", "Отправлено", "Сообщение отправлено покупателю во ВКонтакте.");
+    } catch (e: any) {
+      notify("error", "Ошибка сети", e?.message || "Не удалось отправить сообщение.");
+    } finally {
+      setSendingReplyPeerId(null);
+    }
+  };
+
+  const loadCalcTemplate = useCallback(async () => {
+    setCalcTemplateLoading(true);
+    try {
+      const qs = effectiveCompanyId ? `?companyId=${encodeURIComponent(effectiveCompanyId)}` : "";
+      const res = await fetch(`/api/vk-bot/calc-template${qs}`, {
+        headers: getAuthHeaders(),
+        cache: "no-store",
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        if (data.template && typeof data.template === "object") {
+          setCalcTemplate((prev) => ({
+            ...DEFAULT_CALC_TEMPLATE,
+            ...prev,
+            ...data.template,
+            tiers: {
+              basic: { ...DEFAULT_CALC_TEMPLATE.tiers?.basic, ...(data.template.tiers?.basic || {}) },
+              optimal: { ...DEFAULT_CALC_TEMPLATE.tiers?.optimal, ...(data.template.tiers?.optimal || {}) },
+              premium: { ...DEFAULT_CALC_TEMPLATE.tiers?.premium, ...(data.template.tiers?.premium || {}) },
+            },
+            qualifyingChecklist: {
+              ...DEFAULT_CALC_TEMPLATE.qualifyingChecklist,
+              ...(data.template.qualifyingChecklist || {}),
+            },
+          }));
+        }
+        if (data.options && typeof data.options === "object") {
+          setCalcOptions({
+            ldspDecors: Array.isArray(data.options.ldspDecors) ? data.options.ldspDecors : [],
+            facadeTypes: Array.isArray(data.options.facadeTypes) ? data.options.facadeTypes : [],
+            catalogGroups: {
+              hinges: Array.isArray(data.options.catalogGroups?.hinges) ? data.options.catalogGroups.hinges : [],
+              drawerSlides: Array.isArray(data.options.catalogGroups?.drawerSlides) ? data.options.catalogGroups.drawerSlides : [],
+              handles: Array.isArray(data.options.catalogGroups?.handles) ? data.options.catalogGroups.handles : [],
+              countertops: Array.isArray(data.options.catalogGroups?.countertops) ? data.options.catalogGroups.countertops : [],
+              dryers: Array.isArray(data.options.catalogGroups?.dryers) ? data.options.catalogGroups.dryers : [],
+              supports: Array.isArray(data.options.catalogGroups?.supports) ? data.options.catalogGroups.supports : [],
+              plinths: Array.isArray(data.options.catalogGroups?.plinths) ? data.options.catalogGroups.plinths : [],
+              plinthCorners: Array.isArray(data.options.catalogGroups?.plinthCorners) ? data.options.catalogGroups.plinthCorners : [],
+              lifts: Array.isArray(data.options.catalogGroups?.lifts) ? data.options.catalogGroups.lifts : [],
+            },
+            specificationSummary: data.options.specificationSummary,
+          });
+        }
+      }
+    } catch (_) {
+      // Keep default template on transient error
+    } finally {
+      if (mountedRef.current) setCalcTemplateLoading(false);
+    }
+  }, [effectiveCompanyId]);
+
+  const handleSaveCalcTemplate = async () => {
+    setCalcTemplateSaving(true);
+    try {
+      const res = await fetch("/api/vk-bot/calc-template", {
+        method: "POST",
+        headers: getAuthHeaders(),
+        body: JSON.stringify({
+          companyId: effectiveCompanyId || undefined,
+          template: calcTemplate,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        notify("error", "Ошибка сохранения", data.error || "Не удалось сохранить шаблон расчёта ИИ-бота.");
+        return;
+      }
+      if (data.template) {
+        setCalcTemplate((prev) => ({
+          ...DEFAULT_CALC_TEMPLATE,
+          ...prev,
+          ...data.template,
+          tiers: {
+            basic: { ...DEFAULT_CALC_TEMPLATE.tiers?.basic, ...(data.template.tiers?.basic || {}) },
+            optimal: { ...DEFAULT_CALC_TEMPLATE.tiers?.optimal, ...(data.template.tiers?.optimal || {}) },
+            premium: { ...DEFAULT_CALC_TEMPLATE.tiers?.premium, ...(data.template.tiers?.premium || {}) },
+          },
+          qualifyingChecklist: {
+            ...DEFAULT_CALC_TEMPLATE.qualifyingChecklist,
+            ...(data.template.qualifyingChecklist || {}),
+          },
+        }));
+      }
+      notify("success", "Сохранено", "Шаблон расчёта ИИ-бота, уточняющие вопросы, пауза и настройки PDF КП сохранены.");
+    } catch (e: any) {
+      notify("error", "Ошибка сети", e?.message || "Не удалось сохранить шаблон расчёта ИИ-бота.");
+    } finally {
+      setCalcTemplateSaving(false);
+    }
+  };
+
   useEffect(() => {
     setConfigLoaded(false);
     setLoadError(null);
     loadConfig();
     loadDialogs();
-  }, [loadConfig, loadDialogs]);
+    loadHandoffConfig();
+    loadCalcTemplate();
+  }, [loadConfig, loadDialogs, loadHandoffConfig, loadCalcTemplate]);
 
   useEffect(() => {
     loadUsage(selectedMonth);
@@ -390,12 +819,27 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
           followUpEnabled,
           leadMagnetText,
           customPromptNote,
+          ...(isCompanyAdmin && hasToppedUp
+            ? {
+                lowBalanceThresholdRub: Math.max(1, Math.min(50000, Math.round(Number(lowBalanceThresholdRub) || 30))),
+                notifyChannel,
+              }
+            : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         notify("error", "Ошибка сохранения", data.error || "Не удалось сохранить настройки.");
         return;
+      }
+      if (typeof data.lowBalanceThresholdRub === "number") {
+        setLowBalanceThresholdRub(data.lowBalanceThresholdRub);
+      }
+      if (data.notifyChannel === "app" || data.notifyChannel === "email" || data.notifyChannel === "both") {
+        setNotifyChannel(data.notifyChannel);
+      }
+      if (typeof data.hasToppedUp === "boolean") {
+        setHasToppedUp(data.hasToppedUp);
       }
       const cfg = data.config || {};
       setHasAccessToken(Boolean(cfg.hasAccessToken));
@@ -639,7 +1083,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
   const vkApiLink = cleanGroupId ? `https://vk.com/club${cleanGroupId}?act=api` : null;
 
   const balanceState: "zero" | "low" | "ok" =
-    aiBalanceRub <= 0 ? "zero" : aiBalanceRub < 50 ? "low" : "ok";
+    aiBalanceRub <= 0 ? "zero" : aiBalanceRub < lowBalanceThresholdRub ? "low" : "ok";
 
   const pausedCount = dialogs.filter((d) => d.isPaused).length;
 
@@ -729,8 +1173,8 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
         </div>
       </div>
 
-      {/* Task 12: Prominent Low / Zero Balance Alert Banner */}
-      {balanceState === "zero" && (
+      {/* Low / Zero Balance Alert Banner — strictly visible to company admins */}
+      {isCompanyAdmin && balanceState === "zero" && (
         <div className="p-4 rounded-2xl border border-red-300 bg-red-50 text-red-900 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
@@ -744,20 +1188,20 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
           <button
             type="button"
             onClick={openTopupFromAlert}
-            className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 transition-all shrink-0 self-start sm:self-center"
+            className="px-4 py-2 rounded-xl bg-red-600 text-white text-xs font-bold hover:bg-red-700 transition-all shrink-0 self-start sm:self-center whitespace-nowrap"
           >
             Пополнить баланс
           </button>
         </div>
       )}
 
-      {balanceState === "low" && (
+      {isCompanyAdmin && balanceState === "low" && (
         <div className="p-4 rounded-2xl border border-amber-300 bg-amber-50 text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
             <div className="text-xs sm:text-sm leading-relaxed">
               <strong className="font-extrabold block text-amber-900">
-                Низкий баланс ИИ-менеджера — осталось {aiBalanceRub.toFixed(2)} ₽ (меньше 50 ₽)
+                Низкий баланс ИИ-менеджера — осталось {aiBalanceRub.toFixed(2)} ₽ (меньше {lowBalanceThresholdRub} ₽)
               </strong>
               Рекомендуем пополнить баланс заранее, чтобы бот не остановился в разгар диалога с покупателем.
             </div>
@@ -765,7 +1209,7 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
           <button
             type="button"
             onClick={openTopupFromAlert}
-            className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 transition-all shrink-0 self-start sm:self-center"
+            className="px-4 py-2 rounded-xl bg-amber-600 text-white text-xs font-bold hover:bg-amber-700 transition-all shrink-0 self-start sm:self-center whitespace-nowrap"
           >
             Пополнить баланс
           </button>
@@ -817,15 +1261,18 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
                 Баланс ИИ-менеджера
               </span>
               <div className="flex items-baseline gap-3 flex-wrap">
-                <span className="text-3xl font-black text-gray-900">
+                <span className="text-3xl font-black text-gray-900 tabular-nums">
                   {aiBalanceRub.toLocaleString("ru-RU", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ₽
                 </span>
-                <span className="text-xs font-semibold text-gray-500">
+                <span className="text-xs font-semibold text-gray-500 tabular-nums">
                   Всего токенов: {totalTokensUsed.toLocaleString("ru-RU")}
                 </span>
               </div>
               <p className="text-[11px] text-gray-500 mt-0.5">
-                Тариф: {tariffs.inputRubPer1k} ₽ / 1K вх. токенов · {tariffs.outputRubPer1k} ₽ / 1K вых. токенов. Уведомление на email владельца при остатке &lt; 50 ₽ и 0 ₽.
+                Тариф: {tariffs.inputRubPer1k} ₽ / 1K вх. токенов · {tariffs.outputRubPer1k} ₽ / 1K вых. токенов. Стартовый бонус: 100 ₽.
+                {isCompanyAdmin && (
+                  <> Уведомления только для администраторов при остатке &lt; {lowBalanceThresholdRub} ₽ и 0 ₽.</>
+                )}
               </p>
             </div>
           </div>
@@ -933,6 +1380,40 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
                   {topupBusy ? "Отправка..." : "Отправить заявку на пополнение"}
                 </button>
               )}
+            </div>
+          </div>
+        )}
+
+        {/* Admin-only customizable threshold & notification channel unlocked after balance top-up */}
+        {isCompanyAdmin && hasToppedUp && (
+          <div className="pt-4 border-t border-gray-200 grid grid-cols-1 md:grid-cols-2 gap-4">
+            <div>
+              <label className="block text-xs font-bold text-gray-700 mb-1.5">
+                Порог уведомления о низком балансе (₽, только для администраторов)
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={50000}
+                step={5}
+                value={lowBalanceThresholdRub}
+                onChange={(e) => setLowBalanceThresholdRub(Math.max(1, Number(e.target.value) || 30))}
+                className="w-full px-3.5 py-2 rounded-xl border border-gray-300 bg-white text-sm font-semibold tabular-nums focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-gray-700 mb-1.5">
+                Куда отправлять уведомления о балансе
+              </label>
+              <select
+                value={notifyChannel}
+                onChange={(e) => setNotifyChannel(e.target.value as "app" | "email" | "both")}
+                className="w-full px-3.5 py-2 rounded-xl border border-gray-300 bg-white text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-blue-500"
+              >
+                <option value="both">В приложении и на email администратора</option>
+                <option value="app">Только в приложении (колокольчик)</option>
+                <option value="email">Только на email администратора</option>
+              </select>
             </div>
           </div>
         )}
@@ -1294,8 +1775,8 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
               onChange={(e) => setDefaultPriceProfile(e.target.value)}
               className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-blue-500"
             >
-              {availableProfiles.map((p) => (
-                <option key={p.id} value={p.id}>
+              {availableProfiles.map((p, idx) => (
+                <option key={`${p.id || p.name || "profile"}__${idx}`} value={p.id}>
                   {p.name}
                 </option>
               ))}
@@ -1417,6 +1898,560 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
           >
             <Save className="w-4 h-4" />
             {saving ? "Сохранение..." : "Сохранить настройки ИИ-бота"}
+          </button>
+        </div>
+      </section>
+
+      {/* 4.5. AI Calculation Template Defaults (LDSP, Facades, Edge, Drawer Depth, Catalog Hardware) */}
+      <section className="rounded-2xl border border-gray-200 bg-white p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-emerald-50 text-emerald-600 flex items-center justify-center shrink-0">
+              <Layers className="w-5 h-5" />
+            </div>
+            <div>
+              <h4 className="text-base font-bold text-gray-900">
+                Шаблон расчёта ИИ-бота по умолчанию (ЛДСП, фасады, кромка, фурнитура)
+              </h4>
+              <p className="text-xs text-gray-500">
+                Задайте базовые и премиальные материалы, толщину кромки, глубину ящиков и конкретные товары из каталога — ИИ-бот будет использовать их вместо догадок и считать точное количество.
+              </p>
+            </div>
+          </div>
+          {calcTemplateLoading && (
+            <span className="text-xs font-semibold text-gray-400 shrink-0">Загрузка справочников...</span>
+          )}
+        </div>
+
+        {/* Read-only Specification ContractSumIncludes Banner */}
+        {calcOptions.specificationSummary?.contractSumIncludes && (
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <span className="font-bold text-slate-900 block">
+                Состав суммы договора (из «Настройки компании → Спецификация»)
+              </span>
+              <span>
+                Сборка:{" "}
+                <strong className={calcOptions.specificationSummary.contractSumIncludes.assembly !== false ? "text-emerald-700" : "text-amber-700"}>
+                  {calcOptions.specificationSummary.contractSumIncludes.assembly !== false ? "включена в итог" : "отдельно (не входит в итог)"}
+                </strong>
+                {" · "}
+                Доставка:{" "}
+                <strong className={calcOptions.specificationSummary.contractSumIncludes.delivery !== false ? "text-emerald-700" : "text-amber-700"}>
+                  {calcOptions.specificationSummary.contractSumIncludes.delivery !== false ? "включена в итог" : "отдельно (не входит в итог)"}
+                </strong>
+              </span>
+            </div>
+            <span className="text-[11px] text-slate-500 shrink-0">
+              Бот учитывает это правило автоматически
+            </span>
+          </div>
+        )}
+
+        {/* Basic / Premium LDSP, Edges, Drawer Depth */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-xs font-bold text-gray-700 mb-1.5">
+              ЛДСП базовый по умолчанию (для «Базового» варианта)
+            </label>
+            <select
+              value={calcTemplate.basicLdspDecor || ""}
+              onChange={(e) => setCalcTemplate((prev) => ({ ...prev, basicLdspDecor: e.target.value }))}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            >
+              <option value="">Автоподбор из прайса компании</option>
+              {calcOptions.ldspDecors.map((decor, idx) => (
+                <option key={`basic_${decor}_${idx}`} value={decor}>
+                  {decor}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-gray-700 mb-1.5">
+              ЛДСП более дорогой / Премиум (для «Оптима» и «Премиум»)
+            </label>
+            <select
+              value={calcTemplate.premiumLdspDecor || ""}
+              onChange={(e) => setCalcTemplate((prev) => ({ ...prev, premiumLdspDecor: e.target.value }))}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            >
+              <option value="">Автоподбор (например, Egger)</option>
+              {calcOptions.ldspDecors.map((decor, idx) => (
+                <option key={`prem_${decor}_${idx}`} value={decor}>
+                  {decor}
+                </option>
+              ))}
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs font-bold text-gray-700 mb-1.5">
+              Кромка на корпус
+            </label>
+            <select
+              value={calcTemplate.edgeThicknessCarcass || "0.8"}
+              onChange={(e) => setCalcTemplate((prev) => ({ ...prev, edgeThicknessCarcass: e.target.value }))}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            >
+              <option value="0.4">0.4 мм</option>
+              <option value="0.8">0.8 мм</option>
+              <option value="1.0">1.0 мм</option>
+              <option value="2.0">2.0 мм</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-gray-700 mb-1.5">
+              Кромка на фасады (ЛДСП)
+            </label>
+            <select
+              value={calcTemplate.edgeThicknessFacade || "2.0"}
+              onChange={(e) => setCalcTemplate((prev) => ({ ...prev, edgeThicknessFacade: e.target.value }))}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            >
+              <option value="0.4">0.4 мм</option>
+              <option value="0.8">0.8 мм</option>
+              <option value="1.0">1.0 мм</option>
+              <option value="2.0">2.0 мм</option>
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-xs font-bold text-gray-700 mb-1.5">
+              Глубина ящиков по стандарту
+            </label>
+            <select
+              value={Number(calcTemplate.defaultDrawerDepthMm) || 450}
+              onChange={(e) => setCalcTemplate((prev) => ({ ...prev, defaultDrawerDepthMm: Number(e.target.value) || 450 }))}
+              className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 bg-white text-sm font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
+            >
+              <option value={300}>300 мм</option>
+              <option value={350}>350 мм</option>
+              <option value={400}>400 мм</option>
+              <option value={450}>450 мм</option>
+              <option value={500}>500 мм</option>
+              <option value={550}>550 мм</option>
+            </select>
+          </div>
+        </div>
+
+        {/* 3 Tiers Configuration */}
+        <div className="space-y-2.5">
+          <span className="text-xs font-bold text-gray-700 block">
+            Материалы и фасады для 3 комплектаций
+          </span>
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+            {(
+              [
+                { key: "basic", label: "Базовый", defaultFacade: "ЛДСП" },
+                { key: "optimal", label: "Оптима", defaultFacade: "Пленка" },
+                { key: "premium", label: "Премиум", defaultFacade: "Эмаль" },
+              ] as const
+            ).map((tierMeta) => {
+              const tCfg = calcTemplate.tiers?.[tierMeta.key] || {};
+              const selectedFacadeType = tCfg.facadeType || tierMeta.defaultFacade;
+              const matchedFacadeObj = calcOptions.facadeTypes.find((ft) => {
+                const selLow = selectedFacadeType.toLowerCase();
+                const ftIdLow = String(ft.id || "").toLowerCase();
+                const ftNameLow = String(ft.name || "").toLowerCase();
+                if (ftIdLow === selLow || ftNameLow === selLow) return true;
+                if (selLow === "пленка" && (ftIdLow === "film" || ftNameLow.includes("пленк"))) return true;
+                if (selLow === "эмаль" && (ftIdLow === "enamel" || ftNameLow.includes("эмал"))) return true;
+                if (selLow === "лдсп" && (ftIdLow === "ldsp" || ftNameLow.includes("лдсп"))) return true;
+                return false;
+              });
+              const builtinFacadeNames = ["ЛДСП", "Пленка", "Эмаль"];
+              const seenFacadeLower = new Set(builtinFacadeNames.map((b) => b.toLowerCase()));
+              const extraFacadeNames: string[] = [];
+              for (const ft of calcOptions.facadeTypes) {
+                const n = String(ft?.name || "").trim();
+                const nl = n.toLowerCase();
+                if (n && !seenFacadeLower.has(nl)) {
+                  seenFacadeLower.add(nl);
+                  extraFacadeNames.push(n);
+                }
+              }
+              const facadeTypeChoices = [...builtinFacadeNames, ...extraFacadeNames];
+
+              const resolveSubOption = (
+                entry: string | { id?: string; name?: string },
+                idx: number,
+              ) => {
+                if (typeof entry === "string") {
+                  return { value: entry, label: entry, key: `${entry || "opt"}__${idx}` };
+                }
+                const value = String(entry?.id || entry?.name || idx);
+                const label = String(entry?.name || entry?.id || `Вариант ${idx + 1}`);
+                return { value, label, key: `${value}__${idx}` };
+              };
+
+              const updateTier = (patch: Partial<BotTierTemplateState>) => {
+                setCalcTemplate((prev) => ({
+                  ...prev,
+                  tiers: {
+                    ...prev.tiers,
+                    [tierMeta.key]: {
+                      ...(prev.tiers?.[tierMeta.key] || {}),
+                      ...patch,
+                    },
+                  },
+                }));
+              };
+
+              return (
+                <div
+                  key={tierMeta.key}
+                  className="p-4 rounded-xl border border-gray-200 bg-gray-50/70 space-y-3"
+                >
+                  <div className="text-sm font-extrabold text-gray-900 border-b border-gray-200 pb-2">
+                    Комплектация «{tierMeta.label}»
+                  </div>
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-gray-600 mb-1">
+                      Тип фасада
+                    </label>
+                    <select
+                      value={selectedFacadeType}
+                      onChange={(e) =>
+                        updateTier({
+                          facadeType: e.target.value,
+                          facadeCategory: "",
+                          facadeMilling: "",
+                        })
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-gray-300 bg-white text-xs font-semibold focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    >
+                      {facadeTypeChoices.map((ftName, idx) => (
+                        <option key={`${ftName}__${idx}`} value={ftName}>
+                          {ftName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {matchedFacadeObj && Array.isArray(matchedFacadeObj.categories) && matchedFacadeObj.categories.length > 0 && (
+                    <div>
+                      <label className="block text-[11px] font-bold text-gray-600 mb-1">
+                        Категория фасада
+                      </label>
+                      <select
+                        value={tCfg.facadeCategory || ""}
+                        onChange={(e) => updateTier({ facadeCategory: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg border border-gray-300 bg-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      >
+                        <option value="">По умолчанию / первая в прайсе</option>
+                        {matchedFacadeObj.categories.map((cat, idx) => {
+                          const opt = resolveSubOption(cat, idx);
+                          return (
+                            <option key={opt.key} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  )}
+
+                  {matchedFacadeObj && Array.isArray(matchedFacadeObj.millings) && matchedFacadeObj.millings.length > 0 && (
+                    <div>
+                      <label className="block text-[11px] font-bold text-gray-600 mb-1">
+                        Фрезеровка фасада
+                      </label>
+                      <select
+                        value={tCfg.facadeMilling || ""}
+                        onChange={(e) => updateTier({ facadeMilling: e.target.value })}
+                        className="w-full px-3 py-2 rounded-lg border border-gray-300 bg-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                      >
+                        <option value="">По умолчанию (гладкий / стандарт)</option>
+                        {matchedFacadeObj.millings.map((mil, idx) => {
+                          const opt = resolveSubOption(mil, idx);
+                          return (
+                            <option key={opt.key} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </div>
+                  )}
+
+                  <div>
+                    <label className="block text-[11px] font-bold text-gray-600 mb-1">
+                      ЛДСП для этого варианта (опционально)
+                    </label>
+                    <select
+                      value={tCfg.ldspDecor || ""}
+                      onChange={(e) => updateTier({ ldspDecor: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-gray-300 bg-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                    >
+                      <option value="">
+                        {tierMeta.key === "basic"
+                          ? "Как в «Базовом ЛДСП»"
+                          : "Как в «Более дорогом ЛДСП»"}
+                      </option>
+                      {calcOptions.ldspDecors.map((decor, idx) => (
+                        <option key={`${tierMeta.key}_${decor}_${idx}`} value={decor}>
+                          {decor}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+
+        {/* Specific Catalog Hardware & Countertop Selectors */}
+        <div className="space-y-3 pt-2 border-t border-gray-100">
+          <div className="flex items-center gap-2">
+            <Package className="w-4 h-4 text-emerald-600 shrink-0" />
+            <span className="text-xs font-bold text-gray-700">
+              Позиции каталога по умолчанию (бот посчитает только их количество по проекту)
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {(
+              [
+                { field: "hingeProductId", label: "Петли", list: calcOptions.catalogGroups.hinges },
+                { field: "drawerSlideProductId", label: "Направляющие / ящики", list: calcOptions.catalogGroups.drawerSlides },
+                { field: "handleProductId", label: "Ручки / профиль", list: calcOptions.catalogGroups.handles },
+                { field: "countertopProductId", label: "Столешница", list: calcOptions.catalogGroups.countertops },
+                { field: "dryerProductId", label: "Посудосушитель", list: calcOptions.catalogGroups.dryers },
+                { field: "supportProductId", label: "Опоры / ножки", list: calcOptions.catalogGroups.supports },
+                { field: "plinthProductId", label: "Цоколь", list: calcOptions.catalogGroups.plinths },
+                { field: "plinthCornerProductId", label: "Углы / соединители цоколя", list: calcOptions.catalogGroups.plinthCorners },
+                { field: "liftProductId", label: "Подъёмные механизмы", list: calcOptions.catalogGroups.lifts },
+              ] as const
+            ).map((item) => (
+              <div key={item.field}>
+                <label className="block text-[11px] font-bold text-gray-700 mb-1">
+                  {item.label}
+                </label>
+                <select
+                  value={(calcTemplate[item.field] as string) || ""}
+                  onChange={(e) =>
+                    setCalcTemplate((prev) => ({
+                      ...prev,
+                      [item.field]: e.target.value,
+                    }))
+                  }
+                  className="w-full px-3 py-2 rounded-xl border border-gray-300 bg-white text-xs font-medium focus:outline-none focus:ring-2 focus:ring-emerald-500"
+                >
+                  <option value="">Автоподбор по сегменту ({item.list.length})</option>
+                  {item.list.map((opt, idx) => (
+                    <option key={`${item.field}_${opt.id || opt.name || "opt"}_${idx}`} value={opt.id}>
+                      {opt.name} — {Number(opt.price || 0).toLocaleString("ru-RU")} ₽
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        <div className="pt-2 flex justify-end">
+          <button
+            type="button"
+            disabled={calcTemplateSaving}
+            onClick={handleSaveCalcTemplate}
+            className="px-6 py-2.5 rounded-xl bg-emerald-600 text-white text-xs sm:text-sm font-bold hover:bg-emerald-700 shadow-sm transition-all flex items-center gap-2 disabled:opacity-50"
+          >
+            <Save className="w-4 h-4" />
+            {calcTemplateSaving ? "Сохранение..." : "Сохранить шаблон расчёта"}
+          </button>
+        </div>
+      </section>
+
+      {/* 4.6. Pre-Calc Qualifying Questions, Response Delay & PDF Commercial Proposal */}
+      <section className="rounded-2xl border border-gray-200 bg-white p-6 space-y-5">
+        <div className="flex items-center gap-3 border-b border-gray-100 pb-4">
+          <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+            <HelpCircle className="w-5 h-5" />
+          </div>
+          <div>
+            <h4 className="text-base font-bold text-gray-900">
+              Вопросы до расчёта, пауза перед ответом и отправка PDF КП
+            </h4>
+            <p className="text-xs text-gray-500">
+              Настройте, что бот должен уточнить у покупателя до сметы, сколько минут выдержать перед ответом и прикреплять ли красивый PDF-файл коммерческого предложения в ВК.
+            </p>
+          </div>
+        </div>
+
+        {/* Toggle: Ask questions before calculation */}
+        <div className="p-4 rounded-xl bg-gray-50 border border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <span className="text-sm font-bold text-gray-800 block">
+              Задавать уточняющие вопросы до расчёта стоимости
+            </span>
+            <p className="text-xs text-gray-500">
+              Бот сначала уточнит встраиваемую технику, выступы/шахты и пожелания по материалам, и только потом выполнит расчёт.
+            </p>
+          </div>
+          <label className="relative inline-flex items-center cursor-pointer shrink-0">
+            <input
+              type="checkbox"
+              checked={Boolean(calcTemplate.askQuestionsBeforeCalc)}
+              onChange={(e) =>
+                setCalcTemplate((prev) => ({
+                  ...prev,
+                  askQuestionsBeforeCalc: e.target.checked,
+                }))
+              }
+              className="sr-only peer"
+            />
+            <div className="w-11 h-6 bg-gray-300 rounded-full peer peer-checked:bg-amber-600 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full" />
+          </label>
+        </div>
+
+        {calcTemplate.askQuestionsBeforeCalc && (
+          <div className="space-y-3 p-4 rounded-xl border border-amber-100 bg-amber-50/30">
+            <span className="text-xs font-bold text-gray-700 block">
+              Чек-лист вопросов перед расчётом
+            </span>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+              {(
+                [
+                  { key: "dishwasher", label: "Посудомоечная машина (будет ли / ширина)" },
+                  { key: "washer", label: "Стиральная машина под столешницу" },
+                  { key: "fridgeType", label: "Холодильник (встроенный / отдельностоящий)" },
+                  { key: "microwave", label: "Встроенная СВЧ и духовой шкаф" },
+                  { key: "countertopMaterial", label: "Пожелания по материалу столешницы" },
+                  { key: "sinkType", label: "Тип мойки (накладная / подстольная)" },
+                  { key: "appliancesDimensions", label: "Габариты ниши, вентшахт и выступов стен" },
+                ] as const
+              ).map((chk) => (
+                <label
+                  key={chk.key}
+                  className="flex items-start gap-2.5 p-2.5 rounded-lg bg-white border border-gray-200 cursor-pointer text-xs text-gray-700 font-medium hover:border-amber-300"
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(calcTemplate.qualifyingChecklist?.[chk.key])}
+                    onChange={(e) =>
+                      setCalcTemplate((prev) => ({
+                        ...prev,
+                        qualifyingChecklist: {
+                          ...(prev.qualifyingChecklist || {}),
+                          [chk.key]: e.target.checked,
+                        },
+                      }))
+                    }
+                    className="mt-0.5 rounded border-gray-300 text-amber-600 focus:ring-amber-500"
+                  />
+                  <span>{chk.label}</span>
+                </label>
+              ))}
+            </div>
+
+            <div>
+              <label className="block text-xs font-bold text-gray-700 mb-1.5">
+                Дополнительные вопросы или правила опроса (необязательно)
+              </label>
+              <textarea
+                rows={2}
+                value={calcTemplate.customQuestionsNote || ""}
+                onChange={(e) =>
+                  setCalcTemplate((prev) => ({
+                    ...prev,
+                    customQuestionsNote: e.target.value,
+                  }))
+                }
+                placeholder="Например: Всегда уточняйте высоту потолков и нужно ли дотягивать антресоли до потолка, а также есть ли газовый котел."
+                className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 bg-white text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+              />
+            </div>
+          </div>
+        )}
+
+        {/* Delay & Ack */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div>
+            <label className="block text-xs font-bold text-gray-700 mb-1.5">
+              Пауза перед отправкой расчёта в ВК (минут)
+            </label>
+            <input
+              type="number"
+              min={0}
+              max={60}
+              value={Number(calcTemplate.estimateDelayMinutes || 0)}
+              onChange={(e) =>
+                setCalcTemplate((prev) => ({
+                  ...prev,
+                  estimateDelayMinutes: Math.max(0, Math.min(60, Number(e.target.value) || 0)),
+                }))
+              }
+              className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm font-semibold focus:outline-none focus:ring-2 focus:ring-amber-500"
+            />
+            <p className="text-[11px] text-gray-400 mt-1">
+              0 — отправить расчёт сразу. Если &gt; 0 — бот сразу поблагодарит за данные и отправит смету через указанное время.
+            </p>
+          </div>
+
+          <div className="md:col-span-2">
+            <label className="block text-xs font-bold text-gray-700 mb-1.5">
+              Сообщение-подтверждение на время паузы
+            </label>
+            <textarea
+              rows={2}
+              value={calcTemplate.delayAckMessage || ""}
+              onChange={(e) =>
+                setCalcTemplate((prev) => ({
+                  ...prev,
+                  delayAckMessage: e.target.value,
+                }))
+              }
+              placeholder="Спасибо за детали! Передал ваш проект на расчёт, подготовлю точную смету по нашим прайсам и скоро вернусь с ответом."
+              className="w-full px-3.5 py-2.5 rounded-xl border border-gray-300 text-sm focus:outline-none focus:ring-2 focus:ring-amber-500"
+            />
+          </div>
+        </div>
+
+        {/* Toggle: Send PDF KP */}
+        <div className="p-4 rounded-xl bg-gray-50 border border-gray-200 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <FileText className="w-4 h-4 text-blue-600 shrink-0" />
+              <span className="text-sm font-bold text-gray-800">
+                Отправлять PDF Коммерческое предложение (КП) во ВКонтакте
+              </span>
+            </div>
+            <p className="text-xs text-gray-500">
+              После расчёта бот сформирует PDF-файл с логотипом/контактами компании, ценами в 3 комплектациях и списком фурнитуры и прикрепит его к сообщению в ВК.
+            </p>
+          </div>
+          <label className="relative inline-flex items-center cursor-pointer shrink-0">
+            <input
+              type="checkbox"
+              checked={Boolean(calcTemplate.sendPdfKp)}
+              onChange={(e) =>
+                setCalcTemplate((prev) => ({
+                  ...prev,
+                  sendPdfKp: e.target.checked,
+                }))
+              }
+              className="sr-only peer"
+            />
+            <div className="w-11 h-6 bg-gray-300 rounded-full peer peer-checked:bg-blue-600 after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:after:translate-x-full" />
+          </label>
+        </div>
+
+        <div className="pt-2 flex justify-end">
+          <button
+            type="button"
+            disabled={calcTemplateSaving}
+            onClick={handleSaveCalcTemplate}
+            className="px-6 py-2.5 rounded-xl bg-amber-600 text-white text-xs sm:text-sm font-bold hover:bg-amber-700 shadow-sm transition-all flex items-center gap-2 disabled:opacity-50"
+          >
+            <Save className="w-4 h-4" />
+            {calcTemplateSaving ? "Сохранение..." : "Сохранить вопросы, паузу и PDF КП"}
           </button>
         </div>
       </section>
@@ -1599,6 +2634,233 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
         </div>
       </section>
 
+      {/* 5.5 Manager Handoff Queue & Escalation (Bitrix24) */}
+      <section className="rounded-2xl border border-gray-200 bg-white p-6 space-y-5">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-4">
+          <div className="flex items-center gap-3">
+            <div className="w-9 h-9 rounded-xl bg-indigo-50 text-indigo-600 flex items-center justify-center shrink-0">
+              <Users className="w-5 h-5" />
+            </div>
+            <div>
+              <h4 className="text-base font-bold text-gray-900">
+                Очередь передачи диалога менеджеру (Битрикс24)
+              </h4>
+              <p className="text-xs text-gray-500">
+                Когда клиент соглашается на замер, называет удобную дату или просит дизайнера, бот ставит себя на паузу, назначает сделку и отправляет уведомление (колокольчик + дело) первому менеджеру. Если не принял за указанное время — передаёт следующему.
+              </p>
+            </div>
+          </div>
+
+          <label className="inline-flex items-center gap-2 cursor-pointer shrink-0 select-none">
+            <span className="text-xs font-bold text-gray-700">
+              {handoffEnabled ? "Очередь включена" : "Выключено"}
+            </span>
+            <input
+              type="checkbox"
+              checked={handoffEnabled}
+              onChange={(e) => setHandoffEnabled(e.target.checked)}
+              className="sr-only peer"
+            />
+            <div className="w-10 h-6 bg-gray-200 rounded-full peer-checked:bg-indigo-600 relative transition-colors">
+              <div
+                className={`absolute top-0.5 left-0.5 w-5 h-5 bg-white rounded-full shadow-xs transition-transform ${
+                  handoffEnabled ? "translate-x-4" : ""
+                }`}
+              />
+            </div>
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="space-y-1.5">
+            <label className="text-xs font-bold text-gray-700 block">
+              Время на принятие диалога (минут)
+            </label>
+            <input
+              type="number"
+              min={5}
+              max={1440}
+              value={handoffTimeoutMinutes}
+              onChange={(e) => setHandoffTimeoutMinutes(Math.max(5, Number(e.target.value) || 60))}
+              className="w-full px-3 py-2 rounded-xl border border-gray-200 text-sm font-semibold focus:outline-none focus:border-indigo-500"
+            />
+            <p className="text-[11px] text-gray-400">
+              По умолчанию 60 мин (1 час). После этого диалог автоматически уходит следующему менеджеру в очереди.
+            </p>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label className="text-xs font-bold text-gray-700">
+                Переводить сделку на стадию (опционально)
+              </label>
+              <button
+                type="button"
+                disabled={loadingBitrixMeta}
+                onClick={handleLoadBitrixMeta}
+                className="text-[11px] font-bold text-indigo-600 hover:underline disabled:opacity-50"
+              >
+                {loadingBitrixMeta ? "Загрузка..." : "Загрузить из Битрикс24"}
+              </button>
+            </div>
+            {bitrixStages.length > 0 ? (
+              <select
+                value={handoffStageId}
+                onChange={(e) => setHandoffStageId(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-gray-200 text-sm font-semibold bg-white focus:outline-none focus:border-indigo-500"
+              >
+                <option value="">Не менять стадию</option>
+                {bitrixStages.map((st, idx) => (
+                  <option key={`${st.stageId || st.name || "stage"}_${idx}`} value={st.stageId}>
+                    {st.name} ({st.stageId})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                type="text"
+                value={handoffStageId}
+                onChange={(e) => setHandoffStageId(e.target.value)}
+                placeholder="Например: PREPARATION (не обязательно)"
+                className="w-full px-3 py-2 rounded-xl border border-gray-200 text-sm font-medium focus:outline-none focus:border-indigo-500"
+              />
+            )}
+          </div>
+        </div>
+
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold text-gray-700">
+              Очередь менеджеров ({handoffQueue.length})
+            </span>
+          </div>
+
+          {handoffQueue.length === 0 ? (
+            <div className="p-4 rounded-xl border border-dashed border-gray-200 text-center text-xs text-gray-400">
+              Добавьте хотя бы одного сотрудника Битрикс24 (загрузите список или укажите ID вручную).
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {handoffQueue.map((m, idx) => (
+                <div
+                  key={`${m.bitrixUserId}_${idx}`}
+                  className="flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-gray-50 border border-gray-200"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="w-6 h-6 rounded-lg bg-indigo-100 text-indigo-700 text-xs font-black flex items-center justify-center shrink-0">
+                      {idx + 1}
+                    </span>
+                    <span className="text-xs font-bold text-gray-900 truncate">{m.name}</span>
+                    <span className="text-[11px] text-gray-400 shrink-0">ID: {m.bitrixUserId}</span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={idx === 0}
+                      onClick={() => {
+                        setHandoffQueue((prev) => {
+                          const next = [...prev];
+                          [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                          return next;
+                        });
+                      }}
+                      className="p-1.5 rounded-lg hover:bg-gray-200 text-gray-600 disabled:opacity-30"
+                      title="Выше в очереди"
+                    >
+                      <ArrowUp className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={idx === handoffQueue.length - 1}
+                      onClick={() => {
+                        setHandoffQueue((prev) => {
+                          const next = [...prev];
+                          [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                          return next;
+                        });
+                      }}
+                      className="p-1.5 rounded-lg hover:bg-gray-200 text-gray-600 disabled:opacity-30"
+                      title="Ниже в очереди"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setHandoffQueue((prev) => prev.filter((_, i) => i !== idx))}
+                      className="p-1.5 rounded-lg hover:bg-red-100 text-red-600"
+                      title="Удалить из очереди"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {bitrixUsers.length > 0 && (
+            <div className="flex flex-wrap gap-2 pt-1">
+              {bitrixUsers
+                .filter((u) => !handoffQueue.some((q) => q.bitrixUserId === u.bitrixUserId))
+                .slice(0, 20)
+                .map((u) => (
+                  <button
+                    key={u.bitrixUserId}
+                    type="button"
+                    onClick={() => setHandoffQueue((prev) => [...prev, u])}
+                    className="px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50/60 hover:bg-indigo-100 text-indigo-800 text-xs font-semibold flex items-center gap-1"
+                  >
+                    <PlusCircle className="w-3.5 h-3.5" />
+                    {u.name} (#{u.bitrixUserId})
+                  </button>
+                ))}
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 pt-2">
+            <input
+              type="text"
+              value={manualManagerId}
+              onChange={(e) => setManualManagerId(e.target.value)}
+              placeholder="ID пользователя Б24 (например 1)"
+              className="px-3 py-2 rounded-xl border border-gray-200 text-xs font-medium w-48 focus:outline-none focus:border-indigo-500"
+            />
+            <input
+              type="text"
+              value={manualManagerName}
+              onChange={(e) => setManualManagerName(e.target.value)}
+              placeholder="Имя менеджера"
+              className="px-3 py-2 rounded-xl border border-gray-200 text-xs font-medium flex-1 min-w-[160px] focus:outline-none focus:border-indigo-500"
+            />
+            <button
+              type="button"
+              onClick={() => {
+                const cleanId = manualManagerId.trim();
+                if (!cleanId) return;
+                setHandoffQueue((prev) => [
+                  ...prev,
+                  { bitrixUserId: cleanId, name: manualManagerName.trim() || `Менеджер #${cleanId}` },
+                ]);
+                setManualManagerId("");
+                setManualManagerName("");
+              }}
+              className="px-3.5 py-2 rounded-xl border border-gray-300 bg-white hover:bg-gray-100 text-xs font-bold text-gray-700"
+            >
+              Добавить
+            </button>
+            <button
+              type="button"
+              disabled={handoffSaving}
+              onClick={handleSaveHandoffConfig}
+              className="ml-auto px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {handoffSaving ? "Сохранение..." : "Сохранить очередь"}
+            </button>
+          </div>
+        </div>
+      </section>
+
       {/* 6. Task 5: Active Dialogs & Smart Auto-Pause Management */}
       <section className="rounded-2xl border border-gray-200 bg-white p-6 space-y-4">
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-gray-100 pb-4">
@@ -1641,110 +2903,180 @@ export const VkAiBotSettingsTab: React.FC<VkAiBotSettingsTabProps> = ({
           <div className="space-y-3">
             {dialogs.map((d) => {
               const busy = togglingPeerId === d.vkPeerId;
+              const accepting = acceptingPeerId === d.vkPeerId;
+              const replyOpen = replyOpenPeerId === d.vkPeerId;
+              const sendingReply = sendingReplyPeerId === d.vkPeerId;
+              const isWaitingHandoff = d.handoff?.status === "waiting";
               return (
                 <div
                   key={d.vkPeerId}
-                  className={`p-4 rounded-xl border transition-colors flex flex-col md:flex-row md:items-center justify-between gap-4 ${
-                    d.isPaused
-                      ? "bg-amber-50/40 border-amber-200"
-                      : "bg-gray-50/60 border-gray-200"
+                  className={`p-4 rounded-xl border transition-colors space-y-3 ${
+                    isWaitingHandoff
+                      ? "bg-indigo-50/50 border-indigo-300"
+                      : d.isPaused
+                        ? "bg-amber-50/40 border-amber-200"
+                        : "bg-gray-50/60 border-gray-200"
                   }`}
                 >
-                  <div className="space-y-1.5 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2">
-                      {d.vkDialogUrl ? (
-                        <a
-                          href={d.vkDialogUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-sm font-bold text-blue-600 hover:underline"
+                  <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-2">
+                        {d.vkDialogUrl ? (
+                          <a
+                            href={d.vkDialogUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-sm font-bold text-blue-600 hover:underline"
+                          >
+                            {d.clientName || `Покупатель ВК #${d.vkPeerId}`}
+                            <ExternalLink className="w-3.5 h-3.5" />
+                          </a>
+                        ) : (
+                          <span className="text-sm font-bold text-gray-900">
+                            {d.clientName || `Покупатель ВК #${d.vkPeerId}`}
+                          </span>
+                        )}
+
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                            d.isPaused
+                              ? "bg-amber-100 text-amber-800"
+                              : "bg-emerald-100 text-emerald-700"
+                          }`}
                         >
-                          {d.clientName || `Покупатель ВК #${d.vkPeerId}`}
-                          <ExternalLink className="w-3.5 h-3.5" />
-                        </a>
-                      ) : (
-                        <span className="text-sm font-bold text-gray-900">
-                          {d.clientName || `Покупатель ВК #${d.vkPeerId}`}
+                          {d.isPaused ? "На паузе (менеджер)" : "Бот активен"}
                         </span>
+
+                        {isWaitingHandoff && d.handoff?.assignedUserName && (
+                          <span className="px-2 py-0.5 rounded-md bg-indigo-100 text-indigo-800 text-[11px] font-bold">
+                            Ожидает: {d.handoff.assignedUserName}
+                          </span>
+                        )}
+
+                        {d.handoff?.status === "accepted" && d.handoff.acceptedByName && (
+                          <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-800 border border-emerald-200 text-[11px] font-bold">
+                            Принял: {d.handoff.acceptedByName}
+                          </span>
+                        )}
+
+                        {d.leadTemperature && (
+                          <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 text-[11px] font-bold">
+                            {d.leadTemperature}
+                          </span>
+                        )}
+                      </div>
+
+                      {d.isPaused && d.pausedReason && (
+                        <p className="text-xs text-amber-800 font-medium">
+                          Причина паузы: {d.pausedReason}
+                        </p>
                       )}
 
-                      <span
-                        className={`px-2 py-0.5 rounded-md text-[11px] font-bold ${
+                      {d.lastEstimateSummary && (
+                        <p className="text-xs text-gray-700 font-medium truncate">
+                          Расчет: {d.lastEstimateSummary}
+                        </p>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-gray-500">
+                        {d.clientPhone && (
+                          <span className="inline-flex items-center gap-1 font-semibold text-gray-700">
+                            <Phone className="w-3 h-3 text-emerald-600" />
+                            {d.clientPhone}
+                          </span>
+                        )}
+                        {d.activeBitrixDealId && (
+                          <span className="inline-flex items-center gap-1">
+                            <Briefcase className="w-3 h-3 text-blue-600" />
+                            Сделка Б24 #{d.activeBitrixDealId}
+                          </span>
+                        )}
+                        {d.activeProjectId && (
+                          <span className="inline-flex items-center gap-1">
+                            <FolderKanban className="w-3 h-3 text-indigo-600" />
+                            Черновик проекта создан
+                          </span>
+                        )}
+                        <span>Сообщений сегодня: {d.dailyReplyCount} / 20</span>
+                        {d.followUpStage > 0 && <span>Дожим: касание {d.followUpStage}/2</span>}
+                      </div>
+                    </div>
+
+                    <div className="shrink-0 flex flex-wrap items-center gap-2">
+                      {isWaitingHandoff && (
+                        <button
+                          type="button"
+                          disabled={accepting}
+                          onClick={() => handleAcceptHandoff(d)}
+                          className="px-3 py-2 rounded-xl bg-indigo-600 text-white hover:bg-indigo-700 text-xs font-bold flex items-center gap-1.5 disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="w-4 h-4" />
+                          {accepting ? "Принятие..." : "Принять диалог"}
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setReplyOpenPeerId(replyOpen ? null : d.vkPeerId);
+                          setReplyDraft("");
+                        }}
+                        className="px-3 py-2 rounded-xl border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 text-xs font-bold flex items-center gap-1.5"
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        Ответить в ВК
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => handleToggleDialogPause(d)}
+                        className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 disabled:opacity-50 ${
                           d.isPaused
-                            ? "bg-amber-100 text-amber-800"
-                            : "bg-emerald-100 text-emerald-700"
+                            ? "bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs"
+                            : "border border-gray-300 bg-white text-gray-700 hover:bg-gray-100"
                         }`}
                       >
-                        {d.isPaused ? "На паузе (менеджер)" : "Бот активен"}
-                      </span>
-
-                      {d.leadTemperature && (
-                        <span className="px-2 py-0.5 rounded-md bg-blue-100 text-blue-800 text-[11px] font-bold">
-                          {d.leadTemperature}
-                        </span>
-                      )}
-                    </div>
-
-                    {d.isPaused && d.pausedReason && (
-                      <p className="text-xs text-amber-800 font-medium">
-                        Причина паузы: {d.pausedReason}
-                      </p>
-                    )}
-
-                    {d.lastEstimateSummary && (
-                      <p className="text-xs text-gray-700 font-medium truncate">
-                        Расчет: {d.lastEstimateSummary}
-                      </p>
-                    )}
-
-                    <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-gray-500">
-                      {d.clientPhone && (
-                        <span className="inline-flex items-center gap-1 font-semibold text-gray-700">
-                          <Phone className="w-3 h-3 text-emerald-600" />
-                          {d.clientPhone}
-                        </span>
-                      )}
-                      {d.activeBitrixDealId && (
-                        <span className="inline-flex items-center gap-1">
-                          <Briefcase className="w-3 h-3 text-blue-600" />
-                          Сделка Б24 #{d.activeBitrixDealId}
-                        </span>
-                      )}
-                      {d.activeProjectId && (
-                        <span className="inline-flex items-center gap-1">
-                          <FolderKanban className="w-3 h-3 text-indigo-600" />
-                          Черновик проекта создан
-                        </span>
-                      )}
-                      <span>Сообщений сегодня: {d.dailyReplyCount} / 20</span>
-                      {d.followUpStage > 0 && <span>Дожим: касание {d.followUpStage}/2</span>}
+                        {d.isPaused ? (
+                          <>
+                            <PlayCircle className="w-4 h-4" />
+                            {busy ? "Обновление..." : "Вернуть бота"}
+                          </>
+                        ) : (
+                          <>
+                            <PauseCircle className="w-4 h-4" />
+                            {busy ? "Обновление..." : "Пауза"}
+                          </>
+                        )}
+                      </button>
                     </div>
                   </div>
 
-                  <div className="shrink-0 flex items-center">
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => handleToggleDialogPause(d)}
-                      className={`px-3.5 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 disabled:opacity-50 ${
-                        d.isPaused
-                          ? "bg-emerald-600 text-white hover:bg-emerald-700 shadow-xs"
-                          : "border border-gray-300 bg-white text-gray-700 hover:bg-gray-100"
-                      }`}
-                    >
-                      {d.isPaused ? (
-                        <>
-                          <PlayCircle className="w-4 h-4" />
-                          {busy ? "Обновление..." : "Снять паузу / Вернуть бота"}
-                        </>
-                      ) : (
-                        <>
-                          <PauseCircle className="w-4 h-4" />
-                          {busy ? "Обновление..." : "Поставить на паузу"}
-                        </>
-                      )}
-                    </button>
-                  </div>
+                  {replyOpen && (
+                    <div className="pt-2 border-t border-gray-200/70 flex gap-2">
+                      <input
+                        type="text"
+                        value={replyDraft}
+                        onChange={(e) => setReplyDraft(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            handleSendDirectVkReply(d.vkPeerId);
+                          }
+                        }}
+                        placeholder="Напишите сообщение клиенту во ВКонтакте (бот встанет на паузу)..."
+                        className="flex-1 px-3 py-2 rounded-xl border border-gray-200 text-xs focus:outline-none focus:border-blue-500 bg-white"
+                      />
+                      <button
+                        type="button"
+                        disabled={sendingReply || !replyDraft.trim()}
+                        onClick={() => handleSendDirectVkReply(d.vkPeerId)}
+                        className="px-4 py-2 rounded-xl bg-blue-600 text-white hover:bg-blue-700 text-xs font-bold disabled:opacity-50 shrink-0"
+                      >
+                        {sendingReply ? "Отправка..." : "Отправить"}
+                      </button>
+                    </div>
+                  )}
                 </div>
               );
             })}

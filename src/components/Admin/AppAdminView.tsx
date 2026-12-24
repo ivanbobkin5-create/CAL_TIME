@@ -212,12 +212,12 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
   
   // Requisites state
   const [paymentRequisites, setPaymentRequisites] = useState({
-    payeeName: "ИП Бобкин Иван Александрович",
-    inn: "770000000000",
-    account: "40802810000000000000",
-    bankName: "ПАО СБЕРБАНК",
-    bic: "044525225",
-    corrAccount: "30101810400000000225"
+    payeeName: "ИП Бобкин Иван Николаевич",
+    inn: "510999506050",
+    account: "40802810120001208114",
+    bankName: 'ООО "Банк Точка"',
+    bic: "044525104",
+    corrAccount: "30101810745374525104"
   });
   const [savingRequisites, setSavingRequisites] = useState(false);
   
@@ -2891,7 +2891,7 @@ export const AppAdminView: React.FC<AppAdminViewProps> = ({
                     type="text"
                     value={paymentRequisites.payeeName}
                     onChange={(e) => setPaymentRequisites({ ...paymentRequisites, payeeName: e.target.value })}
-                    placeholder="Например: ИП Бобкин Иван Александрович"
+                    placeholder="Например: ИП Бобкин Иван Николаевич"
                     className="w-full px-4 py-2.5 rounded-xl border border-gray-200 focus:outline-none focus:border-blue-500 font-semibold"
                   />
                   <p className="text-[11px] text-gray-400 mt-1">Отображается в счетах и реквизитах платежа</p>
